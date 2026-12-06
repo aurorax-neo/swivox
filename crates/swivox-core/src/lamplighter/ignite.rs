@@ -21,9 +21,17 @@ pub const IGNITION_TRIGGER_PROMPT: &str =
     "Reply with only OK. Do not think, do not use tools, do not do anything else.";
 
 static REFUSED_MODELS: OnceLock<Mutex<HashMap<(String, String, String), i64>>> = OnceLock::new();
+static CODEX_MODELS_CACHE: OnceLock<Mutex<HashMap<String, (i64, Vec<String>)>>> = OnceLock::new();
+
+const CODEX_MODELS_CACHE_TTL_SECS: i64 = 1_800;
+const CODEX_MODELS_CLIENT_VERSION: &str = "0.159.0";
 
 fn refused_models_map() -> &'static Mutex<HashMap<(String, String, String), i64>> {
     REFUSED_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn codex_models_cache() -> &'static Mutex<HashMap<String, (i64, Vec<String>)>> {
+    CODEX_MODELS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn is_model_refused(client_id: &str, group_key: &str, model: &str, now: i64) -> bool {
@@ -39,7 +47,13 @@ fn is_model_refused(client_id: &str, group_key: &str, model: &str, now: i64) -> 
     .is_some_and(|exp| *exp > now)
 }
 
-pub(crate) fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &str, now: i64) {
+pub(crate) fn mark_model_refused_for_seconds(
+    client_id: &str,
+    group_key: &str,
+    model: &str,
+    now: i64,
+    ttl_secs: i64,
+) {
     if let Ok(mut map) = refused_models_map().lock() {
         map.insert(
             (
@@ -47,8 +61,19 @@ pub(crate) fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &s
                 group_key.to_string(),
                 model.to_string(),
             ),
-            now + 86_400,
+            now + ttl_secs.max(60),
         );
+    }
+}
+
+pub(crate) fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &str, now: i64) {
+    mark_model_refused_for_seconds(client_id, group_key, model, now, 86_400);
+}
+
+fn clear_refused_models_for_group(client_id: &str, group_key: &str) {
+    let cid = normalize_client_id(client_id);
+    if let Ok(mut map) = refused_models_map().lock() {
+        map.retain(|(c, g, _), _| !(c == cid && g == group_key));
     }
 }
 
@@ -222,145 +247,58 @@ pub fn sort_models_newest_first(models: &mut [String]) {
     });
 }
 
-fn default_candidate_models(provider: &str, group_label: &str) -> Vec<String> {
-    match provider {
-        "codex" => vec![
-            "gpt-5-codex-mini".to_string(),
-            "codex-mini-latest".to_string(),
-            "gpt-5.2-codex".to_string(),
-            "gpt-5-codex".to_string(),
-            "gpt-5".to_string(),
-        ],
-        "antigravity" => {
-            let lower = group_label.to_ascii_lowercase();
-            if lower.contains("argon") {
-                vec![
-                    "gemini-4-argon-low".to_string(),
-                    "gemini-4-argon-medium".to_string(),
-                ]
-            } else if lower.contains("claude") || lower.contains("gpt") {
-                vec![
-                    "claude-sonnet-5-5-low".to_string(),
-                    "claude-sonnet-4-6".to_string(),
-                    "claude-sonnet-4-5".to_string(),
-                    "gpt-oss-120b-medium".to_string(),
-                ]
-            } else {
-                vec![
-                    "gemini-3-flash".to_string(),
-                    "gemini-2.5-flash".to_string(),
-                    "gemini-2.5-pro".to_string(),
-                ]
-            }
-        }
-        _ => Vec::new(),
-    }
+fn is_non_chat_or_disabled_model_id(lower_id: &str) -> bool {
+    let trimmed = lower_id.trim();
+    trimmed.is_empty()
+        || trimmed.ends_with("-disabled")
+        || trimmed.ends_with("_disabled")
+        || trimmed.contains("-disabled-")
+        || trimmed.contains("image")
+        || trimmed.contains("imagen")
+        || trimmed.contains("veo")
+        || trimmed.contains("tab_")
+        || trimmed.contains("embedding")
+        || trimmed.contains("tts")
+        || trimmed.contains("audio")
+        || trimmed.contains("whisper")
+        || trimmed.contains("realtime")
+        || trimmed.contains("moderation")
 }
 
-/// 按低首包延迟且确保计入对应 5h 配额桶的优先级对 Antigravity 可用模型列表分组排序
-///（`Gemini` 组显式剔除不计入 5h 桶的 `lite` 模型，优先 `flash-low` / 标准 `flash`，规避慢速 `tiered`/`high`/`thinking` 模型）。
-pub fn rank_antigravity_ignition_models(
-    available_model_ids: &[String],
-    group_label: &str,
-) -> Vec<String> {
-    let lower_label = group_label.to_ascii_lowercase();
-    let is_argon = lower_label.contains("argon");
-    let is_3p = lower_label.contains("claude") || lower_label.contains("gpt");
+fn has_any_model_token(lower_id: &str, targets: &[&str]) -> bool {
+    lower_id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| targets.contains(&tok))
+}
 
-    let mut buckets: [Vec<String>; 5] = Default::default();
+/// 对动态拉取到的 Codex 可用模型列表按轻量低延迟特征排序（不硬编码绑定任何固定版本号）。
+pub fn rank_codex_ignition_models(available_model_ids: &[String]) -> Vec<String> {
+    let mut buckets: [Vec<String>; 3] = Default::default();
     for raw in available_model_ids {
-        let l = raw.to_ascii_lowercase();
-        if l.contains("image")
-            || l.contains("tab_")
-            || l.contains("embedding")
-            || l.contains("tts")
-            || l.contains("audio")
-        {
+        let trimmed = raw.trim();
+        let l = trimmed.to_ascii_lowercase();
+        if is_non_chat_or_disabled_model_id(&l) {
             continue;
         }
-        if is_argon {
-            if !l.contains("argon") || l.contains("thinking") {
-                continue;
-            }
-            let tier = if l.contains("low") {
-                0
-            } else if l.contains("medium") {
-                1
-            } else {
-                2
-            };
-            buckets[tier].push(raw.clone());
-        } else if is_3p {
-            if !(l.contains("claude") || l.contains("gpt")) || l.contains("thinking") {
-                continue;
-            }
-            let tier = if l.contains("haiku") || (l.contains("claude-sonnet") && l.ends_with("-low"))
-            {
-                0
-            } else if l.contains("claude-sonnet") && !l.contains("high") {
-                1
-            } else if l.contains("gpt-oss") {
-                2
-            } else if l.contains("claude-opus") && l.ends_with("-low") {
-                3
-            } else {
-                4
-            };
-            buckets[tier].push(raw.clone());
+        let is_light =
+            has_any_model_token(&l, &["mini", "nano", "lite", "flash", "fast", "low"]);
+        let is_heavy =
+            has_any_model_token(&l, &["pro", "max", "heavy", "high", "xhigh", "thinking"]);
+        let tier = if is_light && !is_heavy {
+            0
+        } else if !is_heavy {
+            1
         } else {
-            // `*-flash-lite` 等 lite 模型在 Cloud Code 中不计入 Gemini 5h 配额桶（调用后窗口仍保持 100% 浮动占位），必须剔除
-            if !l.contains("gemini")
-                || l.contains("argon")
-                || l.contains("thinking")
-                || l.contains("lite")
-            {
-                continue;
-            }
-            let has_heavy_tier =
-                l.contains("tiered") || l.contains("high") || l.contains("medium");
-            let tier = if l.contains("flash") && l.ends_with("-low") {
-                0
-            } else if l.contains("flash") && !has_heavy_tier {
-                1
-            } else if l.contains("flash") {
-                2
-            } else if l.ends_with("-low") {
-                3
-            } else {
-                4
-            };
-            buckets[tier].push(raw.clone());
-        }
+            2
+        };
+        buckets[tier].push(trimmed.to_string());
     }
 
     let mut ordered = Vec::new();
-    for (idx, bucket) in buckets.iter_mut().enumerate() {
-        if is_3p && idx == 2 && bucket.len() > 1 {
-            // gpt-oss 同档内低延迟后缀 (-low) 优先于 -medium/-high
-            let mut low = Vec::new();
-            let mut mid = Vec::new();
-            let mut rest = Vec::new();
-            for m in bucket.drain(..) {
-                let lm = m.to_ascii_lowercase();
-                if lm.ends_with("-low") {
-                    low.push(m);
-                } else if lm.ends_with("-medium") {
-                    mid.push(m);
-                } else {
-                    rest.push(m);
-                }
-            }
-            sort_models_newest_first(&mut low);
-            sort_models_newest_first(&mut mid);
-            sort_models_newest_first(&mut rest);
-            ordered.extend(low);
-            ordered.extend(mid);
-            ordered.extend(rest);
-            continue;
-        }
+    for bucket in &mut buckets {
         sort_models_newest_first(bucket);
         for m in bucket.iter() {
-            if !ordered.contains(m) {
+            if !ordered.iter().any(|x: &String| x.eq_ignore_ascii_case(m)) {
                 ordered.push(m.clone());
             }
         }
@@ -368,39 +306,273 @@ pub fn rank_antigravity_ignition_models(
     ordered
 }
 
-async fn resolve_ignition_candidates(
-    cfg: &LamplighterConfig,
-    cred: &UnifiedCredential,
-    group_key: &str,
+/// 对动态拉取到的 Antigravity 可用模型列表按额度组归属与轻量低延迟特征排序（完全依据实时 `available_model_ids`，不锁死任何固定模型名）。
+pub fn rank_antigravity_ignition_models(
+    available_model_ids: &[String],
     group_label: &str,
 ) -> Vec<String> {
-    let rule = cfg.provider_rule(&cred.provider);
-    if let Some(group_override) = rule.models.get(group_label).filter(|s| !s.trim().is_empty()) {
-        return vec![group_override.trim().to_string()];
-    }
-    if !rule.model.trim().is_empty() {
-        return vec![rule.model.trim().to_string()];
+    let lower_label = group_label.to_ascii_lowercase();
+    let is_argon = lower_label.contains("argon");
+    let is_3p = lower_label.contains("claude") || lower_label.contains("gpt");
+    let is_gemini = lower_label.contains("gemini") && !is_argon;
+
+    let label_keywords: Vec<String> = lower_label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 3)
+        .map(ToString::to_string)
+        .collect();
+
+    // 6 档动态优先级：0=极速轻量(flash+low/haiku/mini) -> 1=-low/标准flash -> 2=medium/常规 -> 3=high/opus/pro -> 4=thinking兜底 -> 5=lite末位兜底
+    let mut buckets: [Vec<String>; 6] = Default::default();
+
+    let push_into_buckets = |raw_list: &[String], match_all_chat: bool, buckets: &mut [Vec<String>; 6]| {
+        for raw in raw_list {
+            let trimmed = raw.trim();
+            let l = trimmed.to_ascii_lowercase();
+            if is_non_chat_or_disabled_model_id(&l) {
+                continue;
+            }
+            if !match_all_chat {
+                let matched = if is_argon {
+                    l.contains("argon")
+                } else if is_3p {
+                    l.contains("claude") || l.contains("gpt") || !l.contains("gemini")
+                } else if is_gemini || lower_label.is_empty() {
+                    l.contains("gemini") && !l.contains("argon")
+                } else {
+                    label_keywords.iter().any(|kw| l.contains(kw))
+                };
+                if !matched {
+                    continue;
+                }
+            }
+
+            let is_lite = has_any_model_token(&l, &["lite"]);
+            let is_thinking = has_any_model_token(&l, &["thinking"]);
+            let is_low = has_any_model_token(&l, &["low"]);
+            let is_medium = has_any_model_token(&l, &["medium"]);
+            let is_heavy = has_any_model_token(&l, &["high", "xhigh", "opus", "pro"]);
+            let is_ultra_light = (has_any_model_token(&l, &["flash"]) && is_low)
+                || has_any_model_token(&l, &["haiku", "mini", "nano", "fast"]);
+
+            let tier = if is_lite {
+                // `lite` 模型在常规 5h 配额桶中通常不计费，仅在账号没有任何其它可用模型时作末位兜底
+                5
+            } else if is_thinking {
+                4
+            } else if is_ultra_light {
+                0
+            } else if is_low
+                || (l.contains("flash") && !l.contains("tiered") && !is_medium && !is_heavy)
+            {
+                1
+            } else if !is_heavy {
+                2
+            } else {
+                3
+            };
+            buckets[tier].push(trimmed.to_string());
+        }
+    };
+
+    push_into_buckets(available_model_ids, false, &mut buckets);
+    if buckets.iter().all(Vec::is_empty) {
+        // 若上游未来新增全新命名的额度组，自动回退使用该账号全部可用对话模型动态排序
+        push_into_buckets(available_model_ids, true, &mut buckets);
     }
 
+    // 若已存在非 lite 的计费可用模型，则不把不计入 5h 桶的 lite 模型混入候选队列
+    let has_non_lite = buckets[..5].iter().any(|b| !b.is_empty());
+    let active_slice_len = if has_non_lite { 5 } else { 6 };
+
+    let mut ordered = Vec::new();
+    for bucket in &mut buckets[..active_slice_len] {
+        sort_models_newest_first(bucket);
+        for m in bucket.iter() {
+            if !ordered.iter().any(|x: &String| x.eq_ignore_ascii_case(m)) {
+                ordered.push(m.clone());
+            }
+        }
+    }
+    ordered
+}
+
+/// 动态拉取当前 Codex 官方账号实时可用的模型列表（带 30 分钟账号级内存缓存，严守客户端代理隔离）。
+async fn discover_codex_available_models(cred: &mut UnifiedCredential) -> Vec<String> {
     let now = Utc::now().timestamp();
-    let mut candidates = Vec::new();
+    if let Ok(cache) = codex_models_cache().lock()
+        && let Some((ts, cached)) = cache.get(&cred.account_key)
+        && now - *ts < CODEX_MODELS_CACHE_TTL_SECS
+        && !cached.is_empty()
+    {
+        return cached.clone();
+    }
 
-    if cred.provider == "antigravity" && cred.source_kind == "swivox_ag" {
-        let ag_state = crate::antigravity::load_antigravity_state();
-        if let Some(acc) = ag_state.accounts.iter().find(|a| a.id == cred.raw_account_id)
-            && let Some(ref q) = acc.quota
-        {
-            candidates = rank_antigravity_ignition_models(&q.available_model_ids, group_label);
+    let ua = format!(
+        "codex-tui/{CODEX_MODELS_CLIENT_VERSION} (Swivox-Lamplighter)"
+    );
+    if let Ok(client) = build_account_http_client(cred, 12, &ua) {
+        let base = crate::official_login::official_base_url();
+        let endpoint = format!("{}/models", base.trim().trim_end_matches('/'));
+        for attempt in 0..2 {
+            let mut req = client
+                .get(&endpoint)
+                .query(&[("client_version", CODEX_MODELS_CLIENT_VERSION)])
+                .bearer_auth(cred.access_token.trim())
+                .header("originator", "codex_cli_rs")
+                .header("version", CODEX_MODELS_CLIENT_VERSION);
+            if let Some(ref aid) = cred.chatgpt_account_id
+                && !aid.trim().is_empty()
+            {
+                req = req.header("Chatgpt-Account-Id", aid.trim());
+            }
+            let Ok(resp) = req.send().await else {
+                break;
+            };
+            if resp.status().as_u16() == 401 && attempt == 0 && force_refresh_credential_on_401(cred).await {
+                continue;
+            }
+            if resp.status().is_success()
+                && let Ok(text) = resp.text().await
+                && let Ok(val) = serde_json::from_str::<Value>(&text)
+            {
+                let models = crate::model_catalog::parse_official_model_ids(&val);
+                if !models.is_empty() {
+                    if let Ok(mut cache) = codex_models_cache().lock() {
+                        cache.insert(cred.account_key.clone(), (now, models.clone()));
+                    }
+                    return models;
+                }
+            }
+            break;
         }
     }
 
-    if candidates.is_empty() {
-        candidates = default_candidate_models(&cred.provider, group_label);
+    // 网络抖动时尝试从本机 Codex 已缓存的 model_catalog_json 动态读取可见模型，仍不锁死任何固定模型名
+    let codex_home = crate::codex_home::default_codex_home_dir();
+    if let Ok(cfg_raw) = std::fs::read_to_string(codex_home.join("config.toml"))
+        && let Ok(doc) = cfg_raw.parse::<toml::Value>()
+        && let Some(cat_path) = doc.get("model_catalog_json").and_then(toml::Value::as_str)
+    {
+        let resolved = if std::path::Path::new(cat_path).is_absolute() {
+            std::path::PathBuf::from(cat_path)
+        } else {
+            codex_home.join(cat_path)
+        };
+        if let Ok(cat_raw) = std::fs::read_to_string(resolved)
+            && let Ok(cat_val) = serde_json::from_str::<Value>(&cat_raw)
+        {
+            let models = crate::model_catalog::parse_official_model_ids(&cat_val);
+            if !models.is_empty() {
+                return models;
+            }
+        }
     }
 
-    candidates.retain(|m| !is_model_refused(&cred.client_id, group_key, m, now));
-    candidates.truncate(5);
-    candidates
+    Vec::new()
+}
+
+/// 动态获取当前 Antigravity 账号实时可用的模型列表（若本地快照尚未缓存则即时请求 `fetchAvailableModels`）。
+async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> Vec<String> {
+    if cred.source_kind == "swivox_ag" {
+        let ag_state = crate::antigravity::load_antigravity_state();
+        if let Some(acc) = ag_state.accounts.iter().find(|a| a.id == cred.raw_account_id)
+            && let Some(ref q) = acc.quota
+            && !q.available_model_ids.is_empty()
+        {
+            let filtered: Vec<String> = q
+                .available_model_ids
+                .iter()
+                .filter(|m| !is_non_chat_or_disabled_model_id(&m.to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+        if let Ok(snap) = crate::antigravity::refresh_account_quota(&cred.raw_account_id).await {
+            if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
+                cred.google_project_id = Some(pid);
+            }
+            return snap.available_model_ids;
+        }
+    } else if let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
+        &cred.access_token,
+        cred.google_project_id.as_deref(),
+        cred.proxy_spec.as_deref(),
+    )
+    .await
+    {
+        if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
+            cred.google_project_id = Some(pid);
+        }
+        return snap.available_model_ids;
+    }
+    Vec::new()
+}
+
+async fn resolve_ignition_candidates(
+    cfg: &LamplighterConfig,
+    cred: &mut UnifiedCredential,
+    group_key: &str,
+    group_label: &str,
+    last_verified_model: Option<&str>,
+) -> Vec<String> {
+    let now = Utc::now().timestamp();
+    let live_ranked = match cred.provider.as_str() {
+        "antigravity" => {
+            let available = discover_antigravity_available_models(cred).await;
+            rank_antigravity_ignition_models(&available, group_label)
+        }
+        "codex" => {
+            let available = discover_codex_available_models(cred).await;
+            rank_codex_ignition_models(&available)
+        }
+        _ => Vec::new(),
+    };
+
+    let mut ordered: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, m: &str| {
+        let t = m.trim();
+        if !t.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            list.push(t.to_string());
+        }
+    };
+
+    // 1. 若配置中存在可选偏好模型，仅作为首选提示排在最前，绝不锁死（失败时自动回退后续动态可用模型）
+    let rule = cfg.provider_rule(&cred.provider);
+    if let Some(group_pref) = rule.models.get(group_label).filter(|s| !s.trim().is_empty()) {
+        push_unique(&mut ordered, group_pref);
+    } else if !rule.model.trim().is_empty() {
+        push_unique(&mut ordered, &rule.model);
+    }
+
+    // 2. 若上一轮已验证能真实推动该额度组 5h 窗口的模型仍在当前实时可用列表中，优先复用以减少探测轮次
+    if let Some(last_ok) = last_verified_model.map(str::trim).filter(|s| !s.is_empty())
+        && live_ranked.iter().any(|m| m.eq_ignore_ascii_case(last_ok))
+    {
+        push_unique(&mut ordered, last_ok);
+    }
+
+    // 3. 追加当前账号全部动态可用候选模型（按轻量/低延迟与新代次动态排序）
+    for m in &live_ranked {
+        push_unique(&mut ordered, m);
+    }
+
+    let mut filtered: Vec<String> = ordered
+        .iter()
+        .filter(|m| !is_model_refused(&cred.client_id, group_key, m, now))
+        .cloned()
+        .collect();
+
+    // 若此前临时拉黑导致候选被全部滤空，自动清空该组临时拉黑记录并重新开放全部实时可用模型
+    if filtered.is_empty() && !ordered.is_empty() {
+        clear_refused_models_for_group(&cred.client_id, group_key);
+        filtered = ordered;
+    }
+
+    filtered.truncate(8);
+    filtered
 }
 
 #[derive(Debug, Clone)]
@@ -512,33 +684,62 @@ async fn force_refresh_credential_on_401(cred: &mut UnifiedCredential) -> bool {
 }
 
 /// 对指定账号与额度组执行一次真实最小流式点火（命中首个活跃生成事件即刻截断流，随后快速轮询确认新 5h 重置时间）。
+fn is_account_wide_fatal_ignition_error(status_code: Option<u16>, msg: &str) -> bool {
+    if status_code == Some(401) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    [
+        "invalid_grant",
+        "account_deactivated",
+        "token_revoked",
+        "validation_required",
+        "verify your account",
+        "further action is required",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+/// 对指定账号与额度组执行一次真实最小流式点火（动态拉取并遍历当前账号可用模型列表，单模型不可用/限流/未计费时自动切换下一可用模型）。
 pub async fn execute_ignition_once(
     cfg: &LamplighterConfig,
     cred: &mut UnifiedCredential,
     group_key: &str,
     group_label: &str,
+    last_verified_model: Option<&str>,
 ) -> anyhow::Result<IgnitionExecutionResult> {
     ensure_credential_fresh_before_ignition(cred).await?;
 
-    let candidates = resolve_ignition_candidates(cfg, cred, group_key, group_label).await;
+    let candidates =
+        resolve_ignition_candidates(cfg, cred, group_key, group_label, last_verified_model).await;
     if candidates.is_empty() {
-        bail!("未找到可用的点火候选模型。");
+        bail!("未能从上游获取到当前账号可用的点火候选模型，请稍后刷新配额重试。");
     }
 
     let start_ts = Utc::now().timestamp();
     let mut last_send_err = None;
-    let max_attempts = candidates.len().min(3);
+    let max_attempts = candidates.len().min(6);
 
     for (idx, model) in candidates.iter().take(max_attempts).enumerate() {
         let passive_groups = match send_minimal_streaming_prompt(cred, model).await {
             Ok(passive) => passive,
             Err((status_code, msg)) => {
-                if matches!(status_code, Some(400) | Some(404)) && idx + 1 < max_attempts {
-                    mark_model_refused_24h(&cred.client_id, group_key, model, start_ts);
-                    last_send_err = Some(msg);
+                if is_account_wide_fatal_ignition_error(status_code, &msg) {
+                    bail!("{msg}");
+                }
+                // 单模型不可用/无权限（400/403/404/422）冷却 24h，单模型容量繁忙/上游抖动（429/5xx/网络超时）冷却 15m，立即自动切换下一可用模型
+                let ttl = if matches!(status_code, Some(400) | Some(403) | Some(404) | Some(422)) {
+                    86_400
+                } else {
+                    900
+                };
+                mark_model_refused_for_seconds(&cred.client_id, group_key, model, start_ts, ttl);
+                last_send_err = Some(msg);
+                if idx + 1 < max_attempts {
                     continue;
                 }
-                bail!("{msg}");
+                break;
             }
         };
 
@@ -977,8 +1178,9 @@ mod tests {
     }
 
     #[test]
-    fn ranks_metered_fast_low_models_first_and_excludes_unmetered_lite() {
+    fn ranks_dynamic_available_models_by_capability_traits_without_hardcoded_locks() {
         let models = vec![
+            "claude-opus-5-5-disabled".to_string(),
             "claude-opus-5-5-high".to_string(),
             "claude-sonnet-5-5-high".to_string(),
             "claude-sonnet-5-5-low".to_string(),
@@ -992,11 +1194,14 @@ mod tests {
             "gemini-4-argon-high".to_string(),
             "gemini-4-argon-low".to_string(),
             "gemini-4-argon-medium".to_string(),
+            "gemini-4-carbon-disabled".to_string(),
+            "gemini-4-hydrogen-low".to_string(),
             "gpt-oss-120b-medium".to_string(),
             "tab_flash_lite_preview".to_string(),
         ];
 
         let gemini_ranked = rank_antigravity_ignition_models(&models, "Gemini");
+        assert!(!gemini_ranked.contains(&"gemini-4-carbon-disabled".to_string()));
         assert!(!gemini_ranked.contains(&"gemini-3.5-flash-lite".to_string()));
         assert!(!gemini_ranked.contains(&"tab_flash_lite_preview".to_string()));
         assert_eq!(
@@ -1007,25 +1212,41 @@ mod tests {
             .iter()
             .position(|m| m == "gemini-3.8-flash-low")
             .unwrap();
-        let std_flash_pos = gemini_ranked
+        let h2_low_pos = gemini_ranked
             .iter()
-            .position(|m| m == "gemini-3-flash")
+            .position(|m| m == "gemini-4-hydrogen-low")
             .unwrap();
         let tiered_pos = gemini_ranked
             .iter()
             .position(|m| m == "gemini-3.8-flash-tiered")
             .unwrap();
-        assert!(flash_low_pos < std_flash_pos && std_flash_pos < tiered_pos);
+        assert!(flash_low_pos < h2_low_pos && h2_low_pos < tiered_pos);
 
-        let cp_ranked = rank_antigravity_ignition_models(&models, "Claude / GPT");
-        assert_eq!(cp_ranked.first().map(String::as_str), Some("claude-sonnet-5-5-low"));
-        let sonnet_low_pos = cp_ranked.iter().position(|m| m == "claude-sonnet-5-5-low").unwrap();
-        let oss_pos = cp_ranked.iter().position(|m| m == "gpt-oss-120b-medium").unwrap();
-        let opus_high_pos = cp_ranked.iter().position(|m| m == "claude-opus-5-5-high").unwrap();
-        assert!(sonnet_low_pos < oss_pos && oss_pos < opus_high_pos);
+        // 若未来上游仅剩全新未知代次的模型，无需发版即可动态适配
+        let future_only = vec![
+            "gemini-7-quantum-high".to_string(),
+            "gemini-7-quantum-low".to_string(),
+            "claude-nebula-9-low".to_string(),
+        ];
+        let future_gemini = rank_antigravity_ignition_models(&future_only, "Gemini");
+        assert_eq!(
+            future_gemini,
+            vec!["gemini-7-quantum-low", "gemini-7-quantum-high"]
+        );
+        let future_cp = rank_antigravity_ignition_models(&future_only, "Claude / GPT");
+        assert_eq!(future_cp, vec!["claude-nebula-9-low"]);
 
-        let argon_ranked = rank_antigravity_ignition_models(&models, "Gemini 4 Argon");
-        assert_eq!(argon_ranked.first().map(String::as_str), Some("gemini-4-argon-low"));
+        let codex_live = vec![
+            "gpt-6.2-pro".to_string(),
+            "gpt-6.2-codex".to_string(),
+            "gpt-6.2-codex-mini".to_string(),
+            "gpt-image-2.6".to_string(),
+        ];
+        let codex_ranked = rank_codex_ignition_models(&codex_live);
+        assert_eq!(
+            codex_ranked,
+            vec!["gpt-6.2-codex-mini", "gpt-6.2-codex", "gpt-6.2-pro"]
+        );
     }
 
     #[test]

@@ -418,8 +418,20 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         disp_label.clone()
     };
 
+    let prev_verified_model = state
+        .scheduler
+        .get(group_key)
+        .and_then(|ts| ts.last_model.clone());
     let req_ts = Utc::now().timestamp();
-    match ignite::execute_ignition_once(&cfg, &mut target_cred, group_key, group_label).await {
+    match ignite::execute_ignition_once(
+        &cfg,
+        &mut target_cred,
+        group_key,
+        group_label,
+        prev_verified_model.as_deref(),
+    )
+    .await
+    {
         Ok(res) => {
             let finish_now = Utc::now().timestamp();
             {
@@ -1068,11 +1080,15 @@ async fn run_poll_and_ignition_cycle_for_client(
                             && due <= now
                             && cfg.ignition_for_client(cid).enabled
                         {
+                            let prev_verified_model = (!ts.rolling_reset)
+                                .then(|| ts.last_model.clone())
+                                .flatten();
                             match ignite::execute_ignition_once(
                                 &cfg,
                                 &mut cred,
                                 &gkey,
                                 &rg.source_label,
+                                prev_verified_model.as_deref(),
                             )
                             .await
                             {

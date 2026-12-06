@@ -597,7 +597,7 @@ impl LamplighterView {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(t("5 小时窗口重置后使用轻量 Gemini Flash 模型触发新一轮计时")),
+                                        .child(t("5 小时窗口重置后从当前账号可用模型中动态选择轻量模型触发新一轮计时")),
                                 ),
                         )
                         .child(
@@ -639,7 +639,7 @@ impl LamplighterView {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(t("5 小时窗口重置后使用非思考模式 Claude / GPT 模型触发新一轮计时")),
+                                        .child(t("5 小时窗口重置后从当前账号可用的 Claude / GPT 模型中动态选择触发新一轮计时")),
                                 ),
                         )
                         .child(
@@ -669,11 +669,22 @@ impl LamplighterView {
                 .border_color(cx.theme().border)
                 .child(
                     div()
+                        .v_flex()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
-                        .font_medium()
-                        .child(t("GPT / Codex 自动点火")),
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(t("GPT / Codex 自动点火")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("5 小时窗口重置后自动拉取当前账号可用模型列表并动态选择轻量模型触发计时")),
+                        ),
                 )
                 .child(
                     Switch::new("ll-prov-ig-codex")

@@ -420,7 +420,7 @@ pub async fn fetch_antigravity_quota(
         });
     }
 
-    // 3. 解析 fetchAvailableModels 获取可用模型列表与补充配额信息
+    // 3. 解析 fetchAvailableModels 获取当前账号真实可用（排除 disabled/deprecated）模型列表与补充配额信息
     let mut available_model_ids = Vec::new();
     let mut fallback_model_quotas: HashMap<String, (Option<f64>, Option<i64>)> = HashMap::new();
     if let Ok((models_code, models_text)) = models_res
@@ -429,6 +429,15 @@ pub async fn fetch_antigravity_quota(
         && let Some(models_obj) = models_json.get("models").and_then(Value::as_object)
     {
         for (model_id, info) in models_obj {
+            let lower_id = model_id.trim().to_ascii_lowercase();
+            let flag_disabled = info.get("disabled").and_then(Value::as_bool) == Some(true)
+                || info.get("deprecated").and_then(Value::as_bool) == Some(true)
+                || lower_id.ends_with("-disabled")
+                || lower_id.ends_with("_disabled")
+                || lower_id.contains("-disabled-");
+            if flag_disabled {
+                continue;
+            }
             available_model_ids.push(model_id.clone());
             if let Some(qinfo) = info.get("quotaInfo") {
                 let pct = parse_remaining_percent(qinfo.get("remainingFraction"));

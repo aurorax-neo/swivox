@@ -77,27 +77,47 @@ fn clear_refused_models_for_group(client_id: &str, group_key: &str) {
     }
 }
 
-/// 观测 5h 窗口的最新重置时间，识别「每次查询都返回 `now + 5h`」的滑动占位状态。
+/// 观测 5h 窗口的最新重置时间与激活态，识别「未启动滑动占位」与 Google `Gemini` 过期后持续 35~40 分钟的幽灵重置占位。
 pub fn observe_five_hour_reset(
     ts: &mut IgnitionTargetState,
     reset_at: Option<i64>,
     now: i64,
     passive: bool,
+    window_active: Option<bool>,
 ) {
     let Some(rst) = reset_at.filter(|v| *v > 0) else {
         return;
     };
-    if !passive && ts.last_seen_at > 0 && ts.last_reset_seen > 0 {
-        let elapsed = now - ts.last_seen_at;
-        let near_5h = ((rst - now) - 18_000).abs() <= 120;
-        let tol = ((elapsed as f64) * 0.02).clamp(3.0, 10.0) as i64;
-        let drifted_with_clock = elapsed >= 2 && ((rst - ts.last_reset_seen) - elapsed).abs() <= tol;
-        ts.rolling_reset = near_5h && drifted_with_clock;
+    if !passive {
+        match window_active {
+            // 上游明确给出未激活/幽灵占位（exact remainingFraction == 1 且无 description）：立即可点火，不等 40 分钟占位坍缩
+            Some(false) => {
+                ts.rolling_reset = true;
+            }
+            // 上游明确给出已激活/已扣减（有 description 或未舍入 remainingFraction < 1.0）：窗口已在真实计时
+            Some(true) => {
+                ts.rolling_reset = false;
+            }
+            // 未知激活态（如 Codex 或旧格式兜底）：沿用随钟漂移检测 + 过期后精确 +5h 幽灵跳变兜底
+            None => {
+                if ts.last_seen_at > 0 && ts.last_reset_seen > 0 {
+                    let elapsed = now - ts.last_seen_at;
+                    let near_5h = ((rst - now) - 18_000).abs() <= 120;
+                    let tol = ((elapsed as f64) * 0.02).clamp(3.0, 10.0) as i64;
+                    let drifted_with_clock =
+                        elapsed >= 2 && ((rst - ts.last_reset_seen) - elapsed).abs() <= tol;
+                    let phantom_jump = ts.last_reset_seen <= now
+                        && ((rst - ts.last_reset_seen) - 18_000).abs() <= 5
+                        && (ts.last_success_at == 0 || now - ts.last_success_at > 16_200);
+                    ts.rolling_reset = (near_5h && drifted_with_clock) || phantom_jump;
+                }
+            }
+        }
     }
     ts.last_reset_seen = rst;
     ts.last_seen_at = now;
     if rst > now && !ts.rolling_reset {
-        // 观测到固定的未来重置时间，说明窗口已在计时，清空失败退避与熔断
+        // 观测到固定的未来重置时间且窗口已真实激活，清空失败退避与熔断
         ts.consecutive_failures = 0;
         ts.retry_at = 0;
         ts.paused_until = 0;
@@ -760,9 +780,10 @@ pub async fn execute_ignition_once(
             });
         }
 
-        // 快速渐进轮询确认该组 5h 窗口真正启动了固定倒计时（规避未计费模型留下的 `now + 18005s` 浮动占位）
+        // 快速渐进轮询确认该组 5h 窗口真正启动了固定倒计时（规避未计费模型留下的 `now + 18005s` 浮动占位与幽灵重置占位）
         let mut baseline_suspect_rst: Option<i64> = None;
         let mut drifted_placeholder = false;
+        let mut seen_inactive_count: u32 = 0;
 
         for wait_ms in [350u64, 1200, 2200, 3000] {
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -781,6 +802,26 @@ pub async fn execute_ignition_once(
             let Some(rst) = w.reset_at.filter(|r| *r > now) else {
                 continue;
             };
+
+            // Antigravity 上游明确给出 5h 激活态时优先使用精确信号：
+            // Some(true) 立即 350ms 确认；Some(false) 绝不误判为已激活，等待落账若仍未激活则切下一模型
+            if cred.provider == "antigravity" {
+                if w.window_active == Some(true) {
+                    return Ok(IgnitionExecutionResult {
+                        model_used: model.clone(),
+                        confirmed_reset_at: rst,
+                        refreshed_groups: groups,
+                    });
+                }
+                if w.window_active == Some(false) {
+                    seen_inactive_count += 1;
+                    if seen_inactive_count >= 3 {
+                        drifted_placeholder = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             // 剩余额度已小于 100% 或剩余秒数显著小于 5h 浮动占位（< 17985s），说明窗口已真实计时
             if cred.provider != "antigravity" || w.remaining_percent < 99.99 || rst - now < 17_985 {
@@ -809,7 +850,10 @@ pub async fn execute_ignition_once(
                             .find(|w| w.is_five_hour)
                             && let Some(rst2) = w2.reset_at.filter(|r| *r > recheck_now)
                         {
-                            if w2.remaining_percent < 99.99 || (rst2 - rst).abs() <= 1 {
+                            if w2.window_active == Some(true)
+                                || (w2.window_active.is_none()
+                                    && (w2.remaining_percent < 99.99 || (rst2 - rst).abs() <= 1))
+                            {
                                 return Ok(IgnitionExecutionResult {
                                     model_used: model.clone(),
                                     confirmed_reset_at: rst2,
@@ -838,7 +882,7 @@ pub async fn execute_ignition_once(
         if drifted_placeholder {
             mark_model_refused_24h(&cred.client_id, group_key, model, start_ts);
             last_send_err = Some(format!(
-                "模型 {model} 未计入「{group_label}」5 小时配额桶（重置时间仍随当前时间浮动）"
+                "模型 {model} 未计入「{group_label}」5 小时配额桶（窗口仍处于未激活/浮动占位状态）"
             ));
             if idx + 1 < max_attempts {
                 continue;
@@ -911,15 +955,14 @@ async fn send_minimal_streaming_prompt(
                         "generationConfig": { "temperature": 0.0 }
                     }
                 });
-                let endpoints = [
-                    "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-                    "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-                ];
+                // 严格锁定 daily-cloudcode-pa，与配额查询同源，瞬时 5xx/网络错误做单次短退避重试而不跨环境回退
+                const ANTIGRAVITY_STREAM_ENDPOINT: &str =
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse";
                 let mut last_net_err = None;
                 let mut got_resp = None;
-                for (ep_idx, ep) in endpoints.iter().enumerate() {
+                for net_attempt in 0..2 {
                     match client
-                        .post(*ep)
+                        .post(ANTIGRAVITY_STREAM_ENDPOINT)
                         .bearer_auth(cred.access_token.trim())
                         .header("Content-Type", "application/json")
                         .json(&body)
@@ -927,7 +970,8 @@ async fn send_minimal_streaming_prompt(
                         .await
                     {
                         Ok(r) => {
-                            if r.status().is_server_error() && ep_idx + 1 < endpoints.len() {
+                            if r.status().is_server_error() && net_attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
                                 continue;
                             }
                             got_resp = Some(r);
@@ -935,6 +979,9 @@ async fn send_minimal_streaming_prompt(
                         }
                         Err(e) => {
                             last_net_err = Some(e.to_string());
+                            if net_attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                            }
                         }
                     }
                 }
@@ -1263,5 +1310,59 @@ mod tests {
         assert!(sse_data_indicates_stream_active(
             r#"{"response":{"candidates":[{"finishReason":"STOP"}]}}"#
         ));
+    }
+
+    #[test]
+    fn phantom_five_hour_reset_immediately_triggers_ignition_without_40m_drift() {
+        let mut cfg = LamplighterConfig::default();
+        cfg.ignition_for_client_mut("antigravity").start_hour = 0;
+        cfg.ignition_for_client_mut("antigravity").end_hour = 23;
+        cfg.ignition_for_client_mut("antigravity").end_grace_minutes = 59;
+
+        // 模拟中午 12:00:00 窗口已过期，12:00:03 上游返回幽灵占位 `old_reset + 18000` 且 `window_active = Some(false)`
+        let old_reset = 1_796_529_600; // 2026-12-06 12:00:00 UTC+8 (approx)
+        let now = old_reset + 3;
+        let phantom_reset = old_reset + 18_000;
+
+        let mut ts = IgnitionTargetState {
+            last_reset_seen: old_reset,
+            last_seen_at: old_reset - 300,
+            last_success_at: old_reset - 18_000,
+            ..Default::default()
+        };
+
+        observe_five_hour_reset(&mut ts, Some(phantom_reset), now, false, Some(false));
+        assert!(ts.rolling_reset);
+        let due = compute_next_ignition_due_for_client(
+            &cfg,
+            "antigravity",
+            &ts,
+            Some(phantom_reset),
+            now,
+        );
+        assert_eq!(due, Some(now));
+
+        // 同样在无 window_active 字段兜底路径下，精确 +18000s 跳变也应识别为幽灵占位
+        let mut ts_fallback = IgnitionTargetState {
+            last_reset_seen: old_reset,
+            last_seen_at: old_reset - 300,
+            last_success_at: old_reset - 18_000,
+            ..Default::default()
+        };
+        observe_five_hour_reset(&mut ts_fallback, Some(phantom_reset), now, false, None);
+        assert!(ts_fallback.rolling_reset);
+
+        // 一旦真实点火激活（window_active == Some(true)），立即关闭 rolling_reset 并排期至新重置点 + 3s
+        let real_reset = now + 18_000;
+        observe_five_hour_reset(&mut ts, Some(real_reset), now + 2, false, Some(true));
+        assert!(!ts.rolling_reset);
+        let next_due = compute_next_ignition_due_for_client(
+            &cfg,
+            "antigravity",
+            &ts,
+            Some(real_reset),
+            now + 2,
+        );
+        assert_eq!(next_due, Some(real_reset + cfg.ignition.grace_seconds as i64));
     }
 }

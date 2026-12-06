@@ -204,6 +204,7 @@ pub fn get_lamplighter_snapshot_for_client(
                             is_five_hour: true,
                             remaining_percent: f64::from(q.hourly_percentage).clamp(0.0, 100.0),
                             reset_at: q.hourly_reset_time,
+                            window_active: None,
                         });
                     }
                     if q.weekly_window_present != Some(false) {
@@ -214,6 +215,7 @@ pub fn get_lamplighter_snapshot_for_client(
                             is_five_hour: false,
                             remaining_percent: f64::from(q.weekly_percentage).clamp(0.0, 100.0),
                             reset_at: q.weekly_reset_time,
+                            window_active: None,
                         });
                     }
                 }
@@ -232,6 +234,7 @@ pub fn get_lamplighter_snapshot_for_client(
                                 is_five_hour: true,
                                 remaining_percent: p5,
                                 reset_at: grp.five_hour_reset_time,
+                                window_active: grp.five_hour_window_active,
                             });
                         }
                         if let Some(p7) = grp.weekly_percentage {
@@ -242,6 +245,7 @@ pub fn get_lamplighter_snapshot_for_client(
                                 is_five_hour: false,
                                 remaining_percent: p7,
                                 reset_at: grp.weekly_reset_time,
+                                window_active: None,
                             });
                         }
                         let sub_gkey = format!(
@@ -521,7 +525,13 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
 
                     let ts_entry = state.scheduler.entry(gkey.clone()).or_default();
                     if let Some(win5) = w5 {
-                        ignite::observe_five_hour_reset(ts_entry, win5.reset_at, finish_now, false);
+                        ignite::observe_five_hour_reset(
+                            ts_entry,
+                            win5.reset_at,
+                            finish_now,
+                            false,
+                            win5.window_active,
+                        );
                     }
                     let next_due = if ignite_enabled && !seven_exhausted {
                         ignite::compute_next_ignition_due_for_client(
@@ -762,10 +772,27 @@ async fn run_poll_and_ignition_cycle_for_client(
             .collect();
         let mut refreshed_account_keys: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut seen_groups_by_account: BTreeMap<String, std::collections::HashSet<String>> =
+            BTreeMap::new();
         let mut updated_views: Vec<MonitoredGroupView> = Vec::new();
 
         let mut active_creds = Vec::new();
         for (cred, base_label) in client_creds {
+            // 凭据认证失败降频：连续 HTTP 401 达 6 次以上且凭据指纹未变化时，从每 5 分钟降频为每 60 分钟探测一次；
+            // 一旦检测到用户重新登录/刷新（指纹变化）或手动刷新（force_active），立即恢复探测。
+            let fp = cred.credential_fingerprint();
+            if let Some(ct) = state.credentials.get_mut(&cred.account_key) {
+                if !ct.fingerprint.is_empty() && ct.fingerprint != fp {
+                    *ct = store::CredentialTrackState::default();
+                } else if !force_active
+                    && ct.problem_kind == "auth"
+                    && ct.consecutive_query_failures >= 6
+                    && ct.last_probe_at > 0
+                    && now - ct.last_probe_at < 3_600
+                {
+                    continue;
+                }
+            }
             if !force_active
                 && cred.provider == "codex"
                 && cfg.passive_skip_seconds > 0
@@ -860,8 +887,12 @@ async fn run_poll_and_ignition_cycle_for_client(
                         pt.checked_at = now;
                     }
 
+                    let seen_for_acc = seen_groups_by_account
+                        .entry(cred.account_key.clone())
+                        .or_default();
                     for rg in raw_groups {
                         let gkey = format!("{}:{}:{}", cred.provider, cred.account_key, rg.raw_group_key);
+                        seen_for_acc.insert(gkey.clone());
                         let full_label = if cred.provider == "antigravity" {
                             format!("{base_label} · {}", rg.source_label)
                         } else {
@@ -1023,13 +1054,20 @@ async fn run_poll_and_ignition_cycle_for_client(
                             ws.read_at = now;
                         }
 
-                        let w5 = rg.windows.iter().find(|w| w.is_five_hour);
+                        let initial_reset_5h =
+                            rg.windows.iter().find(|w| w.is_five_hour).and_then(|w| w.reset_at);
+                        let initial_active_5h = rg
+                            .windows
+                            .iter()
+                            .find(|w| w.is_five_hour)
+                            .and_then(|w| w.window_active);
+                        let has_five_hour = rg.windows.iter().any(|w| w.is_five_hour);
                         let seven_exhausted = rg
                             .windows
                             .iter()
                             .any(|w| !w.is_five_hour && w.remaining_percent <= 0.01);
                         let ignite_supported =
-                            provider_supports_ignition(&cred.provider) && w5.is_some();
+                            provider_supports_ignition(&cred.provider) && has_five_hour;
                         let ignite_enabled = ignite_supported
                             && if cred.provider == "antigravity" {
                                 cfg.is_antigravity_group_ignite_enabled(&rg.source_label)
@@ -1051,8 +1089,14 @@ async fn run_poll_and_ignition_cycle_for_client(
                             ts.retry_at = 0;
                         }
                         let was_rolling = ts.rolling_reset;
-                        if let Some(win5) = w5 {
-                            ignite::observe_five_hour_reset(ts, win5.reset_at, now, false);
+                        if has_five_hour {
+                            ignite::observe_five_hour_reset(
+                                ts,
+                                initial_reset_5h,
+                                now,
+                                false,
+                                initial_active_5h,
+                            );
                         }
                         if !was_rolling
                             && ts.rolling_reset
@@ -1069,13 +1113,14 @@ async fn run_poll_and_ignition_cycle_for_client(
                                 &cfg,
                                 cid,
                                 ts,
-                                w5.and_then(|w| w.reset_at),
+                                initial_reset_5h,
                                 now,
                             )
                         } else {
                             None
                         };
 
+                        let mut current_windows = rg.windows;
                         if let Some(due) = next_due
                             && due <= now
                             && cfg.ignition_for_client(cid).enabled
@@ -1102,6 +1147,31 @@ async fn run_poll_and_ignition_cycle_for_client(
                                     ts.rolling_reset = false;
                                     ts.last_reset_seen = res.confirmed_reset_at;
                                     ts.last_seen_at = now;
+                                    if let Some(refreshed_grp) = res
+                                        .refreshed_groups
+                                        .into_iter()
+                                        .find(|g| g.raw_group_key == rg.raw_group_key)
+                                    {
+                                        let gs = state.groups.entry(gkey.clone()).or_default();
+                                        gs.last_seen = now;
+                                        gs.active_windows = Some(
+                                            refreshed_grp
+                                                .windows
+                                                .iter()
+                                                .map(|w| w.id.clone())
+                                                .collect(),
+                                        );
+                                        for w in &refreshed_grp.windows {
+                                            let ws = gs.windows.entry(w.id.clone()).or_default();
+                                            ws.remaining = w.remaining_percent;
+                                            ws.reset = w.reset_at.unwrap_or(0);
+                                            ws.read_at = now;
+                                            ws.notified_severity =
+                                                severity_for_remaining(&cfg, w.remaining_percent);
+                                            ws.exhausted = ws.notified_severity >= 4;
+                                        }
+                                        current_windows = refreshed_grp.windows;
+                                    }
                                     next_due = ignite::compute_next_ignition_due_for_client(
                                         &cfg,
                                         cid,
@@ -1160,7 +1230,7 @@ async fn run_poll_and_ignition_cycle_for_client(
                                         &cfg,
                                         cid,
                                         ts,
-                                        w5.and_then(|w| w.reset_at),
+                                        initial_reset_5h,
                                         now,
                                     );
                                 }
@@ -1180,7 +1250,7 @@ async fn run_poll_and_ignition_cycle_for_client(
                             weight,
                             custom_weight,
                             effective_proxy: effective_proxy.clone(),
-                            windows: rg.windows,
+                            windows: current_windows,
                             ignite_supported,
                             ignite_enabled,
                             seven_day_exhausted: seven_exhausted,
@@ -1203,8 +1273,14 @@ async fn run_poll_and_ignition_cycle_for_client(
                     {
                         let ct = state.credentials.entry(cred.account_key.clone()).or_default();
                         ct.consecutive_query_failures += 1;
+                        ct.last_probe_at = now;
+                        ct.fingerprint = cred.credential_fingerprint();
                         if ct.first_failure_at == 0 {
                             ct.first_failure_at = now;
+                        }
+                        if ct.consecutive_query_failures >= 6 && ct.problem_kind.is_empty() {
+                            ct.problem_kind = "auth".to_string();
+                            ct.summary = msg.chars().take(160).collect();
                         }
                         if ct.consecutive_query_failures >= 3
                             && now - ct.first_failure_at >= 1800
@@ -1212,7 +1288,6 @@ async fn run_poll_and_ignition_cycle_for_client(
                         {
                             ct.problem_kind = "auth".to_string();
                             ct.summary = msg.chars().take(160).collect();
-                            ct.fingerprint = cred.credential_fingerprint();
                             ct.notified = true;
                             pending_notifications.push(notify::OutboundNotification {
                                 kind: "credential".to_string(),
@@ -1229,6 +1304,15 @@ async fn run_poll_and_ignition_cycle_for_client(
                 }
             }
         }
+
+        prune_stale_client_state(
+            &mut state,
+            cid,
+            cfg.provider_rule(cid).monitor,
+            &valid_account_keys,
+            &seen_groups_by_account,
+            now,
+        );
 
         if cid == "codex" {
             let reset_msgs = notify::poll_did_codex_reset(&cfg, &mut state.codex_reset).await;
@@ -1269,11 +1353,122 @@ async fn run_poll_and_ignition_cycle_for_client(
     Ok(())
 }
 
+const STALE_GROUP_PRUNE_SECS: i64 = 3 * 86_400;
+
+/// 清理已移除账号的持久化残留，以及活跃账号连续 3 天未被上游返回的僵尸分组（如上游禁用 `claude_gpt` 后残留的历史项）。
+fn prune_stale_client_state(
+    state: &mut store::LamplighterState,
+    cid: &str,
+    monitor_enabled: bool,
+    valid_account_keys: &std::collections::HashSet<String>,
+    seen_groups_by_account: &BTreeMap<String, std::collections::HashSet<String>>,
+    now: i64,
+) {
+    let mut stale_group_keys: Vec<String> = Vec::new();
+    for (gkey, gs) in &state.groups {
+        let matched_valid_acc = valid_account_keys
+            .iter()
+            .find(|acc_key| gkey.starts_with(&format!("{cid}:{acc_key}:")));
+        let should_prune = match matched_valid_acc {
+            None => monitor_enabled,
+            Some(acc_key) => seen_groups_by_account.get(acc_key).is_some_and(|seen| {
+                !seen.contains(gkey)
+                    && gs.last_seen > 0
+                    && now - gs.last_seen > STALE_GROUP_PRUNE_SECS
+            }),
+        };
+        if should_prune {
+            stale_group_keys.push(gkey.clone());
+        }
+    }
+    for gkey in &stale_group_keys {
+        state.groups.remove(gkey);
+        state.scheduler.remove(gkey);
+    }
+    if monitor_enabled {
+        state.scheduler.retain(|gkey, _| {
+            valid_account_keys
+                .iter()
+                .any(|acc_key| gkey.starts_with(&format!("{cid}:{acc_key}:")))
+                && !stale_group_keys.contains(gkey)
+        });
+        state
+            .plans
+            .retain(|acc_key, _| valid_account_keys.contains(acc_key));
+        state
+            .credentials
+            .retain(|acc_key, _| valid_account_keys.contains(acc_key));
+    }
+}
+
+/// 规划下一次后台调度唤醒延迟（秒）与目标客户端（`None` = 全量客户端整点轮询，`Some(cid)` = 单客户端定向唤醒）。
+/// 移除无效的 `reset - 30s` 提前探针，仅在无点火排期覆盖 `[rst, rst + 60]` 时保留单次 `rst + 5s` 过期后探针，
+/// 并在 8 秒窗口内聚合密集唤醒（最小唤醒间隔 10 秒），避免短时间高频并发冲击上游。
+fn plan_next_scheduler_wake(
+    groups_by_client: &BTreeMap<String, Vec<MonitoredGroupView>>,
+    now: i64,
+    poll_interval_seconds: u64,
+) -> (u64, Option<&'static str>) {
+    let poll_int = poll_interval_seconds.max(60) as i64;
+    let regular_poll = ((now / poll_int) + 1) * poll_int;
+
+    let mut special_events: Vec<(i64, &'static str)> = Vec::new();
+    for (cid, groups) in groups_by_client {
+        let norm_cid = normalize_client_id(cid);
+        for g in groups {
+            if let Some(ig) = g.next_ignition_at
+                && ig > now
+                && ig < regular_poll
+            {
+                special_events.push((ig, norm_cid));
+            }
+            for w in &g.windows {
+                if let Some(rst) = w.reset_at {
+                    let covered_by_ignition = g
+                        .next_ignition_at
+                        .is_some_and(|ig| ig >= rst && ig <= rst + 60);
+                    let probe = rst + 5;
+                    if !covered_by_ignition && probe > now && probe < regular_poll {
+                        special_events.push((probe, norm_cid));
+                    }
+                }
+            }
+        }
+    }
+
+    if special_events.is_empty() {
+        return ((regular_poll - now).clamp(10, 300) as u64, None);
+    }
+
+    special_events.sort_by_key(|(t, _)| *t);
+    let earliest = special_events[0].0;
+    if regular_poll - earliest <= 15 {
+        return ((regular_poll - now).clamp(10, 300) as u64, None);
+    }
+
+    let coalesce_horizon = (earliest + 8).min(regular_poll);
+    let mut wake_at = earliest;
+    let mut due_clients: Vec<&'static str> = Vec::new();
+    for (ts, cid) in &special_events {
+        if *ts <= coalesce_horizon {
+            if *ts > wake_at {
+                wake_at = *ts;
+            }
+            if !due_clients.contains(cid) {
+                due_clients.push(*cid);
+            }
+        }
+    }
+
+    let target_client = (due_clients.len() == 1).then_some(due_clients[0]);
+    ((wake_at - now).clamp(10, 300) as u64, target_client)
+}
+
 async fn run_poll_and_ignition_cycle(force_active: bool) -> anyhow::Result<()> {
     run_poll_and_ignition_cycle_for_client(None, force_active).await
 }
 
-/// 启动全局单例 Lamplighter 后台调度守护（整点对齐轮询 + 重置前后 30 秒探针 + 自动点火唤醒 + MCP 服务同步）。
+/// 启动全局单例 Lamplighter 后台调度守护（整点对齐轮询 + 聚合单次过期后探针 + 单客户端定向点火唤醒 + MCP 服务同步）。
 pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
     let slot = ENGINE_STARTED.get_or_init(|| Mutex::new(false));
     if let Ok(mut guard) = slot.lock() {
@@ -1297,35 +1492,162 @@ pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
             mcp::sync_mcp_server(&handle_for_mcp, cfg.mcp_enabled, &cfg.mcp_listen, &cfg.mcp_key);
 
             let now = Utc::now().timestamp();
-            let poll_int = cfg.poll_interval_seconds.max(60) as i64;
-            let mut next_wake = ((now / poll_int) + 1) * poll_int;
+            let (sleep_secs, target_client) = runtime_cache()
+                .lock()
+                .ok()
+                .map(|cache| {
+                    plan_next_scheduler_wake(
+                        &cache.groups_by_client,
+                        now,
+                        cfg.poll_interval_seconds,
+                    )
+                })
+                .unwrap_or((cfg.poll_interval_seconds.clamp(10, 300), None));
 
-            // 检查是否有更早的自动点火时间或 reset ± 30s 探针时间
-            if let Ok(cache) = runtime_cache().lock() {
-                for g in cache.groups_by_client.values().flatten() {
-                    if let Some(ig) = g.next_ignition_at
-                        && ig > now
-                        && ig < next_wake
-                    {
-                        next_wake = ig;
-                    }
-                    for w in &g.windows {
-                        if let Some(rst) = w.reset_at {
-                            for probe in [rst - 30, rst + 30] {
-                                if probe > now && probe < next_wake {
-                                    next_wake = probe;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let sleep_secs = (next_wake - now).clamp(5, 300) as u64;
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
             if store::load_config().enabled {
-                let _ = run_poll_and_ignition_cycle(false).await;
+                let _ = run_poll_and_ignition_cycle_for_client(target_client, false).await;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_group(
+        client_id: &str,
+        group_key: &str,
+        reset_at: Option<i64>,
+        next_ignition_at: Option<i64>,
+    ) -> MonitoredGroupView {
+        MonitoredGroupView {
+            client_id: client_id.to_string(),
+            group_key: group_key.to_string(),
+            account_key: format!("acc:{group_key}"),
+            provider: client_id.to_string(),
+            account_email: "test@example.com".to_string(),
+            source_kind: "swivox_ag".to_string(),
+            display_label: group_key.to_string(),
+            group_title: "Gemini".to_string(),
+            plan_name: "PRO".to_string(),
+            weight: 1.0,
+            custom_weight: false,
+            effective_proxy: "direct".to_string(),
+            windows: vec![providers::QuotaWindowReading {
+                id: "five-hour".to_string(),
+                short_label: "5h".to_string(),
+                display_label: "5 小时".to_string(),
+                is_five_hour: true,
+                remaining_percent: 100.0,
+                reset_at,
+                window_active: Some(true),
+            }],
+            ignite_supported: true,
+            ignite_enabled: next_ignition_at.is_some(),
+            seven_day_exhausted: false,
+            next_ignition_at,
+            last_ignition_at: None,
+            last_ignition_model: None,
+            paused_reason: None,
+            last_updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn coalesces_clustered_ignitions_and_isolates_target_client() {
+        let now = 1_800_000_000; // 整点对齐 300s -> next regular poll = now + 300
+        let mut map: BTreeMap<String, Vec<MonitoredGroupView>> = BTreeMap::new();
+        // 两个 Antigravity 组在 120s 与 125s 到期（5s 间隔），均带有 next_ignition_at = rst + 3
+        map.insert(
+            "antigravity".to_string(),
+            vec![
+                sample_group("antigravity", "g1", Some(now + 117), Some(now + 120)),
+                sample_group("antigravity", "g2", Some(now + 122), Some(now + 125)),
+            ],
+        );
+        // Codex 组在远端（500s 后）才过期
+        map.insert(
+            "codex".to_string(),
+            vec![sample_group("codex", "c1", Some(now + 500), Some(now + 503))],
+        );
+
+        let (sleep_secs, target) = plan_next_scheduler_wake(&map, now, 300);
+        // 不再在 rst - 30 (now + 87) 唤醒，而是将 now + 120 与 now + 125 聚合到 125s，且仅唤醒 antigravity
+        assert_eq!(sleep_secs, 125);
+        assert_eq!(target, Some("antigravity"));
+    }
+
+    #[test]
+    fn prunes_stale_zombie_groups_while_preserving_active_ones() {
+        let now = 1_800_500_000;
+        let mut state = store::LamplighterState::default();
+        let active_key = "antigravity:swivox_ag:acc1:antigravity:gemini".to_string();
+        let zombie_key = "antigravity:swivox_ag:acc1:antigravity:claude_gpt".to_string();
+        let recent_missing_key = "antigravity:swivox_ag:acc1:antigravity:argon".to_string();
+        let removed_acc_key = "antigravity:swivox_ag:deleted:antigravity:gemini".to_string();
+
+        state.groups.insert(
+            active_key.clone(),
+            store::GroupAlertState {
+                label: "Active".to_string(),
+                last_seen: now,
+                ..Default::default()
+            },
+        );
+        state.groups.insert(
+            zombie_key.clone(),
+            store::GroupAlertState {
+                label: "Zombie".to_string(),
+                last_seen: now - (4 * 86_400),
+                ..Default::default()
+            },
+        );
+        state.groups.insert(
+            recent_missing_key.clone(),
+            store::GroupAlertState {
+                label: "Recent".to_string(),
+                last_seen: now - 3600,
+                ..Default::default()
+            },
+        );
+        state.groups.insert(
+            removed_acc_key.clone(),
+            store::GroupAlertState {
+                label: "Removed".to_string(),
+                last_seen: now - 60,
+                ..Default::default()
+            },
+        );
+        for k in [&active_key, &zombie_key, &recent_missing_key, &removed_acc_key] {
+            state
+                .scheduler
+                .insert(k.clone(), store::IgnitionTargetState::default());
+        }
+
+        let valid_accounts: std::collections::HashSet<String> =
+            ["swivox_ag:acc1".to_string()].into_iter().collect();
+        let mut seen_by_acc = BTreeMap::new();
+        seen_by_acc.insert(
+            "swivox_ag:acc1".to_string(),
+            [active_key.clone()].into_iter().collect(),
+        );
+
+        prune_stale_client_state(
+            &mut state,
+            "antigravity",
+            true,
+            &valid_accounts,
+            &seen_by_acc,
+            now,
+        );
+
+        assert!(state.groups.contains_key(&active_key));
+        assert!(state.groups.contains_key(&recent_missing_key));
+        assert!(!state.groups.contains_key(&zombie_key));
+        assert!(!state.groups.contains_key(&removed_acc_key));
+        assert!(!state.scheduler.contains_key(&zombie_key));
+        assert!(!state.scheduler.contains_key(&removed_acc_key));
+    }
 }

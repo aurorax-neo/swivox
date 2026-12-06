@@ -26,6 +26,10 @@ pub struct QuotaWindowReading {
     pub remaining_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<i64>,
+    /// 窗口精确激活态（目前由 Antigravity `retrieveUserQuotaSummary` 5h 桶提供）：
+    /// `Some(true)` = 窗口已在倒计时，`Some(false)` = 未启动或过期后幽灵占位，`None` = 未知。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +418,7 @@ async fn query_codex_quota(
                 is_five_hour: is_5h,
                 remaining_percent: remaining,
                 reset_at,
+                window_active: None,
             });
         }
 
@@ -486,6 +491,7 @@ async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result
                 is_five_hour: true,
                 remaining_percent: pct_5h,
                 reset_at: g.five_hour_reset_time,
+                window_active: g.five_hour_window_active,
             });
         }
         if let Some(pct_7d) = g.weekly_percentage {
@@ -496,6 +502,7 @@ async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result
                 is_five_hour: false,
                 remaining_percent: pct_7d,
                 reset_at: g.weekly_reset_time,
+                window_active: None,
             });
         }
         groups.push(RawQuotaGroup {
@@ -563,6 +570,7 @@ pub fn parse_passive_response_headers(
                 is_five_hour: is_5h,
                 remaining_percent: (100.0 - used).clamp(0.0, 100.0),
                 reset_at,
+                window_active: None,
             });
         }
         if !wins.is_empty() {

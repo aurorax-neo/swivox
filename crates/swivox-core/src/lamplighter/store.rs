@@ -125,6 +125,8 @@ pub struct CredentialTrackState {
     pub from_ignition: bool,
     pub consecutive_query_failures: u32,
     pub first_failure_at: i64,
+    /// 最近一次触发认证失败探测的 Unix 秒时间戳（用于连续 401 时从 5 分钟降频为 60 分钟）。
+    pub last_probe_at: i64,
     pub notified: bool,
     pub fingerprint_changed: bool,
 }

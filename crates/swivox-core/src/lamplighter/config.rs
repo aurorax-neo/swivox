@@ -335,6 +335,7 @@ impl LamplighterConfig {
 
         self.ignition.start_hour = self.ignition.start_hour.min(23);
         self.ignition.end_hour = self.ignition.end_hour.min(23);
+        self.ignition.end_grace_minutes = self.ignition.end_grace_minutes.min(180);
         self.ignition.failure_retry_seconds = self.ignition.failure_retry_seconds.max(60);
         self.ignition.failure_backoff_multiplier =
             self.ignition.failure_backoff_multiplier.clamp(1, 10);
@@ -346,6 +347,7 @@ impl LamplighterConfig {
             let cid = normalize_client_id(&raw_cid).to_string();
             icfg.start_hour = icfg.start_hour.min(23);
             icfg.end_hour = icfg.end_hour.min(23);
+            icfg.end_grace_minutes = icfg.end_grace_minutes.min(180);
             icfg.failure_retry_seconds = icfg.failure_retry_seconds.max(60);
             icfg.failure_backoff_multiplier = icfg.failure_backoff_multiplier.clamp(1, 10);
             icfg.max_transient_failures = icfg.max_transient_failures.clamp(1, 10);

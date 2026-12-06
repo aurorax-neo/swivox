@@ -24,6 +24,7 @@ pub struct LamplighterView {
     poll_secs_input: Entity<InputState>,
     start_hour_input: Entity<InputState>,
     end_hour_input: Entity<InputState>,
+    end_grace_input: Entity<InputState>,
     notice_th_input: Entity<InputState>,
     low_th_input: Entity<InputState>,
     crit_th_input: Entity<InputState>,
@@ -55,6 +56,7 @@ impl LamplighterView {
         let init_poll = draft_cfg.poll_interval_seconds.to_string();
         let init_sh = init_client_ig.start_hour.to_string();
         let init_eh = init_client_ig.end_hour.to_string();
+        let init_eg = init_client_ig.end_grace_minutes.to_string();
         let init_nth = format!("{:.0}", draft_cfg.notice_threshold);
         let init_lth = format!("{:.0}", draft_cfg.low_threshold);
         let init_cth = format!("{:.0}", draft_cfg.critical_threshold);
@@ -87,6 +89,11 @@ impl LamplighterView {
             st.set_value(init_eh, window, cx);
             st
         });
+        let end_grace_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("30");
+            st.set_value(init_eg, window, cx);
+            st
+        });
         let notice_th_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("50");
             st.set_value(init_nth, window, cx);
@@ -117,6 +124,7 @@ impl LamplighterView {
             poll_secs_input,
             start_hour_input,
             end_hour_input,
+            end_grace_input,
             notice_th_input,
             low_th_input,
             crit_th_input,
@@ -135,6 +143,7 @@ impl LamplighterView {
             (&self.poll_secs_input, cfg.poll_interval_seconds.to_string()),
             (&self.start_hour_input, ig.start_hour.to_string()),
             (&self.end_hour_input, ig.end_hour.to_string()),
+            (&self.end_grace_input, ig.end_grace_minutes.to_string()),
             (&self.notice_th_input, format!("{:.0}", cfg.notice_threshold)),
             (&self.low_th_input, format!("{:.0}", cfg.low_threshold)),
             (&self.crit_th_input, format!("{:.0}", cfg.critical_threshold)),
@@ -166,6 +175,9 @@ impl LamplighterView {
             }
             if let Ok(v) = self.end_hour_input.read(cx).value().trim().parse::<u8>() {
                 cig.end_hour = v;
+            }
+            if let Ok(v) = self.end_grace_input.read(cx).value().trim().parse::<u16>() {
+                cig.end_grace_minutes = v;
             }
         }
         if let Ok(v) = self.notice_th_input.read(cx).value().trim().parse::<f64>() {
@@ -807,6 +819,19 @@ impl LamplighterView {
                                             .child(t("结束小时：")),
                                     )
                                     .child(div().w(px(72.)).child(Input::new(&self.end_hour_input))),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t("宽限(分)：")),
+                                    )
+                                    .child(div().w(px(72.)).child(Input::new(&self.end_grace_input))),
                             )
                             .child(
                                 div()

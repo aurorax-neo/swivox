@@ -2277,6 +2277,7 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("5 小时窗口重置后从当前账号可用的 Claude / GPT 模型中动态选择触发新一轮计时", "Dynamically picks from the account's live available Claude / GPT models upon 5h window reset"),
     ("GPT / Codex 自动点火", "GPT / Codex Auto-Ignition"),
     ("5 小时窗口重置后自动拉取当前账号可用模型列表并动态选择轻量模型触发计时", "Fetches the account's live available models upon 5h window reset and dynamically picks a lightweight model"),
+    ("宽限(分)：", "Grace (min):"),
     ("离线 SenseVoice (本机 ONNX)", "Offline SenseVoice (Local ONNX)"),
     ("自定义端点", "Custom Endpoint"),
     ("飞书", "Feishu"),

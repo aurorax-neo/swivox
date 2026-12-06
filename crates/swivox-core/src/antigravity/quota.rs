@@ -13,22 +13,18 @@ use super::oauth::build_http_client_for_proxy;
 pub const ANTIGRAVITY_HUB_USER_AGENT: &str =
     "antigravity/hub/2.28.0 (aidev_client; os_type=windows; arch=amd64; cl=1008300195)";
 
-pub const LOAD_CODE_ASSIST_ENDPOINTS: [&str; 3] = [
+/// Antigravity 桌面版与官方 Cloud Code 统一使用 `daily-cloudcode-pa.googleapis.com`。
+/// 严禁回退到 `cloudcode-pa.googleapis.com`（不同环境配额库，官方重置后仍残留旧数据，会导致额度读数跨环境串源回跳）。
+pub const LOAD_CODE_ASSIST_ENDPOINTS: [&str; 1] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
 ];
 
-pub const QUOTA_SUMMARY_ENDPOINTS: [&str; 3] = [
+pub const QUOTA_SUMMARY_ENDPOINTS: [&str; 1] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
 ];
 
-pub const FETCH_MODELS_ENDPOINTS: [&str; 3] = [
+pub const FETCH_MODELS_ENDPOINTS: [&str; 1] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +37,11 @@ pub struct AntigravityGroupQuota {
     pub five_hour_percentage: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub five_hour_reset_time: Option<i64>,
+    /// 上游 `retrieveUserQuotaSummary` 返回的 5h 窗口精确激活态：
+    /// `Some(true)` 表示窗口已真实开始计时（存在 `description` 或未舍入 `remainingFraction < 1.0`）；
+    /// `Some(false)` 表示窗口尚未启动或处于过期后的幽灵重置占位（精确 `remainingFraction == 1.0` 且无 `description`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_window_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_percentage: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,26 +211,43 @@ async fn post_cloudcode_with_fallback(
 ) -> Result<(u16, String), anyhow::Error> {
     let mut last_err = None;
     for (idx, url) in endpoints.iter().enumerate() {
-        match client
-            .post(*url)
-            .bearer_auth(access_token.trim())
-            .header("User-Agent", ANTIGRAVITY_HUB_USER_AGENT)
-            .header("Content-Type", "application/json")
-            .json(payload)
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let status = resp.status();
-                let code = status.as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                if status.is_success() || code == 401 || code == 403 || idx + 1 == endpoints.len() {
-                    return Ok((code, text));
+        for attempt in 0..2 {
+            match client
+                .post(*url)
+                .bearer_auth(access_token.trim())
+                .header("User-Agent", ANTIGRAVITY_HUB_USER_AGENT)
+                .header("Content-Type", "application/json")
+                .json(payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let code = status.as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let transient = status.is_server_error() || code == 429;
+                    if transient && attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        continue;
+                    }
+                    if status.is_success()
+                        || code == 401
+                        || code == 403
+                        || !transient
+                        || idx + 1 == endpoints.len()
+                    {
+                        return Ok((code, text));
+                    }
+                    last_err = Some(anyhow::anyhow!("HTTP {code}: {text}"));
+                    break;
                 }
-                last_err = Some(anyhow::anyhow!("HTTP {code}: {text}"));
-            }
-            Err(err) => {
-                last_err = Some(err.into());
+                Err(err) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        continue;
+                    }
+                    last_err = Some(err.into());
+                }
             }
         }
     }
@@ -258,6 +276,43 @@ struct QuotaSummaryBucket {
     window: Option<String>,
     remaining_fraction: Option<Value>,
     reset_time: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+fn parse_raw_remaining_fraction(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    let raw = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                let p = pct.trim().parse::<f64>().ok()?;
+                return p.is_finite().then(|| (p / 100.0).clamp(0.0, 1.0));
+            }
+            trimmed.parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    if !raw.is_finite() {
+        return None;
+    }
+    Some(if raw > 1.000_001 {
+        (raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        raw.clamp(0.0, 1.0)
+    })
+}
+
+fn parse_bucket_window_active(bucket: &QuotaSummaryBucket) -> Option<bool> {
+    if bucket
+        .description
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some(true);
+    }
+    parse_raw_remaining_fraction(bucket.remaining_fraction.as_ref()).map(|f| f < 0.999_999_5)
 }
 
 fn parse_remaining_percent(val: Option<&Value>) -> Option<f64> {
@@ -488,6 +543,7 @@ pub async fn fetch_antigravity_quota(
                             display_name: title.to_string(),
                             five_hour_percentage: None,
                             five_hour_reset_time: None,
+                            five_hour_window_active: None,
                             weekly_percentage: None,
                             weekly_reset_time: None,
                             weekly_exhausted: false,
@@ -496,16 +552,19 @@ pub async fn fetch_antigravity_quota(
 
                     let pct = parse_remaining_percent(bucket.remaining_fraction.as_ref());
                     let rst = parse_rfc3339_or_unix(bucket.reset_time.as_deref());
+                    let active_5h = parse_bucket_window_active(&bucket);
                     let win = bucket.window.as_deref().unwrap_or("").to_ascii_lowercase();
                     if win.contains("5h") || win.contains("five") || bid.contains("5h") {
                         entry.five_hour_percentage = pct;
                         entry.five_hour_reset_time = rst;
+                        entry.five_hour_window_active = active_5h;
                     } else if win.contains("week") || bid.contains("week") {
                         entry.weekly_percentage = pct;
                         entry.weekly_reset_time = rst;
                     } else if entry.five_hour_percentage.is_none() {
                         entry.five_hour_percentage = pct;
                         entry.five_hour_reset_time = rst;
+                        entry.five_hour_window_active = active_5h;
                     }
                 }
             }
@@ -540,6 +599,7 @@ pub async fn fetch_antigravity_quota(
                     display_name: title.to_string(),
                     five_hour_percentage: *pct,
                     five_hour_reset_time: *rst,
+                    five_hour_window_active: None,
                     weekly_percentage: None,
                     weekly_reset_time: None,
                     weekly_exhausted: false,
@@ -566,6 +626,7 @@ pub async fn fetch_antigravity_quota(
                     grp.five_hour_percentage = None;
                     grp.five_hour_reset_time = None;
                 }
+                grp.five_hour_window_active = None;
             }
             if let Some(weekly) = grp.weekly_percentage
                 && weekly <= 1.5
@@ -626,5 +687,45 @@ mod tests {
             "ENTERPRISE"
         );
         assert_eq!(normalize_subscription_tier(None), "FREE");
+    }
+
+    #[test]
+    fn detects_active_vs_phantom_five_hour_quota_buckets() {
+        // 未启动或 40 分钟幽灵重置占位：精确 remainingFraction = 1 且无 description
+        let phantom = QuotaSummaryBucket {
+            bucket_id: Some("gemini-5h".to_string()),
+            window: Some("5h".to_string()),
+            remaining_fraction: Some(json!(1)),
+            reset_time: Some("2026-12-06T19:40:09Z".to_string()),
+            description: None,
+        };
+        assert_eq!(parse_bucket_window_active(&phantom), Some(false));
+
+        // 刚点火微小扣减（舍入后显示 100.0%，但原始 remainingFraction = 0.99999565）
+        let micro_used = QuotaSummaryBucket {
+            bucket_id: Some("gemini-5h".to_string()),
+            window: Some("5h".to_string()),
+            remaining_fraction: Some(json!(0.99999565)),
+            reset_time: Some("2026-12-06T19:01:30Z".to_string()),
+            description: None,
+        };
+        assert_eq!(parse_remaining_percent(micro_used.remaining_fraction.as_ref()), Some(100.0));
+        assert_eq!(parse_bucket_window_active(&micro_used), Some(true));
+
+        // 有上游活跃计时 description，即便 remainingFraction 为 1 也判定已激活
+        let with_desc = QuotaSummaryBucket {
+            bucket_id: Some("3p-5h".to_string()),
+            window: Some("5h".to_string()),
+            remaining_fraction: Some(json!(1)),
+            reset_time: Some("2026-12-06T19:00:00Z".to_string()),
+            description: Some("You have used some of your 5-hour limit, it will fully refresh in 4h 59m.".to_string()),
+        };
+        assert_eq!(parse_bucket_window_active(&with_desc), Some(true));
+
+        // 严格锁定单环境端点，绝不跨环境回退至 cloudcode-pa.googleapis.com
+        assert_eq!(QUOTA_SUMMARY_ENDPOINTS.len(), 1);
+        assert!(QUOTA_SUMMARY_ENDPOINTS[0].starts_with("https://daily-cloudcode-pa.googleapis.com/"));
+        assert_eq!(LOAD_CODE_ASSIST_ENDPOINTS.len(), 1);
+        assert_eq!(FETCH_MODELS_ENDPOINTS.len(), 1);
     }
 }

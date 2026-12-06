@@ -19,12 +19,57 @@ pub mod user_scripts;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::*;
 
 use crate::routes::{StatusTone, status_label, status_tone};
 use crate::widgets::{AppBadge, AppButton};
+
+/// 对可能包含超长无空格 URL / JSON / Base64 / 错误堆栈的提示文本进行长度收敛与零宽软断行注入，
+/// 防止 GPUI 单词不折行机制将连续 ASCII 串撑出弹窗或 Toast 卡片边界。
+pub fn soft_wrap_long_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(max_chars * 4));
+    let mut visible_count = 0usize;
+    let mut unbroken_ascii = 0usize;
+    let mut truncated = false;
+
+    for ch in trimmed.chars() {
+        if visible_count >= max_chars {
+            truncated = true;
+            break;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        out.push(ch);
+        visible_count += 1;
+
+        if ch.is_whitespace() || !ch.is_ascii() {
+            unbroken_ascii = 0;
+        } else {
+            unbroken_ascii += 1;
+            let natural_break = matches!(
+                ch,
+                '/' | '?' | '&' | '=' | ':' | ',' | ';' | '-' | '_' | '.' | '}' | ']'
+            ) && unbroken_ascii >= 12;
+            if natural_break || unbroken_ascii >= 26 {
+                out.push('\u{200B}');
+                unbroken_ascii = 0;
+            }
+        }
+    }
+
+    if truncated {
+        out.push('…');
+    }
+    out
+}
 
 /// 渲染全局统一居中遮罩二次确认弹窗（`deferred` + 全窗半透明遮罩 + `.occlude()`，0 布局位移）。
 pub fn modal_dialog_overlay<F>(
@@ -73,6 +118,7 @@ where
                     .v_flex()
                     .w(px(740.))
                     .max_w_full()
+                    .overflow_hidden()
                     .gap_4()
                     .p_5()
                     .rounded(px(12.))
@@ -94,6 +140,7 @@ where
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
                                     .text_base()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
@@ -111,9 +158,13 @@ where
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(360.))
+                            .overflow_y_scrollbar()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(body.into()),
+                            .child(soft_wrap_long_text(body.into().as_ref(), 1200)),
                     )
                     .child(
                         div()

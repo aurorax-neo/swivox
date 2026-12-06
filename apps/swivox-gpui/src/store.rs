@@ -1925,15 +1925,9 @@ impl AppStore {
             async move { commands::test_relay_profile(profile).await },
             move |store, res, cx| {
                 store.testing_profile_id = None;
-                let detail = if res.payload.response_preview.trim().is_empty() {
-                    res.message
-                } else {
-                    let preview: String = res.payload.response_preview.chars().take(120).collect();
-                    format!("{} · {}", res.message, preview)
-                };
                 store.set_notice(
                     format!("{} ({name})", t("发送 hi 测试")),
-                    detail,
+                    res.message,
                     &res.status,
                     cx,
                 );

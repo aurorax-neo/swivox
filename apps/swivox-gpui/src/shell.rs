@@ -721,6 +721,9 @@ impl ManagerShell {
             ),
         };
 
+        let wrapped_message = views::soft_wrap_long_text(&notice.message, 220);
+        let has_message = !wrapped_message.is_empty();
+
         Some(
             deferred(
                 div()
@@ -736,9 +739,10 @@ impl ManagerShell {
                             .id("floating-toast-card")
                             .occlude()
                             .h_flex()
-                            .min_w(px(320.))
-                            .max_w(px(560.))
-                            .items_center()
+                            .w(px(580.))
+                            .max_w_full()
+                            .overflow_hidden()
+                            .items_start()
                             .justify_between()
                             .gap_3()
                             .px_4()
@@ -753,33 +757,57 @@ impl ManagerShell {
                                     .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .items_center()
+                                    .overflow_hidden()
+                                    .items_start()
                                     .gap_2p5()
-                                    .child(Icon::new(icon_name).small().text_color(icon_color))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(notice.title),
+                                            .pt_0p5()
+                                            .flex_shrink_0()
+                                            .child(Icon::new(icon_name).small().text_color(icon_color)),
                                     )
                                     .child(
                                         div()
+                                            .v_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(notice.message),
+                                            .overflow_hidden()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(notice.title),
+                                            )
+                                            .when(has_message, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .max_h(px(90.))
+                                                        .overflow_hidden()
+                                                        .text_xs()
+                                                        .line_height(px(18.))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(wrapped_message),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
-                                AppButton::new("dismiss-floating-notice")
-                                    .ghost()
-                                    .small_icon()
-                                    .icon(IconName::X)
-                                    .on_click(move |_, _, cx| {
-                                        store_dismiss.update(cx, |s, cx| s.clear_notice(cx));
-                                    }),
+                                div().flex_shrink_0().child(
+                                    AppButton::new("dismiss-floating-notice")
+                                        .ghost()
+                                        .small_icon()
+                                        .icon(IconName::X)
+                                        .on_click(move |_, _, cx| {
+                                            store_dismiss.update(cx, |s, cx| s.clear_notice(cx));
+                                        }),
+                                ),
                             ),
                     ),
             )

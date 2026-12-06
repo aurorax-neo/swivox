@@ -203,7 +203,10 @@ pub fn load_antigravity_state() -> AntigravityState {
 }
 
 fn load_antigravity_state_unlocked() -> AntigravityState {
-    crate::settings::load_json_state_or_quarantine(&crate::paths::default_antigravity_state_path())
+    let mut st: AntigravityState =
+        crate::settings::load_json_state_or_quarantine(&crate::paths::default_antigravity_state_path());
+    st.enable_ui_localization = false;
+    st
 }
 
 pub fn save_antigravity_state(state: &AntigravityState) -> anyhow::Result<()> {
@@ -214,7 +217,9 @@ pub fn save_antigravity_state(state: &AntigravityState) -> anyhow::Result<()> {
 fn save_antigravity_state_unlocked(state: &AntigravityState) -> anyhow::Result<()> {
     // 统一走 settings::atomic_write：唯一临时文件名 + 一开始即 0600。
     let path = crate::paths::default_antigravity_state_path();
-    let serialized = serde_json::to_string_pretty(state)?;
+    let mut sanitized = state.clone();
+    sanitized.enable_ui_localization = false;
+    let serialized = serde_json::to_string_pretty(&sanitized)?;
     crate::settings::atomic_write(&path, serialized.as_bytes())
         .with_context(|| format!("写入 Antigravity 状态失败: {}", path.display()))
 }
@@ -867,19 +872,11 @@ pub async fn switch_active_account_with_mode(
     };
     let has_account_proxy_override = !matches!(acc.proxy_mode.trim(), "" | "inherit");
 
-    let apply_for_target = |kind: AntigravityClientKind| -> anyhow::Result<()> {
+    let apply_target_files = |kind: AntigravityClientKind| -> anyhow::Result<()> {
         let data_dir = user_data_dir_for(kind);
         if let Some(ref dev) = acc.device_profile {
             let _ = write_device_profile_to_storage_json(&storage_json_path(&data_dir), dev);
         }
-        keyring::write_system_keyring_and_gemini_files(
-            &acc.email,
-            &acc.token.access_token,
-            &acc.token.refresh_token,
-            acc.token.expiry_timestamp,
-            acc.token.id_token.as_deref(),
-            acc.token.project_id.as_deref(),
-        )?;
         db::write_credentials_to_state_vscdb(
             &state_vscdb_path(&data_dir),
             &acc.email,
@@ -893,13 +890,24 @@ pub async fn switch_active_account_with_mode(
         )?;
         Ok(())
     };
+    let write_global_credentials = || -> anyhow::Result<()> {
+        keyring::write_system_keyring_and_gemini_files(
+            &acc.email,
+            &acc.token.access_token,
+            &acc.token.refresh_token,
+            acc.token.expiry_timestamp,
+            acc.token.id_token.as_deref(),
+            acc.token.project_id.as_deref(),
+        )
+    };
 
     let mode = switch_mode.trim().to_ascii_lowercase();
     match mode.as_str() {
         "write_only" | "only" => {
-            apply_for_target(AntigravityClientKind::Desktop)?;
+            write_global_credentials()?;
+            apply_target_files(AntigravityClientKind::Desktop)?;
             if user_data_dir_for(AntigravityClientKind::Ide).exists() {
-                let _ = apply_for_target(AntigravityClientKind::Ide);
+                let _ = apply_target_files(AntigravityClientKind::Ide);
             }
             Ok(format!(
                 "已将 {} 写入本机 Antigravity 凭据与设备指纹（重启客户端后生效）。",
@@ -908,7 +916,8 @@ pub async fn switch_active_account_with_mode(
         }
         "ide_restart" | "ide" => {
             let _ = stop_antigravity_target(true);
-            apply_for_target(AntigravityClientKind::Ide)?;
+            write_global_credentials()?;
+            apply_target_files(AntigravityClientKind::Ide)?;
             launch_antigravity_instance(
                 AntigravityClientKind::Ide,
                 Some(&state.custom_desktop_path),
@@ -925,9 +934,10 @@ pub async fn switch_active_account_with_mode(
         }
         "desktop_restart" => {
             let _ = stop_antigravity_target(false);
-            apply_for_target(AntigravityClientKind::Desktop)?;
+            write_global_credentials()?;
+            apply_target_files(AntigravityClientKind::Desktop)?;
             if user_data_dir_for(AntigravityClientKind::Ide).exists() {
-                let _ = apply_for_target(AntigravityClientKind::Ide);
+                let _ = apply_target_files(AntigravityClientKind::Ide);
             }
             launch_antigravity_instance(
                 AntigravityClientKind::Desktop,
@@ -944,9 +954,8 @@ pub async fn switch_active_account_with_mode(
             ))
         }
         _ => {
-            apply_for_target(AntigravityClientKind::Desktop)?;
             if user_data_dir_for(AntigravityClientKind::Ide).exists() {
-                let _ = apply_for_target(AntigravityClientKind::Ide);
+                let _ = apply_target_files(AntigravityClientKind::Ide);
             }
             let desktop_inst = discover_installation(
                 AntigravityClientKind::Desktop,
@@ -963,8 +972,11 @@ pub async fn switch_active_account_with_mode(
 
             if desktop_inst.running {
                 if !needs_full_restart_for_proxy {
+                    // 先写 state.vscdb，待旧 language_server 结束瞬间写入一次全局钥匙串与 .gemini 文件
+                    apply_target_files(AntigravityClientKind::Desktop)?;
                     let hot_ok = process::hot_reload_desktop_language_server(|| {
-                        let _ = apply_for_target(AntigravityClientKind::Desktop);
+                        let _ = write_global_credentials();
+                        let _ = apply_target_files(AntigravityClientKind::Desktop);
                     });
                     if hot_ok {
                         return Ok(format!(
@@ -974,8 +986,9 @@ pub async fn switch_active_account_with_mode(
                     }
                 }
                 let _ = stop_antigravity_target(false);
-                apply_for_target(AntigravityClientKind::Desktop)?;
             }
+            write_global_credentials()?;
+            apply_target_files(AntigravityClientKind::Desktop)?;
             if desktop_inst.found {
                 launch_antigravity_instance(
                     AntigravityClientKind::Desktop,

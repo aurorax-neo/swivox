@@ -340,6 +340,7 @@ pub async fn save_antigravity_enhance_settings(
     enable_context_ring: bool,
     cdp_port: u16,
 ) -> CommandResult<AntigravityEnhanceSyncPayload> {
+    let _ = enable_ui_localization;
     let effective_port = if cdp_port == 0 {
         DEFAULT_ANTIGRAVITY_CDP_PORT
     } else {
@@ -356,7 +357,7 @@ pub async fn save_antigravity_enhance_settings(
             _ => "inherit".to_string(),
         };
         state.launch_proxy_url = launch_proxy_url.trim().to_string();
-        state.enable_ui_localization = enable_ui_localization;
+        state.enable_ui_localization = false;
         state.enable_context_ring = enable_context_ring;
         state.cdp_port = effective_port;
     });
@@ -371,13 +372,9 @@ pub async fn save_antigravity_enhance_settings(
         );
     }
 
-    // 立即向运行中页面热同步（含自动发现的 DevToolsActivePort，关闭汉化开关时瞬间还原英文原文，零重启！）
-    let enhance = antigravity::apply_cdp_enhancements_once(
-        effective_port,
-        enable_ui_localization,
-        enable_context_ring,
-    )
-    .await;
+    // 立即向运行中页面热同步（含自动发现的 DevToolsActivePort）
+    let enhance =
+        antigravity::apply_cdp_enhancements_once(effective_port, false, enable_context_ring).await;
 
     let msg = if enhance.connected {
         format!(
@@ -404,12 +401,8 @@ pub async fn sync_antigravity_enhance_now() -> CommandResult<AntigravityEnhanceS
     } else {
         state.cdp_port
     };
-    let enhance = antigravity::apply_cdp_enhancements_once(
-        port,
-        state.enable_ui_localization,
-        state.enable_context_ring,
-    )
-    .await;
+    let enhance =
+        antigravity::apply_cdp_enhancements_once(port, false, state.enable_context_ring).await;
     let snapshot = antigravity::build_antigravity_snapshot();
     if enhance.connected {
         ok(
@@ -463,14 +456,14 @@ pub async fn launch_antigravity_target(
                 }
             } else {
                 let st = antigravity::load_antigravity_state();
-                if st.enable_ui_localization || st.enable_context_ring {
+                if st.enable_context_ring {
                     let port = outcome.cdp_port;
                     tokio::spawn(async move {
                         for _ in 0..8 {
                             tokio::time::sleep(std::time::Duration::from_millis(900)).await;
                             let r = antigravity::apply_cdp_enhancements_once(
                                 port,
-                                st.enable_ui_localization,
+                                false,
                                 st.enable_context_ring,
                             )
                             .await;

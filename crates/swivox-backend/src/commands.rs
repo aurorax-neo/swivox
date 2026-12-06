@@ -4959,6 +4959,55 @@ pub fn delete_context_entry(request: ContextDeleteRequest) -> CommandResult<Cont
         ),
     }
 }
+fn summarize_relay_test_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let extracted = if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        val.pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("error").and_then(Value::as_str))
+            .or_else(|| val.get("message").and_then(Value::as_str))
+            .or_else(|| val.get("detail").and_then(Value::as_str))
+            .or_else(|| val.get("output_text").and_then(Value::as_str))
+            .or_else(|| {
+                val.pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+            })
+            .map(ToString::to_string)
+            .unwrap_or_else(|| serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string()))
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.contains("<title>") {
+            if let Some(start) = lower.find("<title>")
+                && let Some(end_rel) = lower[start + 7..].find("</title>")
+            {
+                let title = trimmed[start + 7..start + 7 + end_rel].trim();
+                if !title.is_empty() {
+                    title.to_string()
+                } else {
+                    "上游返回 HTML 错误页".to_string()
+                }
+            } else {
+                "上游返回 HTML 错误页".to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let single_line = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 pub async fn test_relay_profile(profile: RelayProfile) -> CommandResult<RelayProfileTestPayload> {
     let profile_name = if profile.name.trim().is_empty() {
         "未命名供应商"
@@ -4967,13 +5016,13 @@ pub async fn test_relay_profile(profile: RelayProfile) -> CommandResult<RelayPro
     };
     let settings = SettingsStore::default().load().unwrap_or_default();
     let test_model: String = if !profile.test_model.trim().is_empty() {
-        // 1. 使用者在該供應商明確填的測試模型
+        // 1. 使用者在该供应商明确填的测试模型
         profile.test_model.trim().to_string()
     } else {
-        // 2. 該供應商自己 config.toml 裡的 model（避免串味）
+        // 2. 该供应商自己 config.toml 里的 model（避免串味）
         let from_profile = swivox_core::relay_config::relay_profile_model(&profile);
         if from_profile.trim().is_empty() {
-            // 3. 最後才用全域預設
+            // 3. 最后才用全局默认
             settings.relay_test_model.trim().to_string()
         } else {
             from_profile
@@ -4986,7 +5035,7 @@ pub async fn test_relay_profile(profile: RelayProfile) -> CommandResult<RelayPro
             } else {
                 "failed"
             };
-            let preview = result.response_preview.trim();
+            let preview = summarize_relay_test_preview(&result.response_preview, 140);
             let detail = if preview.is_empty() {
                 "响应内容为空".to_string()
             } else {
@@ -5001,18 +5050,21 @@ pub async fn test_relay_profile(profile: RelayProfile) -> CommandResult<RelayPro
                 payload: RelayProfileTestPayload {
                     http_status: result.http_status,
                     endpoint: result.endpoint,
-                    response_preview: result.response_preview,
+                    response_preview: preview,
                 },
             }
         }
-        Err(error) => failed(
-            &format!("测试「{profile_name}」失败：{error}"),
-            RelayProfileTestPayload {
-                http_status: 0,
-                endpoint: String::new(),
-                response_preview: String::new(),
-            },
-        ),
+        Err(error) => {
+            let err_summary = summarize_relay_test_preview(&error.to_string(), 160);
+            failed(
+                &format!("测试「{profile_name}」失败：{err_summary}"),
+                RelayProfileTestPayload {
+                    http_status: 0,
+                    endpoint: String::new(),
+                    response_preview: String::new(),
+                },
+            )
+        }
     }
 }
 pub async fn test_stepwise_settings(
@@ -5214,7 +5266,7 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
             id: "models".to_string(),
             title: "模型列表".to_string(),
             status: "failed".to_string(),
-            detail: error.to_string(),
+            detail: summarize_relay_test_preview(&error.to_string(), 220),
         }),
     }
 
@@ -5225,7 +5277,7 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
             } else {
                 "failed"
             };
-            let preview = result.response_preview.trim();
+            let preview = summarize_relay_test_preview(&result.response_preview, 220);
             checks.push(ProviderDoctorCheck {
                 id: "request".to_string(),
                 title: "真实请求".to_string(),
@@ -5247,7 +5299,7 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
             id: "request".to_string(),
             title: "真实请求".to_string(),
             status: "failed".to_string(),
-            detail: error.to_string(),
+            detail: summarize_relay_test_preview(&error.to_string(), 220),
         }),
     }
 
@@ -8674,5 +8726,25 @@ model_reasoning_effort = "high"
         let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
         assert!(!config.contains("stitch"));
         assert!(config.contains("[mcp_servers.node_repl]"));
+    }
+
+    #[test]
+    fn summarize_relay_test_preview_extracts_json_and_html_and_caps_length() {
+        let json_err = "{\n  \"error\": {\n    \"message\": \"Invalid API key provided for upstream channel\",\n    \"type\": \"invalid_request_error\"\n  }\n}";
+        assert_eq!(
+            summarize_relay_test_preview(json_err, 140),
+            "Invalid API key provided for upstream channel"
+        );
+
+        let html_err = "<!DOCTYPE html>\n<html><head><title>502: Bad gateway | Cloudflare</title></head><body><h1>Error</h1></body></html>";
+        assert_eq!(
+            summarize_relay_test_preview(html_err, 140),
+            "502: Bad gateway | Cloudflare"
+        );
+
+        let long_raw = "x".repeat(300);
+        let capped = summarize_relay_test_preview(&long_raw, 80);
+        assert_eq!(capped.chars().count(), 81);
+        assert!(capped.ends_with('…'));
     }
 }

@@ -1763,6 +1763,7 @@ impl RelayView {
                     div()
                         .h_flex()
                         .w_full()
+                        .overflow_hidden()
                         .items_start()
                         .gap_2p5()
                         .p_2p5()
@@ -1770,14 +1771,24 @@ impl RelayView {
                         .bg(cx.theme().background)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(div().pt_0p5().child(Icon::new(ic).small().text_color(col)))
+                        .child(
+                            div()
+                                .pt_0p5()
+                                .flex_shrink_0()
+                                .child(Icon::new(ic).small().text_color(col)),
+                        )
                         .child(
                             div()
                                 .v_flex()
                                 .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .gap_0p5()
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(cx.theme().foreground)
@@ -1785,9 +1796,13 @@ impl RelayView {
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .text_xs()
+                                        .line_height(px(18.))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(c.detail),
+                                        .child(crate::views::soft_wrap_long_text(&c.detail, 360)),
                                 ),
                         )
                         .into_any_element()

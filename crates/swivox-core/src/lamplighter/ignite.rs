@@ -39,7 +39,7 @@ fn is_model_refused(client_id: &str, group_key: &str, model: &str, now: i64) -> 
     .is_some_and(|exp| *exp > now)
 }
 
-fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &str, now: i64) {
+pub(crate) fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &str, now: i64) {
     if let Ok(mut map) = refused_models_map().lock() {
         map.insert(
             (
@@ -247,9 +247,8 @@ fn default_candidate_models(provider: &str, group_label: &str) -> Vec<String> {
                 ]
             } else {
                 vec![
-                    "gemini-3.5-flash-lite".to_string(),
-                    "gemini-2.5-flash".to_string(),
                     "gemini-3-flash".to_string(),
+                    "gemini-2.5-flash".to_string(),
                     "gemini-2.5-pro".to_string(),
                 ]
             }
@@ -258,7 +257,8 @@ fn default_candidate_models(provider: &str, group_label: &str) -> Vec<String> {
     }
 }
 
-/// 按低首包延迟优先级对 Antigravity 可用模型列表分组排序（优先 `flash-lite` / `-low`，规避慢速 `tiered`/`high`/`thinking` 模型）。
+/// 按低首包延迟且确保计入对应 5h 配额桶的优先级对 Antigravity 可用模型列表分组排序
+///（`Gemini` 组显式剔除不计入 5h 桶的 `lite` 模型，优先 `flash-low` / 标准 `flash`，规避慢速 `tiered`/`high`/`thinking` 模型）。
 pub fn rank_antigravity_ignition_models(
     available_model_ids: &[String],
     group_label: &str,
@@ -308,18 +308,23 @@ pub fn rank_antigravity_ignition_models(
             };
             buckets[tier].push(raw.clone());
         } else {
-            if !l.contains("gemini") || l.contains("argon") || l.contains("thinking") {
+            // `*-flash-lite` 等 lite 模型在 Cloud Code 中不计入 Gemini 5h 配额桶（调用后窗口仍保持 100% 浮动占位），必须剔除
+            if !l.contains("gemini")
+                || l.contains("argon")
+                || l.contains("thinking")
+                || l.contains("lite")
+            {
                 continue;
             }
             let has_heavy_tier =
                 l.contains("tiered") || l.contains("high") || l.contains("medium");
-            let tier = if l.contains("flash-lite") {
+            let tier = if l.contains("flash") && l.ends_with("-low") {
                 0
-            } else if l.contains("flash-low") || (l.contains("flash") && !has_heavy_tier) {
+            } else if l.contains("flash") && !has_heavy_tier {
                 1
             } else if l.contains("flash") {
                 2
-            } else if l.contains("-low") {
+            } else if l.ends_with("-low") {
                 3
             } else {
                 4
@@ -521,75 +526,134 @@ pub async fn execute_ignition_once(
     }
 
     let start_ts = Utc::now().timestamp();
-    let mut chosen_model = None;
-    let mut passive_groups: Option<Vec<RawQuotaGroup>> = None;
     let mut last_send_err = None;
+    let max_attempts = candidates.len().min(3);
 
-    for (idx, model) in candidates.iter().take(2).enumerate() {
-        match send_minimal_streaming_prompt(cred, model).await {
-            Ok(passive) => {
-                chosen_model = Some(model.clone());
-                passive_groups = passive;
-                break;
-            }
+    for (idx, model) in candidates.iter().take(max_attempts).enumerate() {
+        let passive_groups = match send_minimal_streaming_prompt(cred, model).await {
+            Ok(passive) => passive,
             Err((status_code, msg)) => {
-                if matches!(status_code, Some(400) | Some(404)) && idx == 0 && candidates.len() > 1 {
+                if matches!(status_code, Some(400) | Some(404)) && idx + 1 < max_attempts {
                     mark_model_refused_24h(&cred.client_id, group_key, model, start_ts);
                     last_send_err = Some(msg);
                     continue;
                 }
                 bail!("{msg}");
             }
+        };
+
+        // Codex 若在响应头已返回已计时的 5h 窗口，可直接零等待确认
+        let check_now = Utc::now().timestamp();
+        if cred.provider == "codex"
+            && let Some(groups) = passive_groups
+            && let Some(rst) = groups
+                .iter()
+                .flat_map(|g| g.windows.iter())
+                .find(|w| w.is_five_hour && w.remaining_percent < 100.0)
+                .and_then(|w| w.reset_at.filter(|r| *r > check_now))
+        {
+            return Ok(IgnitionExecutionResult {
+                model_used: model.clone(),
+                confirmed_reset_at: rst,
+                refreshed_groups: groups,
+            });
         }
-    }
 
-    let Some(model_used) = chosen_model else {
-        bail!(
-            "{}",
-            last_send_err.unwrap_or_else(|| "点火模型均被上游拒绝".to_string())
-        );
-    };
+        // 快速渐进轮询确认该组 5h 窗口真正启动了固定倒计时（规避未计费模型留下的 `now + 18005s` 浮动占位）
+        let mut baseline_suspect_rst: Option<i64> = None;
+        let mut drifted_placeholder = false;
 
-    // Codex 若在响应头已返回已计时的 5h 窗口，可直接零等待确认
-    let check_now = Utc::now().timestamp();
-    if cred.provider == "codex"
-        && let Some(groups) = passive_groups
-        && let Some(rst) = groups
-            .iter()
-            .flat_map(|g| g.windows.iter())
-            .find(|w| w.is_five_hour && w.remaining_percent < 100.0)
-            .and_then(|w| w.reset_at.filter(|r| *r > check_now))
-    {
-        return Ok(IgnitionExecutionResult {
-            model_used,
-            confirmed_reset_at: rst,
-            refreshed_groups: groups,
-        });
-    }
-
-    // 快速渐进轮询确认该组 5h 窗口产生了固定的未来 reset_at（[350ms, 1000ms, 2000ms, 3500ms]）
-    for wait_ms in [350u64, 1000, 2000, 3500] {
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if let Ok(groups) = query_credential_quotas(cred, cfg.request_timeout_seconds).await {
+        for wait_ms in [350u64, 1200, 2200, 3000] {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let Ok(groups) = query_credential_quotas(cred, cfg.request_timeout_seconds).await else {
+                continue;
+            };
             let now = Utc::now().timestamp();
-            let confirmed_rst = groups
+            let win5 = groups
                 .iter()
                 .filter(|grp| cred.provider != "antigravity" || grp.source_label == group_label)
                 .flat_map(|grp| grp.windows.iter())
-                .find(|w| w.is_five_hour)
-                .and_then(|w| w.reset_at)
-                .filter(|rst| *rst > now);
-            if let Some(rst) = confirmed_rst {
+                .find(|w| w.is_five_hour);
+            let Some(w) = win5 else {
+                continue;
+            };
+            let Some(rst) = w.reset_at.filter(|r| *r > now) else {
+                continue;
+            };
+
+            // 剩余额度已小于 100% 或剩余秒数显著小于 5h 浮动占位（< 17985s），说明窗口已真实计时
+            if cred.provider != "antigravity" || w.remaining_percent < 99.99 || rst - now < 17_985 {
                 return Ok(IgnitionExecutionResult {
-                    model_used,
+                    model_used: model.clone(),
                     confirmed_reset_at: rst,
                     refreshed_groups: groups,
                 });
             }
+
+            // 处于 100% 且 `rst ≈ now + 18000s` 时，通过两次间隔 >= 2s 的采样区分「刚启动的固定重置点」与「随时间漂移的未启动占位」
+            match baseline_suspect_rst {
+                None => {
+                    baseline_suspect_rst = Some(rst);
+                    tokio::time::sleep(Duration::from_millis(2100)).await;
+                    if let Ok(recheck_groups) =
+                        query_credential_quotas(cred, cfg.request_timeout_seconds).await
+                    {
+                        let recheck_now = Utc::now().timestamp();
+                        if let Some(w2) = recheck_groups
+                            .iter()
+                            .filter(|grp| {
+                                cred.provider != "antigravity" || grp.source_label == group_label
+                            })
+                            .flat_map(|grp| grp.windows.iter())
+                            .find(|w| w.is_five_hour)
+                            && let Some(rst2) = w2.reset_at.filter(|r| *r > recheck_now)
+                        {
+                            if w2.remaining_percent < 99.99 || (rst2 - rst).abs() <= 1 {
+                                return Ok(IgnitionExecutionResult {
+                                    model_used: model.clone(),
+                                    confirmed_reset_at: rst2,
+                                    refreshed_groups: recheck_groups,
+                                });
+                            }
+                            drifted_placeholder = true;
+                            break;
+                        }
+                    }
+                }
+                Some(prev_rst) => {
+                    if (rst - prev_rst).abs() <= 1 {
+                        return Ok(IgnitionExecutionResult {
+                            model_used: model.clone(),
+                            confirmed_reset_at: rst,
+                            refreshed_groups: groups,
+                        });
+                    }
+                    drifted_placeholder = true;
+                    break;
+                }
+            }
+        }
+
+        if drifted_placeholder {
+            mark_model_refused_24h(&cred.client_id, group_key, model, start_ts);
+            last_send_err = Some(format!(
+                "模型 {model} 未计入「{group_label}」5 小时配额桶（重置时间仍随当前时间浮动）"
+            ));
+            if idx + 1 < max_attempts {
+                continue;
+            }
+        } else {
+            last_send_err = Some(format!(
+                "点火请求已发出（{model}），但尚未确认到新的 5 小时窗口重置时间。"
+            ));
+            break;
         }
     }
 
-    bail!("点火请求已发出（{model_used}），但尚未确认到新的 5 小时窗口重置时间。")
+    bail!(
+        "{}",
+        last_send_err.unwrap_or_else(|| "点火模型均未能启动新的 5 小时窗口".to_string())
+    )
 }
 
 async fn send_minimal_streaming_prompt(
@@ -913,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn ranks_fast_lite_and_low_models_first_for_antigravity_groups() {
+    fn ranks_metered_fast_low_models_first_and_excludes_unmetered_lite() {
         let models = vec![
             "claude-opus-5-5-high".to_string(),
             "claude-sonnet-5-5-high".to_string(),
@@ -933,11 +997,25 @@ mod tests {
         ];
 
         let gemini_ranked = rank_antigravity_ignition_models(&models, "Gemini");
-        assert_eq!(gemini_ranked.first().map(String::as_str), Some("gemini-3.5-flash-lite"));
+        assert!(!gemini_ranked.contains(&"gemini-3.5-flash-lite".to_string()));
         assert!(!gemini_ranked.contains(&"tab_flash_lite_preview".to_string()));
-        let lite_pos = gemini_ranked.iter().position(|m| m == "gemini-3.5-flash-lite").unwrap();
-        let tiered_pos = gemini_ranked.iter().position(|m| m == "gemini-3.8-flash-tiered").unwrap();
-        assert!(lite_pos < tiered_pos);
+        assert_eq!(
+            gemini_ranked.first().map(String::as_str),
+            Some("gemini-3.8-flash-low")
+        );
+        let flash_low_pos = gemini_ranked
+            .iter()
+            .position(|m| m == "gemini-3.8-flash-low")
+            .unwrap();
+        let std_flash_pos = gemini_ranked
+            .iter()
+            .position(|m| m == "gemini-3-flash")
+            .unwrap();
+        let tiered_pos = gemini_ranked
+            .iter()
+            .position(|m| m == "gemini-3.8-flash-tiered")
+            .unwrap();
+        assert!(flash_low_pos < std_flash_pos && std_flash_pos < tiered_pos);
 
         let cp_ranked = rank_antigravity_ignition_models(&models, "Claude / GPT");
         assert_eq!(cp_ranked.first().map(String::as_str), Some("claude-sonnet-5-5-low"));

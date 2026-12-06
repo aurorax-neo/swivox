@@ -1,4 +1,4 @@
-//! Antigravity 可逆界面汉化（零文件修改）与上下文监控圆环（CDP + 本地 `LanguageServerService` 只读 Connect-RPC）。
+//! Antigravity 上下文监控圆环（CDP + 本地 `LanguageServerService` 只读 Connect-RPC）。
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -10,128 +10,14 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-const DICT_UI_V2_JSON: &str = include_str!("../../../../assets/antigravity/dicts/ui_v2.json");
-const DICT_COMMON_JSON: &str = include_str!("../../../../assets/antigravity/dicts/common.json");
-
 const AG_RENDERER_TEMPLATE: &str = r#"(() => {
   if (window !== window.top) return;
-  const DICT = __SWIVOX_AG_DICT__;
-  const ENABLE_I18N = __SWIVOX_AG_ENABLE_I18N__;
   const ENABLE_CONTEXT = __SWIVOX_AG_ENABLE_CONTEXT__;
   const TARGET = __SWIVOX_AG_TARGET__;
   const BINDING = "__swivoxAgReport";
 
   const generation = (window.__easyagMountGeneration || 0) + 1;
   window.__easyagMountGeneration = generation;
-
-  function installI18n(win, doc, dictionary, enabled) {
-    if (!enabled) {
-      win.__easyagI18n?.dispose();
-      return;
-    }
-    if (win.__easyagI18n?.active === true) {
-      win.__easyagI18n.scan?.(doc.body || doc.documentElement);
-      return;
-    }
-    win.__easyagI18n?.dispose();
-    const texts = new Map();
-    const attributes = new Map();
-    const ignored = 'script,style,pre,code,textarea,[contenteditable="true"],[data-testid*="message-content"],[data-testid="planner-response-text"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],#swivox-ag-context-monitor';
-    const ignoredElement = el => el?.closest?.(ignored);
-    function lookup(key) {
-      if (typeof dictionary[key] === 'string') return dictionary[key];
-      const count = key.match(/^(\d+) active conversations$/);
-      if (count && dictionary['{count} active conversations']) {
-        return dictionary['{count} active conversations'].replace('{count}', count[1]);
-      }
-      const filesChanged = key.match(/^(\d+) files? changed$/i);
-      if (filesChanged) {
-        return `${filesChanged[1]} 个文件已更改`;
-      }
-      const quota = key.match(/^(You have used some of your (?:weekly|5-hour) limit, it will fully refresh in )(.+)\.$/);
-      if (!quota) return null;
-      const template = dictionary[quota[1] + '{time}.'];
-      if (!template || !/^\d+ (?:days?|hours?|minutes?|seconds?)(?:, \d+ (?:days?|hours?|minutes?|seconds?))*$/.test(quota[2])) return null;
-      const parts = quota[2].split(', ').map(part => {
-        const [, number, unit] = part.match(/^(\d+) (\w+)$/);
-        return dictionary['{count} ' + unit]?.replace('{count}', number);
-      });
-      return parts.every(Boolean) ? template.replace('{time}', parts.join('、')) : null;
-    }
-    function translateText(node) {
-      if (ignoredElement(node.parentElement)) return;
-      const raw = node.nodeValue;
-      if (texts.get(node)?.translated === raw) return;
-      const key = raw?.trim();
-      const value = key && lookup(key);
-      if (!value || value === key) return;
-      const translated = raw.replace(key, value);
-      texts.set(node, { original: raw, translated });
-      node.nodeValue = translated;
-    }
-    function translateElement(element) {
-      if (ignoredElement(element)) return;
-      for (const name of ['placeholder', 'title', 'aria-label']) {
-        const original = element.getAttribute(name);
-        if (attributes.get(element)?.get(name)?.translated === original) continue;
-        const key = original?.trim();
-        const value = key && lookup(key);
-        if (!value || value === key) continue;
-        const translated = original.replace(key, value);
-        if (!attributes.has(element)) attributes.set(element, new Map());
-        attributes.get(element).set(name, { original, translated });
-        element.setAttribute(name, translated);
-      }
-    }
-    function translate(root) {
-      if (!enabled || !root) return;
-      if (root.nodeType === 3) return translateText(root);
-      if (root.nodeType !== 1 && root.nodeType !== 9) return;
-      if (root.nodeType === 1) translateElement(root);
-      for (const el of root.querySelectorAll('[placeholder],[title],[aria-label]')) translateElement(el);
-      const walker = doc.createTreeWalker(root, win.NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) translateText(walker.currentNode);
-    }
-    const observer = new win.MutationObserver(mutations => {
-      for (const m of mutations) {
-        if (m.type === 'childList') for (const n of m.addedNodes) translate(n);
-        if (m.type === 'characterData') translateText(m.target);
-        if (m.type === 'attributes') translateElement(m.target);
-      }
-      for (const n of texts.keys()) if (!n.isConnected) texts.delete(n);
-      for (const el of attributes.keys()) if (!el.isConnected) attributes.delete(el);
-    });
-    const runtime = {
-      active: true,
-      scan(root) {
-        translate(root);
-      },
-      dispose() {
-        runtime.active = false;
-        observer.disconnect();
-        for (const [node, rec] of texts) {
-          if (node.nodeValue === rec.translated) node.nodeValue = rec.original;
-        }
-        for (const [el, recs] of attributes) {
-          for (const [name, rec] of recs) {
-            if (el.getAttribute(name) === rec.translated) el.setAttribute(name, rec.original);
-          }
-        }
-        texts.clear();
-        attributes.clear();
-        if (win.__easyagI18n === runtime) delete win.__easyagI18n;
-      }
-    };
-    win.__easyagI18n = runtime;
-    translate(doc.body || doc.documentElement);
-    observer.observe(doc.documentElement, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ['placeholder', 'title', 'aria-label']
-    });
-  }
 
   function currentConversationId(win, doc, target) {
     const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -659,11 +545,8 @@ const AG_RENDERER_TEMPLATE: &str = r#"(() => {
 
   function boot() {
     if (window.__easyagMountGeneration !== generation) return;
-    if (TARGET === 'ide') {
-      window.__easyagI18n?.dispose();
-    } else {
-      installI18n(window, document, DICT, ENABLE_I18N);
-    }
+    // 若页面曾由旧版注入过汉化实例，无损卸载并还原原始英文文案
+    window.__easyagI18n?.dispose?.();
     installContextWidget(window, document, ENABLE_CONTEXT, ev => {
       if (typeof window[BINDING] === 'function') window[BINDING](JSON.stringify(ev));
     });
@@ -679,42 +562,12 @@ const AG_RENDERER_TEMPLATE: &str = r#"(() => {
   };
 })();"#;
 
-fn merged_dictionary_json() -> &'static String {
-    static DICT_CACHE: OnceLock<String> = OnceLock::new();
-    DICT_CACHE.get_or_init(|| {
-        let mut merged = BTreeMap::<String, String>::new();
-        for raw in [DICT_UI_V2_JSON, DICT_COMMON_JSON] {
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, Value>>(raw) {
-                for (k, v) in map {
-                    if let Some(s) = v.as_str()
-                        && k.len() <= 2000
-                        && s.len() <= 2000
-                    {
-                        merged.insert(k, s.to_string());
-                    }
-                }
-            }
-        }
-        serde_json::to_string(&merged).unwrap_or_else(|_| "{}".to_string())
-    })
-}
-
 pub fn build_renderer_injection_script(
-    enable_i18n: bool,
+    _enable_i18n: bool,
     enable_context_ring: bool,
     is_ide: bool,
 ) -> String {
-    let dict = if enable_i18n && !is_ide {
-        merged_dictionary_json().as_str()
-    } else {
-        "{}"
-    };
     AG_RENDERER_TEMPLATE
-        .replace("__SWIVOX_AG_DICT__", dict)
-        .replace(
-            "__SWIVOX_AG_ENABLE_I18N__",
-            if enable_i18n && !is_ide { "true" } else { "false" },
-        )
         .replace(
             "__SWIVOX_AG_ENABLE_CONTEXT__",
             if enable_context_ring { "true" } else { "false" },
@@ -1372,7 +1225,7 @@ fn extract_csrf_from_cmdline(cmd: &str) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// 启动常驻后台监督任务：当开启了汉化或上下文圆环时，自动发现运行中 Antigravity 的 `DevToolsActivePort` 并保持实时同步。
+/// 启动常驻后台监督任务：自动发现运行中 Antigravity 的 `DevToolsActivePort` 并实时同步上下文监控圆环（首轮同时清理任何历史汉化残留）。
 pub fn ensure_background_enhance_supervisor(handle: tokio::runtime::Handle) {
     let slot = ENHANCE_SUPERVISOR_RUNNING.get_or_init(|| Mutex::new(false));
     if let Ok(mut guard) = slot.lock() {
@@ -1384,11 +1237,12 @@ pub fn ensure_background_enhance_supervisor(handle: tokio::runtime::Handle) {
 
     handle.spawn(async move {
         let mut first_tick = true;
+        let mut cleaned_legacy_i18n = false;
         loop {
             tokio::time::sleep(Duration::from_millis(if first_tick { 800 } else { 3500 })).await;
             first_tick = false;
             let state = super::load_antigravity_state();
-            if !state.enable_ui_localization && !state.enable_context_ring {
+            if !state.enable_context_ring && cleaned_legacy_i18n {
                 continue;
             }
             let port = if state.cdp_port == 0 {
@@ -1397,12 +1251,10 @@ pub fn ensure_background_enhance_supervisor(handle: tokio::runtime::Handle) {
                 state.cdp_port
             };
             if !super::process::discover_active_cdp_ports(port).is_empty() {
-                let _ = apply_cdp_enhancements_once(
-                    port,
-                    state.enable_ui_localization,
-                    state.enable_context_ring,
-                )
-                .await;
+                let res = apply_cdp_enhancements_once(port, false, state.enable_context_ring).await;
+                if res.connected {
+                    cleaned_legacy_i18n = true;
+                }
             }
         }
     });

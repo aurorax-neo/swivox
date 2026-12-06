@@ -1038,8 +1038,18 @@ async fn run_poll_and_ignition_cycle_for_client(
                             ts.consecutive_failures = 0;
                             ts.retry_at = 0;
                         }
+                        let was_rolling = ts.rolling_reset;
                         if let Some(win5) = w5 {
                             ignite::observe_five_hour_reset(ts, win5.reset_at, now, false);
+                        }
+                        if !was_rolling
+                            && ts.rolling_reset
+                            && ts.last_success_at > 0
+                            && now - ts.last_success_at < 1800
+                            && let Some(ref prev_model) = ts.last_model
+                        {
+                            // 防御性兜底：若上一轮点火记录的模型在下一轮采样仍表现为 5h 浮动占位（未真正开启窗口），自动拉黑 24h 并换用下一候选模型
+                            ignite::mark_model_refused_24h(cid, &gkey, prev_model, now);
                         }
 
                         let mut next_due = if ignite_enabled && !seven_exhausted {

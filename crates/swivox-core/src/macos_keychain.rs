@@ -1,11 +1,18 @@
-//! macOS 钥匙串纯原生静默读写（覆盖 Codex 与 Antigravity 等全部钥匙串场景）：
-//! 1. 生产代码完全不调用 `/usr/bin/security` 子进程，彻底消除 `security 想要使用钥匙串中的机密信息` 弹窗。
-//! 2. 所有读取、更新、删除、新建均在 `SecKeychainSetUserInteractionAllowed(false)` 保护下于进程内完成，
-//!    即使遇到外部进程创建的受限 ACL 条目也会立即静默返回而非阻塞弹窗。
-//! 3. 当 `allow_any_application = true` 时，通过原生 `SecAccessCreate` + `SecACLSetContents(..., NULL, ..., 0)`
-//!    直接构造系统级无限制访问列表（等价 `-A`），供 `Antigravity`（`go-keyring`）与 `Codex` 免弹窗读取，且无任何长度上限。
+//! macOS 钥匙串零弹窗静默读写层（覆盖 Codex 与 Antigravity 等场景）：
+//! 1. 所有查询与删除均限定在已解锁的默认登录钥匙串（`SecKeychainCopyDefault` + `SecKeychainGetStatus`）且包裹
+//!    `SecKeychainSetUserInteractionAllowed(false)`，绝不触发 `KCdb::makeUnlocked()` 或跨分区读取弹窗。
+//! 2. 跨进程共享条目（`allow_any_application = true`，如 Antigravity 的 `gemini/antigravity`）：
+//!    先在进程内通过 `SecKeychainItemDelete` 静默清除任何旧分区（如 `cdhash:`）残留条目，再通过
+//!    `/usr/bin/security -i` 管道写入带 `-A` 的新条目，使其 `partition_id` 为 `apple-tool:` 且 `applications` 为 `<null>`，
+//!    与 Antigravity `language_server`（`go-keyring` -> `/usr/bin/security`）完全同分区，双向读写均零弹窗。
 
-/// 交互模式参数加双引号；服务名/账户名里的 `"` 与 `\` 需要转义（保留供单元测试校验转义规则）。
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// `/usr/bin/security -i` 单行输入安全上限（预留余量低于 4096 字节行缓冲上限）。
+const SECURITY_INTERACTIVE_MAX_LINE_BYTES: usize = 3900;
+
+/// 交互模式参数加双引号；服务名/账户名里的 `"` 与 `\` 需要转义。
 fn quote(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
@@ -15,7 +22,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// 构造交互模式命令行（仅保留供单元测试校验转义与明文隔离行为，生产路径不调用 `security` 子进程）。
+/// 构造 `/usr/bin/security -i` 交互模式命令行（机密通过 stdin 管道传入，不暴露于进程 `argv`）。
 pub fn add_generic_password_command(
     service: &str,
     account: &str,
@@ -47,7 +54,19 @@ fn validate_service_and_account(service: &str, account: &str) -> anyhow::Result<
     Ok(())
 }
 
-/// 严格静默读取钥匙串密码：若条目不存在或当前进程不在其免弹窗 ACL 中，立即返回 `None`，绝不弹出系统密码框。
+/// 检测当前用户的默认登录钥匙串（`login.keychain-db`）是否已处于解锁状态（全程零弹窗）。
+pub fn is_default_keychain_unlocked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return imp::is_default_keychain_unlocked_native();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 严格静默读取钥匙串密码：若默认钥匙串未解锁、条目不存在或当前进程不在免弹窗分区内，立即返回 `None`，绝不弹出系统密码框。
 pub fn find_generic_password_silent(service: &str, account: &str) -> Option<Vec<u8>> {
     if validate_service_and_account(service, account).is_err() {
         return None;
@@ -77,7 +96,7 @@ pub fn has_generic_password_silent(service: &str, account: &str) -> bool {
     }
 }
 
-/// 静默删除指定服务名与账户名的通用密码条目（不存在时视为成功，不调用 `security` 子进程）。
+/// 静默删除指定服务名与账户名的通用密码条目（直接移除索引元数据，不受 `partition_id` 限制，绝不弹窗）。
 pub fn delete_generic_password(service: &str, account: &str) -> anyhow::Result<()> {
     validate_service_and_account(service, account)?;
     #[cfg(target_os = "macos")]
@@ -87,7 +106,11 @@ pub fn delete_generic_password(service: &str, account: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// 纯原生静默写入（或更新）一条通用密码，支持任意长度载荷且不暴露于进程参数、不调用 `security` 子进程。
+/// 静默写入（或更新）一条通用密码：
+/// - 若默认登录钥匙串当前处于锁定状态（如刚唤醒尚未解锁），直接返回错误而不触发解锁弹窗；
+/// - 当 `allow_any_application = true` 且载荷在 `security -i` 行缓冲内时，先用原生 API 静默删除任何旧分区同名条目，
+///   再由 `/usr/bin/security -i` 新建带 `-A` 与 `partition_id = apple-tool:` 的条目，确保外部客户端（如 `go-keyring`）
+///   启动与刷新时零密码弹窗。
 pub fn add_generic_password(
     service: &str,
     account: &str,
@@ -98,6 +121,24 @@ pub fn add_generic_password(
     validate_service_and_account(service, account)?;
     #[cfg(target_os = "macos")]
     {
+        anyhow::ensure!(
+            imp::is_default_keychain_unlocked_native(),
+            "macOS 默认登录钥匙串当前未解锁，已跳过写入以避免系统密码弹窗"
+        );
+
+        if allow_any_application {
+            let cmd_line =
+                add_generic_password_command(service, account, secret, true, true)?;
+            if cmd_line.len() <= SECURITY_INTERACTIVE_MAX_LINE_BYTES {
+                if update_existing {
+                    // 关键步骤：先在进程内静默删除可能带有旧 cdhash/teamid 分区的条目，
+                    // 使后续 security -i 始终走「新建条目」路径而非「跨分区更新」，从而 100% 零弹窗！
+                    imp::delete_generic_password_native(service, account);
+                }
+                return run_security_interactive_command(&cmd_line);
+            }
+        }
+
         imp::add_generic_password_native(
             service,
             account,
@@ -114,6 +155,25 @@ pub fn add_generic_password(
 }
 
 #[cfg(target_os = "macos")]
+fn run_security_interactive_command(command_line: &str) -> anyhow::Result<()> {
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(command_line.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("security -i 执行失败: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{c_char, c_void};
     use std::sync::Mutex;
@@ -121,6 +181,7 @@ mod imp {
     const ERR_SEC_SUCCESS: i32 = 0;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
     const K_SEC_GENERIC_PASSWORD_ITEM_CLASS: u32 = u32::from_be_bytes(*b"genp");
     const K_SEC_ACCOUNT_ITEM_ATTR: u32 = u32::from_be_bytes(*b"acct");
     const K_SEC_SERVICE_ITEM_ATTR: u32 = u32::from_be_bytes(*b"svce");
@@ -160,6 +221,8 @@ mod imp {
     unsafe extern "C" {
         fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
         fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
+        fn SecKeychainCopyDefault(keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainGetStatus(keychain: *const c_void, keychain_status: *mut u32) -> i32;
 
         fn SecKeychainFindGenericPassword(
             keychain_or_array: *const c_void,
@@ -234,11 +297,33 @@ mod imp {
         }
     }
 
-    pub(super) fn has_generic_password_silent_native(service: &str, account: &str) -> bool {
+    /// 获取已处于解锁状态的默认用户钥匙串句柄；若钥匙串已锁定或不存在则立即返回 `None`，
+    /// 避免传入 `NULL` 搜索列表导致 `securityd` 对其它锁定钥匙串发起 `KCdb::makeUnlocked()` 弹窗请求。
+    fn with_unlocked_default_keychain<T>(f: impl FnOnce(*mut c_void) -> Option<T>) -> Option<T> {
         with_no_ui(|| unsafe {
+            let mut kc_ref: *mut c_void = std::ptr::null_mut();
+            if SecKeychainCopyDefault(&mut kc_ref) != ERR_SEC_SUCCESS || kc_ref.is_null() {
+                return None;
+            }
+            let mut kc_status: u32 = 0;
+            let status_rc = SecKeychainGetStatus(kc_ref, &mut kc_status);
+            let unlocked =
+                status_rc == ERR_SEC_SUCCESS && (kc_status & K_SEC_UNLOCK_STATE_STATUS) != 0;
+            let out = if unlocked { f(kc_ref) } else { None };
+            CFRelease(kc_ref);
+            out
+        })
+    }
+
+    pub(super) fn is_default_keychain_unlocked_native() -> bool {
+        with_unlocked_default_keychain(|_| Some(true)).unwrap_or(false)
+    }
+
+    pub(super) fn has_generic_password_silent_native(service: &str, account: &str) -> bool {
+        with_unlocked_default_keychain(|kc_ref| unsafe {
             let mut item_ref: *mut c_void = std::ptr::null_mut();
             let status = SecKeychainFindGenericPassword(
-                std::ptr::null(),
+                kc_ref,
                 service.len() as u32,
                 service.as_ptr().cast(),
                 account.len() as u32,
@@ -250,19 +335,20 @@ mod imp {
             if !item_ref.is_null() {
                 CFRelease(item_ref);
             }
-            status == ERR_SEC_SUCCESS
+            Some(status == ERR_SEC_SUCCESS)
         })
+        .unwrap_or(false)
     }
 
     pub(super) fn find_generic_password_silent_native(
         service: &str,
         account: &str,
     ) -> Option<Vec<u8>> {
-        with_no_ui(|| unsafe {
+        with_unlocked_default_keychain(|kc_ref| unsafe {
             let mut pw_len: u32 = 0;
             let mut pw_data: *mut c_void = std::ptr::null_mut();
             let status = SecKeychainFindGenericPassword(
-                std::ptr::null(),
+                kc_ref,
                 service.len() as u32,
                 service.as_ptr().cast(),
                 account.len() as u32,
@@ -285,11 +371,11 @@ mod imp {
     }
 
     pub(super) fn delete_generic_password_native(service: &str, account: &str) {
-        with_no_ui(|| unsafe {
-            loop {
+        let _ = with_unlocked_default_keychain(|kc_ref| unsafe {
+            for _ in 0..8 {
                 let mut item_ref: *mut c_void = std::ptr::null_mut();
                 let status = SecKeychainFindGenericPassword(
-                    std::ptr::null(),
+                    kc_ref,
                     service.len() as u32,
                     service.as_ptr().cast(),
                     account.len() as u32,
@@ -311,11 +397,11 @@ mod imp {
                     break;
                 }
             }
+            Some(())
         });
     }
 
-    /// 在内存中构造等价于 `security add-generic-password -A` 的无限制 `SecAccessRef`：
-    /// 将各常规 ACL 条目的 `applicationList` 设为 `NULL`（允许任意应用免弹窗读取/修改），且全过程零弹窗。
+    /// 在内存中构造无限制 `SecAccessRef`（超大载荷无法走 `security -i` 时的进程内兜底）。
     unsafe fn create_allow_all_access(service: &str) -> anyhow::Result<*mut c_void> {
         let descriptor_cf = unsafe {
             CFStringCreateWithBytes(
@@ -354,7 +440,6 @@ mod imp {
                 } == ERR_SEC_SUCCESS
                 {
                     let effective_desc = if desc.is_null() { descriptor_cf } else { desc };
-                    // applicationList 传 NULL 表示允许任意应用免确认访问（即 `-A`）
                     let _ = unsafe {
                         SecACLSetContents(acl, std::ptr::null(), effective_desc, 0)
                     };
@@ -380,113 +465,122 @@ mod imp {
         update_existing: bool,
         allow_any_application: bool,
     ) -> anyhow::Result<()> {
-        with_no_ui(|| unsafe {
-            if !allow_any_application {
-                let mut item_ref: *mut c_void = std::ptr::null_mut();
-                let find_status = SecKeychainFindGenericPassword(
-                    std::ptr::null(),
-                    service.len() as u32,
-                    service.as_ptr().cast(),
-                    account.len() as u32,
-                    account.as_ptr().cast(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut item_ref,
-                );
-                if find_status == ERR_SEC_SUCCESS && !item_ref.is_null() {
-                    if !update_existing {
-                        CFRelease(item_ref);
-                        anyhow::bail!("钥匙串条目已存在 ({service}/{account})");
-                    }
-                    let mod_status = SecKeychainItemModifyAttributesAndData(
-                        item_ref,
-                        std::ptr::null(),
-                        secret.len() as u32,
-                        secret.as_ptr().cast(),
+        let res = with_unlocked_default_keychain(|kc_ref| {
+            let inner: anyhow::Result<()> = (|| unsafe {
+                if !allow_any_application {
+                    let mut item_ref: *mut c_void = std::ptr::null_mut();
+                    let find_status = SecKeychainFindGenericPassword(
+                        kc_ref,
+                        service.len() as u32,
+                        service.as_ptr().cast(),
+                        account.len() as u32,
+                        account.as_ptr().cast(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut item_ref,
                     );
-                    CFRelease(item_ref);
-                    if mod_status == ERR_SEC_SUCCESS {
-                        return Ok(());
+                    if find_status == ERR_SEC_SUCCESS && !item_ref.is_null() {
+                        if !update_existing {
+                            CFRelease(item_ref);
+                            anyhow::bail!("钥匙串条目已存在 ({service}/{account})");
+                        }
+                        let mod_status = SecKeychainItemModifyAttributesAndData(
+                            item_ref,
+                            std::ptr::null(),
+                            secret.len() as u32,
+                            secret.as_ptr().cast(),
+                        );
+                        CFRelease(item_ref);
+                        if mod_status == ERR_SEC_SUCCESS {
+                            return Ok(());
+                        }
+                    } else if !item_ref.is_null() {
+                        CFRelease(item_ref);
+                    } else if find_status != ERR_SEC_ITEM_NOT_FOUND
+                        && find_status != ERR_SEC_SUCCESS
+                    {
+                        anyhow::bail!("查询钥匙串条目失败 (OSStatus={find_status})");
                     }
-                } else if !item_ref.is_null() {
-                    CFRelease(item_ref);
-                } else if find_status != ERR_SEC_ITEM_NOT_FOUND && find_status != ERR_SEC_SUCCESS {
-                    anyhow::bail!("查询钥匙串条目失败 (OSStatus={find_status})");
                 }
-            }
 
-            if allow_any_application || update_existing {
-                // 先在进程内静默移除同名旧条目，确保重建条目携带最新 ACL
-                let mut existing_ref: *mut c_void = std::ptr::null_mut();
-                if SecKeychainFindGenericPassword(
-                    std::ptr::null(),
-                    service.len() as u32,
-                    service.as_ptr().cast(),
-                    account.len() as u32,
-                    account.as_ptr().cast(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut existing_ref,
-                ) == ERR_SEC_SUCCESS
-                    && !existing_ref.is_null()
-                {
-                    let _ = SecKeychainItemDelete(existing_ref);
-                    CFRelease(existing_ref);
+                if allow_any_application || update_existing {
+                    let mut existing_ref: *mut c_void = std::ptr::null_mut();
+                    if SecKeychainFindGenericPassword(
+                        kc_ref,
+                        service.len() as u32,
+                        service.as_ptr().cast(),
+                        account.len() as u32,
+                        account.as_ptr().cast(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut existing_ref,
+                    ) == ERR_SEC_SUCCESS
+                        && !existing_ref.is_null()
+                    {
+                        let _ = SecKeychainItemDelete(existing_ref);
+                        CFRelease(existing_ref);
+                    }
                 }
-            }
 
-            let attrs = [
-                SecKeychainAttribute {
-                    tag: K_SEC_SERVICE_ITEM_ATTR,
-                    length: service.len() as u32,
-                    data: service.as_ptr().cast(),
-                },
-                SecKeychainAttribute {
-                    tag: K_SEC_ACCOUNT_ITEM_ATTR,
-                    length: account.len() as u32,
-                    data: account.as_ptr().cast(),
-                },
-                SecKeychainAttribute {
-                    tag: K_SEC_LABEL_ITEM_ATTR,
-                    length: service.len() as u32,
-                    data: service.as_ptr().cast(),
-                },
-            ];
-            let attr_list = SecKeychainAttributeList {
-                count: attrs.len() as u32,
-                attr: attrs.as_ptr(),
-            };
+                let attrs = [
+                    SecKeychainAttribute {
+                        tag: K_SEC_SERVICE_ITEM_ATTR,
+                        length: service.len() as u32,
+                        data: service.as_ptr().cast(),
+                    },
+                    SecKeychainAttribute {
+                        tag: K_SEC_ACCOUNT_ITEM_ATTR,
+                        length: account.len() as u32,
+                        data: account.as_ptr().cast(),
+                    },
+                    SecKeychainAttribute {
+                        tag: K_SEC_LABEL_ITEM_ATTR,
+                        length: service.len() as u32,
+                        data: service.as_ptr().cast(),
+                    },
+                ];
+                let attr_list = SecKeychainAttributeList {
+                    count: attrs.len() as u32,
+                    attr: attrs.as_ptr(),
+                };
 
-            let access_ref = if allow_any_application {
-                create_allow_all_access(service)?
-            } else {
-                std::ptr::null_mut()
-            };
+                let access_ref = if allow_any_application {
+                    create_allow_all_access(service)?
+                } else {
+                    std::ptr::null_mut()
+                };
 
-            let mut created_item: *mut c_void = std::ptr::null_mut();
-            let create_status = SecKeychainItemCreateFromContent(
-                K_SEC_GENERIC_PASSWORD_ITEM_CLASS,
-                &attr_list,
-                secret.len() as u32,
-                secret.as_ptr().cast(),
-                std::ptr::null_mut(),
-                access_ref,
-                &mut created_item,
-            );
+                let mut created_item: *mut c_void = std::ptr::null_mut();
+                let create_status = SecKeychainItemCreateFromContent(
+                    K_SEC_GENERIC_PASSWORD_ITEM_CLASS,
+                    &attr_list,
+                    secret.len() as u32,
+                    secret.as_ptr().cast(),
+                    kc_ref,
+                    access_ref,
+                    &mut created_item,
+                );
 
-            if !created_item.is_null() {
-                CFRelease(created_item);
-            }
-            if !access_ref.is_null() {
-                CFRelease(access_ref);
-            }
+                if !created_item.is_null() {
+                    CFRelease(created_item);
+                }
+                if !access_ref.is_null() {
+                    CFRelease(access_ref);
+                }
 
-            anyhow::ensure!(
-                create_status == ERR_SEC_SUCCESS,
-                "写入钥匙串失败 (OSStatus={create_status})"
-            );
-            Ok(())
-        })
+                anyhow::ensure!(
+                    create_status == ERR_SEC_SUCCESS,
+                    "写入钥匙串失败 (OSStatus={create_status})"
+                );
+                Ok(())
+            })();
+            Some(inner)
+        });
+
+        match res {
+            Some(inner) => inner,
+            None => anyhow::bail!("macOS 默认登录钥匙串当前未解锁"),
+        }
     }
 }
 
@@ -508,22 +602,34 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn pure_native_keychain_roundtrips_large_payload_and_grants_allow_all_acl() {
+    fn shared_keychain_item_stamps_apple_tool_partition_and_reads_without_prompt() {
+        if !is_default_keychain_unlocked() {
+            return;
+        }
         let service = format!("swivox-ephemeral-test-{}", std::process::id());
-        let account = "large-payload-check";
-        let large_secret = format!(
-            "{{\"prefix\":\"go-keyring-base64:\",\"pad\":\"{}\"}}",
-            "A".repeat(6200)
+        let account = "shared-partition-check";
+        let shared_secret = format!(
+            "go-keyring-base64:{}",
+            "eyJhY2Nlc3NfdG9rZW4iOiJ5YTI5LnRlc3QiLCJyZWZyZXNoX3Rva2VuIjoiMS8vdGVzdCJ9"
+                .repeat(8)
         );
 
         delete_generic_password(&service, account).unwrap();
-        add_generic_password(&service, account, large_secret.as_bytes(), true, true).unwrap();
+        // 先模拟历史版本创建的进程私有 cdhash 条目，验证后续覆盖写入能静默清理旧分区并切换为 apple-tool:
+        imp::add_generic_password_native(&service, account, b"legacy-cdhash-entry", true, false)
+            .unwrap();
+        assert_eq!(
+            find_generic_password_silent(&service, account).as_deref(),
+            Some(b"legacy-cdhash-entry".as_slice())
+        );
 
-        // 1. 进程内严格静默读取（绝不弹窗）
-        let silent_bytes = find_generic_password_silent(&service, account).unwrap();
-        assert_eq!(silent_bytes, large_secret.as_bytes());
+        add_generic_password(&service, account, shared_secret.as_bytes(), true, true).unwrap();
 
-        // 2. 验证外部进程（如 Antigravity 的 language_server / go-keyring 调用 `/usr/bin/security`）同样拥有免弹窗 `-A` 读取权限
+        // 1. 条目已存在，且非 apple-tool 分区进程静默读取立即返回（绝不阻塞弹窗）
+        assert!(has_generic_password_silent(&service, account));
+        let _ = find_generic_password_silent(&service, account);
+
+        // 2. 验证外部 `/usr/bin/security`（等同 Antigravity language_server 的 go-keyring）拥有 apple-tool: 分区免弹窗读取权限
         let output = std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", &service, "-a", account, "-w"])
             .output()
@@ -533,6 +639,6 @@ mod tests {
 
         assert!(output.status.success());
         let read_back = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(read_back.trim_end_matches('\n'), large_secret);
+        assert_eq!(read_back.trim_end_matches('\n'), shared_secret);
     }
 }

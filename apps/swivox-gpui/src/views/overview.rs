@@ -197,24 +197,19 @@ fn build_antigravity_health_items(snap: Option<&AntigravitySnapshot>) -> Vec<Hea
     let enhance_card = match snap {
         Some(s) => {
             let cdp_ready = s.desktop_install.managed_cdp_ready || s.ide_install.managed_cdp_ready;
-            let any_enabled = s.enable_context_ring || s.enable_ui_localization;
+            let any_enabled = s.enable_context_ring;
             let display_port = s
                 .desktop_install
                 .active_cdp_port
                 .or(s.ide_install.active_cdp_port)
                 .unwrap_or(s.cdp_port);
-            let i18n_lbl = if s.enable_ui_localization {
-                t("可逆汉化已开")
-            } else {
-                t("可逆汉化关闭")
-            };
             let ring_lbl = if s.enable_context_ring {
                 t("圆环已开")
             } else {
                 t("圆环关闭")
             };
             HealthCardData {
-                title: t("CDP 汉化与上下文圆环"),
+                title: t("CDP 上下文监控圆环"),
                 status: if cdp_ready {
                     "connected".to_string()
                 } else if any_enabled {
@@ -223,11 +218,11 @@ fn build_antigravity_health_items(snap: Option<&AntigravitySnapshot>) -> Vec<Hea
                     "disabled".to_string()
                 },
                 ok: cdp_ready || any_enabled,
-                detail: format!("127.0.0.1:{display_port} · {i18n_lbl} · {ring_lbl}"),
+                detail: format!("127.0.0.1:{display_port} · {ring_lbl}"),
             }
         }
         None => HealthCardData {
-            title: t("CDP 汉化与上下文圆环"),
+            title: t("CDP 上下文监控圆环"),
             status: "not_checked".to_string(),
             ok: false,
             detail: t("等待状态检查"),

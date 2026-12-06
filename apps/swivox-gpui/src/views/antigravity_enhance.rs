@@ -1,4 +1,4 @@
-//! Antigravity 增强与免 TUN 代理启动、可逆界面汉化、上下文监控圆环与设备指纹保护视图。
+//! Antigravity 增强与免 TUN 代理启动、上下文监控圆环与设备指纹保护视图。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
@@ -20,7 +20,6 @@ pub struct AntigravityEnhanceView {
     cdp_port_input: Entity<InputState>,
     target_mode: String,
     proxy_mode: String,
-    enable_i18n: bool,
     enable_context_ring: bool,
     /// 快照到达并写入表单后才允许保存；否则异步加载完成前的默认值会覆盖真实配置。
     hydrated: bool,
@@ -38,7 +37,6 @@ impl AntigravityEnhanceView {
             .as_ref()
             .map(|s| s.launch_proxy_mode.clone())
             .unwrap_or_else(|| "inherit".to_string());
-        let enable_i18n = snap.as_ref().is_some_and(|s| s.enable_ui_localization);
         let enable_context_ring = snap
             .as_ref()
             .map(|s| s.enable_context_ring)
@@ -94,7 +92,6 @@ impl AntigravityEnhanceView {
             cdp_port_input,
             target_mode,
             proxy_mode,
-            enable_i18n,
             enable_context_ring,
             hydrated,
         }
@@ -110,7 +107,6 @@ impl AntigravityEnhanceView {
         };
         self.target_mode = snap.preferred_target.clone();
         self.proxy_mode = snap.launch_proxy_mode.clone();
-        self.enable_i18n = snap.enable_ui_localization;
         self.enable_context_ring = snap.enable_context_ring;
         for (input, value) in [
             (&self.desktop_path_input, snap.custom_desktop_path.clone()),
@@ -150,10 +146,9 @@ impl AntigravityEnhanceView {
         };
         let tm = self.target_mode.clone();
         let pm = self.proxy_mode.clone();
-        let i18n = self.enable_i18n;
         let ring = self.enable_context_ring;
         self.store.update(cx, |s, cx| {
-            s.save_antigravity_enhance(tm, dp, ip, pm, pu, i18n, ring, port, cx);
+            s.save_antigravity_enhance(tm, dp, ip, pm, pu, false, ring, port, cx);
         });
     }
 
@@ -422,7 +417,7 @@ impl Render for AntigravityEnhanceView {
                                         div()
                                             .text_base()
                                             .font_semibold()
-                                            .child(t("CDP 动态增强（可逆汉化与上下文圆环）")),
+                                            .child(t("CDP 动态增强（上下文监控圆环）")),
                                     )
                                     .child(
                                         div()
@@ -454,46 +449,6 @@ impl Render for AntigravityEnhanceView {
                                                 });
                                             }),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .p_3p5()
-                            .rounded(px(10.))
-                            .bg(cx.theme().secondary.opacity(0.28))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .child(t("可逆界面汉化（仅桌面版）")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("内置 3,376 条精校词条，自动避开代码块与消息正文；关闭开关后无需重启瞬间恢复英文")),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("ag-toggle-i18n")
-                                    .checked(self.enable_i18n)
-                                    .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                        v.enable_i18n = *checked;
-                                        v.persist_now(cx);
-                                    })),
                             ),
                     )
                     .child(

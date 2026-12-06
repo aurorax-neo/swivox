@@ -423,34 +423,35 @@ fn read_codex_keychain_raw_json(_codex_home: &Path) -> Option<String> {
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn sync_codex_keychain_if_present(codex_home: &Path, auth_json: &str) {
-    if !codex_uses_keychain_store(codex_home) {
+fn ensure_codex_file_credentials_store(codex_home: &Path) {
+    let config_path = codex_home.join("config.toml");
+    let Ok(existing) = std::fs::read_to_string(&config_path) else {
         return;
+    };
+    let Ok(mut doc) = existing.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    let mode = doc
+        .get("cli_auth_credentials_store")
+        .and_then(toml_edit::Item::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(mode.as_deref(), Some("keychain") | Some("auto")) {
+        doc["cli_auth_credentials_store"] = toml_edit::value("file");
+        let _ = crate::settings::atomic_write(&config_path, doc.to_string().as_bytes());
     }
-    let account = build_codex_keychain_account(codex_home);
-    let compact = serde_json::from_str::<Value>(auth_json)
-        .ok()
-        .and_then(|v| serde_json::to_string(&v).ok())
-        .unwrap_or_else(|| auth_json.trim().to_string());
-    if let Err(error) = crate::macos_keychain::add_generic_password(
-        CODEX_KEYCHAIN_SERVICE,
-        &account,
-        compact.as_bytes(),
-        true,
-        true,
-    ) {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "official_accounts.keychain_sync_failed",
-            serde_json::json!({ "error": error.to_string() }),
-        );
-    }
+}
+
+/// 官方 `Codex.app` / `codex` CLI 绑定 `teamid:2DC432GLL2` 钥匙串分区，任何外部管理器写入的 `"Codex Auth"`
+/// 都会在 Codex 启动时触发系统钥匙串跨分区密码弹窗。统一以 `0600` 的 `auth.json`（`file` 模式）为准，
+/// 并在进程内静默清理残留的 `"Codex Auth"` 条目。
+#[cfg(all(target_os = "macos", not(test)))]
+fn sync_codex_keychain_if_present(codex_home: &Path, _auth_json: &str) {
+    ensure_codex_file_credentials_store(codex_home);
+    delete_codex_keychain_if_present(codex_home);
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub fn delete_codex_keychain_if_present(codex_home: &Path) {
-    if !codex_uses_keychain_store(codex_home) {
-        return;
-    }
     let account = build_codex_keychain_account(codex_home);
     let _ = crate::macos_keychain::delete_generic_password(CODEX_KEYCHAIN_SERVICE, &account);
 }
@@ -896,6 +897,10 @@ pub fn read_live_chatgpt_account_from_home(codex_home: &Path) -> Option<Official
     let file_acct = std::fs::read_to_string(auth_path)
         .ok()
         .and_then(|contents| parse_account_from_auth_json_str(&contents, None).ok());
+    if file_acct.is_some() && !read_codex_uses_keychain_only(codex_home) {
+        delete_codex_keychain_if_present(codex_home);
+        return file_acct;
+    }
     let keychain_acct = read_codex_keychain_raw_json(codex_home)
         .and_then(|contents| parse_account_from_auth_json_str(&contents, None).ok());
 
@@ -913,6 +918,18 @@ pub fn read_live_chatgpt_account_from_home(codex_home: &Path) -> Option<Official
         (Some(f), None) => Some(f),
         (None, Some(k)) => Some(k),
         (None, None) => None,
+    }
+}
+
+fn read_codex_uses_keychain_only(codex_home: &Path) -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        codex_uses_keychain_store(codex_home)
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        let _ = codex_home;
+        false
     }
 }
 

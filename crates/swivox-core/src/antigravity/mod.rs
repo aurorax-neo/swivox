@@ -116,15 +116,11 @@ pub struct AntigravityState {
     /// 可逆 CDP 界面汉化（仅桌面版生效，关闭瞬间恢复英文原文）
     #[serde(default)]
     pub enable_ui_localization: bool,
-    /// 上下文监控圆环与生成速度浮层（桌面版 + IDE 均生效）
-    #[serde(default = "default_true")]
+    /// 已下线字段（保留用于兼容旧版配置文件反序列化，恒为 `false`）
+    #[serde(default)]
     pub enable_context_ring: bool,
     #[serde(default = "default_cdp_port")]
     pub cdp_port: u16,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for AntigravityState {
@@ -138,7 +134,7 @@ impl Default for AntigravityState {
             launch_proxy_mode: "inherit".to_string(),
             launch_proxy_url: String::new(),
             enable_ui_localization: false,
-            enable_context_ring: true,
+            enable_context_ring: false,
             cdp_port: DEFAULT_ANTIGRAVITY_CDP_PORT,
         }
     }
@@ -206,6 +202,7 @@ fn load_antigravity_state_unlocked() -> AntigravityState {
     let mut st: AntigravityState =
         crate::settings::load_json_state_or_quarantine(&crate::paths::default_antigravity_state_path());
     st.enable_ui_localization = false;
+    st.enable_context_ring = false;
     st
 }
 
@@ -219,6 +216,7 @@ fn save_antigravity_state_unlocked(state: &AntigravityState) -> anyhow::Result<(
     let path = crate::paths::default_antigravity_state_path();
     let mut sanitized = state.clone();
     sanitized.enable_ui_localization = false;
+    sanitized.enable_context_ring = false;
     let serialized = serde_json::to_string_pretty(&sanitized)?;
     crate::settings::atomic_write(&path, serialized.as_bytes())
         .with_context(|| format!("写入 Antigravity 状态失败: {}", path.display()))

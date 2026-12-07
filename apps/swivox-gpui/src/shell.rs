@@ -1412,7 +1412,7 @@ impl ManagerShell {
                     } else {
                         (
                             t("确认重启 Antigravity 桌面版？"),
-                            t("将关闭并按当前桌面版隔离代理与 CDP 增强配置重新启动 Antigravity 桌面版。"),
+                            t("将关闭并按当前桌面版隔离代理配置重新启动 Antigravity 桌面版。"),
                             false,
                             t("确认重启"),
                             IconName::Rocket,
@@ -1595,6 +1595,26 @@ impl ManagerShell {
                     false,
                     t("立即点火"),
                     IconName::Zap,
+                ),
+                PendingActionConfirm::ReauthOfficialAccount { account } => (
+                    t("确认重新授权官方账号？"),
+                    tf(
+                        "将打开浏览器为官方账号「{0}」发起 OAuth 重新授权并更新本地令牌与配额（原备注、绑定供应商与专属代理保持不变）。",
+                        &[&account.email],
+                    ),
+                    false,
+                    t("确认重新授权"),
+                    IconName::KeyRound,
+                ),
+                PendingActionConfirm::ReauthAntigravityAccount { account } => (
+                    t("确认重新授权 Antigravity 账号？"),
+                    tf(
+                        "将打开浏览器为 Antigravity 账号「{0}」发起 Google OAuth 重新授权并更新本地令牌与配额（原备注、专属代理与隔离指纹保持不变）。",
+                        &[&account.email],
+                    ),
+                    false,
+                    t("确认重新授权"),
+                    IconName::KeyRound,
                 ),
             };
 

@@ -1225,7 +1225,7 @@ fn extract_csrf_from_cmdline(cmd: &str) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// 启动常驻后台监督任务：自动发现运行中 Antigravity 的 `DevToolsActivePort` 并实时同步上下文监控圆环（首轮同时清理任何历史汉化残留）。
+/// 启动期一次性清理任务：上下文监控圆环与界面汉化均已移除，仅在发现运行中 Antigravity CDP 端口时执行一次清理以卸载历史注入 DOM，随后立即退出。
 pub fn ensure_background_enhance_supervisor(handle: tokio::runtime::Handle) {
     let slot = ENHANCE_SUPERVISOR_RUNNING.get_or_init(|| Mutex::new(false));
     if let Ok(mut guard) = slot.lock() {
@@ -1236,26 +1236,15 @@ pub fn ensure_background_enhance_supervisor(handle: tokio::runtime::Handle) {
     }
 
     handle.spawn(async move {
-        let mut first_tick = true;
-        let mut cleaned_legacy_i18n = false;
-        loop {
-            tokio::time::sleep(Duration::from_millis(if first_tick { 800 } else { 3500 })).await;
-            first_tick = false;
-            let state = super::load_antigravity_state();
-            if !state.enable_context_ring && cleaned_legacy_i18n {
-                continue;
-            }
-            let port = if state.cdp_port == 0 {
-                super::process::DEFAULT_ANTIGRAVITY_CDP_PORT
-            } else {
-                state.cdp_port
-            };
-            if !super::process::discover_active_cdp_ports(port).is_empty() {
-                let res = apply_cdp_enhancements_once(port, false, state.enable_context_ring).await;
-                if res.connected {
-                    cleaned_legacy_i18n = true;
-                }
-            }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let state = super::load_antigravity_state();
+        let port = if state.cdp_port == 0 {
+            super::process::DEFAULT_ANTIGRAVITY_CDP_PORT
+        } else {
+            state.cdp_port
+        };
+        if !super::process::discover_active_cdp_ports(port).is_empty() {
+            let _ = apply_cdp_enhancements_once(port, false, false).await;
         }
     });
 }

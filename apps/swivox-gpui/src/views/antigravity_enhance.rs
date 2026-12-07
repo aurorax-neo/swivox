@@ -1,8 +1,7 @@
-//! Antigravity 增强与免 TUN 代理启动、上下文监控圆环与设备指纹保护视图。
+//! Antigravity 免 TUN 代理启动与设备指纹保护视图。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
@@ -20,7 +19,6 @@ pub struct AntigravityEnhanceView {
     cdp_port_input: Entity<InputState>,
     target_mode: String,
     proxy_mode: String,
-    enable_context_ring: bool,
     /// 快照到达并写入表单后才允许保存；否则异步加载完成前的默认值会覆盖真实配置。
     hydrated: bool,
 }
@@ -37,10 +35,6 @@ impl AntigravityEnhanceView {
             .as_ref()
             .map(|s| s.launch_proxy_mode.clone())
             .unwrap_or_else(|| "inherit".to_string());
-        let enable_context_ring = snap
-            .as_ref()
-            .map(|s| s.enable_context_ring)
-            .unwrap_or(true);
         let init_desktop = snap
             .as_ref()
             .map(|s| s.custom_desktop_path.clone())
@@ -92,7 +86,6 @@ impl AntigravityEnhanceView {
             cdp_port_input,
             target_mode,
             proxy_mode,
-            enable_context_ring,
             hydrated,
         }
     }
@@ -107,7 +100,6 @@ impl AntigravityEnhanceView {
         };
         self.target_mode = snap.preferred_target.clone();
         self.proxy_mode = snap.launch_proxy_mode.clone();
-        self.enable_context_ring = snap.enable_context_ring;
         for (input, value) in [
             (&self.desktop_path_input, snap.custom_desktop_path.clone()),
             (&self.ide_path_input, snap.custom_ide_path.clone()),
@@ -146,9 +138,8 @@ impl AntigravityEnhanceView {
         };
         let tm = self.target_mode.clone();
         let pm = self.proxy_mode.clone();
-        let ring = self.enable_context_ring;
         self.store.update(cx, |s, cx| {
-            s.save_antigravity_enhance(tm, dp, ip, pm, pu, false, ring, port, cx);
+            s.save_antigravity_enhance(tm, dp, ip, pm, pu, false, false, port, cx);
         });
     }
 
@@ -197,17 +188,11 @@ impl Render for AntigravityEnhanceView {
         let eff_ag_ig_proxy = px_snap.effective_antigravity_ignition.clone();
         let dev_profile = snap.as_ref().and_then(|s| s.current_device_profile.clone());
         let has_baseline = snap.as_ref().is_some_and(|s| s.has_device_baseline);
-        let live_cdp_port = snap.as_ref().and_then(|s| {
-            s.desktop_install
-                .active_cdp_port
-                .or(s.ide_install.active_cdp_port)
-        });
         let nodes = px_snap.config.nodes.clone();
 
         let st_regen = self.store.clone();
         let st_restore = self.store.clone();
         let st_goto_settings = self.store.clone();
-        let st_sync_cdp = self.store.clone();
 
         let build_slot_btns = |slot: &'static str, cur_sel: &str| -> Vec<AnyElement> {
             let mut opts = vec![
@@ -392,107 +377,7 @@ impl Render for AntigravityEnhanceView {
                             .child(div().h_flex().flex_wrap().gap_1p5().children(ag_ig_btns)),
                     ),
             ))
-            // 卡片 2：可逆界面汉化与上下文监控圆环
-            .child(panel_card(
-                cx,
-                div()
-                    .v_flex()
-                    .w_full()
-                    .gap_3p5()
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .min_w(px(220.))
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_semibold()
-                                            .child(t("CDP 动态增强（上下文监控圆环）")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("完全通过本地回环 CDP 实时挂载，不触碰 .app 安装包内任何文件，不破坏 macOS 代码签名")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(if let Some(port) = live_cdp_port {
-                                        AppBadge::good(format!("CDP 127.0.0.1:{port}"))
-                                    } else {
-                                        AppBadge::warn(t("CDP 待连接"))
-                                    })
-                                    .child(
-                                        AppButton::new("ag-sync-cdp-now")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label(t("立即同步"))
-                                            .on_click(move |_, _, cx| {
-                                                st_sync_cdp.update(cx, |s, cx| {
-                                                    s.sync_antigravity_enhance_now(cx);
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .p_3p5()
-                            .rounded(px(10.))
-                            .bg(cx.theme().secondary.opacity(0.28))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .child(t("上下文占用圆环与输出速度监控（桌面版 + IDE）")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("在输入框模型选择器旁显示实时上下文百分比圆环，点击查看底层端点模型、tok/s 速度与首字等待")),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("ag-toggle-context-ring")
-                                    .checked(self.enable_context_ring)
-                                    .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                        v.enable_context_ring = *checked;
-                                        v.persist_now(cx);
-                                    })),
-                            ),
-                    ),
-            ))
-            // 卡片 3：启动目标与自定义路径
+            // 卡片 2：启动目标与自定义路径
             .child(panel_card(
                 cx,
                 div()

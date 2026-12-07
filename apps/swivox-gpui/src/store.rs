@@ -160,6 +160,12 @@ pub enum PendingActionConfirm {
         display_label: String,
         effective_proxy: String,
     },
+    ReauthOfficialAccount {
+        account: OfficialAccountView,
+    },
+    ReauthAntigravityAccount {
+        account: AntigravityAccountView,
+    },
 }
 
 pub struct AppStore {
@@ -780,6 +786,12 @@ impl AppStore {
             PendingActionConfirm::SyncHistoryProviders => self.sync_history_providers_now(cx),
             PendingActionConfirm::ManualIgniteLamplighter { group_key, .. } => {
                 self.manual_ignite_lamplighter_group(group_key, cx)
+            }
+            PendingActionConfirm::ReauthOfficialAccount { account } => {
+                self.start_official_reauth(account, cx)
+            }
+            PendingActionConfirm::ReauthAntigravityAccount { account } => {
+                self.start_antigravity_reauth(account, cx)
             }
         }
     }
@@ -3733,18 +3745,6 @@ impl AppStore {
                 )
                 .await
             },
-            |store, res, cx| {
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.set_notice(t("Antigravity 增强"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn sync_antigravity_enhance_now(&mut self, cx: &mut Context<Self>) {
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::sync_antigravity_enhance_now().await },
             |store, res, cx| {
                 store.ag_snapshot = Some(res.payload.snapshot);
                 store.tool_entries = commands::list_tools().payload.tools;

@@ -733,8 +733,14 @@ impl OfficialAccountsView {
                                 .tooltip(t("重新授权"))
                                 .on_click(move |_, _, cx| {
                                     let target = acc_reauth.clone();
-                                    store_reauth
-                                        .update(cx, |s, cx| s.start_official_reauth(target, cx));
+                                    store_reauth.update(cx, |s, cx| {
+                                        s.request_action_confirm(
+                                            crate::store::PendingActionConfirm::ReauthOfficialAccount {
+                                                account: target,
+                                            },
+                                            cx,
+                                        )
+                                    });
                                 }),
                             )
                             .child(

@@ -428,7 +428,12 @@ impl AntigravityAccountsView {
                                     .on_click(move |_, _, cx| {
                                         let target = acc_for_reauth.clone();
                                         store_reauth.update(cx, |s, cx| {
-                                            s.start_antigravity_reauth(target, cx)
+                                            s.request_action_confirm(
+                                                crate::store::PendingActionConfirm::ReauthAntigravityAccount {
+                                                    account: target,
+                                                },
+                                                cx,
+                                            )
                                         });
                                     }),
                             )

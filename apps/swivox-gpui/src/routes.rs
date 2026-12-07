@@ -177,7 +177,7 @@ impl Route {
                 t("管理 Google / Antigravity 多账号 OAuth、5H 与周配额、无感热切号及专属代理")
             }
             Route::AntigravityEnhance => {
-                t("免 TUN 代理启动、上下文监控圆环与设备指纹保护")
+                t("免 TUN 代理启动与设备指纹保护")
             }
             Route::Lamplighter => {
                 t("监控已支持客户端（Codex / Antigravity）账号的 5 小时与 7 天额度、窗口重置自动点火、趋势曲线与 Bark / Webhook 推送")

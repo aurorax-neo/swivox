@@ -385,7 +385,7 @@ pub async fn save_antigravity_enhance_settings(
     enable_context_ring: bool,
     cdp_port: u16,
 ) -> CommandResult<AntigravityEnhanceSyncPayload> {
-    let _ = enable_ui_localization;
+    let _ = (enable_ui_localization, enable_context_ring);
     let effective_port = if cdp_port == 0 {
         DEFAULT_ANTIGRAVITY_CDP_PORT
     } else {
@@ -403,7 +403,7 @@ pub async fn save_antigravity_enhance_settings(
         };
         state.launch_proxy_url = launch_proxy_url.trim().to_string();
         state.enable_ui_localization = false;
-        state.enable_context_ring = enable_context_ring;
+        state.enable_context_ring = false;
         state.cdp_port = effective_port;
     });
 
@@ -417,52 +417,13 @@ pub async fn save_antigravity_enhance_settings(
         );
     }
 
-    // 立即向运行中页面热同步（含自动发现的 DevToolsActivePort）
-    let enhance =
-        antigravity::apply_cdp_enhancements_once(effective_port, false, enable_context_ring).await;
-
-    let msg = if enhance.connected {
-        format!(
-            "已保存设置并实时同步至运行中的 Antigravity（127.0.0.1:{}，{} 个页面）。",
-            enhance.cdp_port, enhance.attached_pages
-        )
-    } else {
-        "已保存 Antigravity 增强与免 TUN 代理设置。".to_string()
-    };
-
     ok(
-        msg,
+        "已保存 Antigravity 启动与免 TUN 代理设置。",
         AntigravityEnhanceSyncPayload {
-            enhance,
+            enhance: AntigravityEnhanceStatus::default(),
             snapshot: antigravity::build_antigravity_snapshot(),
         },
     )
-}
-
-pub async fn sync_antigravity_enhance_now() -> CommandResult<AntigravityEnhanceSyncPayload> {
-    let state = antigravity::load_antigravity_state();
-    let port = if state.cdp_port == 0 {
-        DEFAULT_ANTIGRAVITY_CDP_PORT
-    } else {
-        state.cdp_port
-    };
-    let enhance =
-        antigravity::apply_cdp_enhancements_once(port, false, state.enable_context_ring).await;
-    let snapshot = antigravity::build_antigravity_snapshot();
-    if enhance.connected {
-        ok(
-            format!(
-                "已同步 CDP 动态增强至运行中的 Antigravity（127.0.0.1:{}，{} 个页面）。",
-                enhance.cdp_port, enhance.attached_pages
-            ),
-            AntigravityEnhanceSyncPayload { enhance, snapshot },
-        )
-    } else {
-        failed(
-            "未检测到可达的 Antigravity CDP 页面，请确认 Antigravity 已启动并打开会话窗口。",
-            AntigravityEnhanceSyncPayload { enhance, snapshot },
-        )
-    }
 }
 
 pub async fn launch_antigravity_target(
@@ -500,24 +461,6 @@ pub async fn launch_antigravity_target(
                     },
                 }
             } else {
-                let st = antigravity::load_antigravity_state();
-                if st.enable_context_ring {
-                    let port = outcome.cdp_port;
-                    tokio::spawn(async move {
-                        for _ in 0..8 {
-                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-                            let r = antigravity::apply_cdp_enhancements_once(
-                                port,
-                                false,
-                                st.enable_context_ring,
-                            )
-                            .await;
-                            if r.connected {
-                                break;
-                            }
-                        }
-                    });
-                }
                 ok(
                     outcome.message.clone(),
                     AntigravityLaunchPayload {

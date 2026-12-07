@@ -194,42 +194,44 @@ fn build_antigravity_health_items(snap: Option<&AntigravitySnapshot>) -> Vec<Hea
         },
     };
 
-    let enhance_card = match snap {
+    let fingerprint_card = match snap {
         Some(s) => {
-            let cdp_ready = s.desktop_install.managed_cdp_ready || s.ide_install.managed_cdp_ready;
-            let any_enabled = s.enable_context_ring;
-            let display_port = s
-                .desktop_install
-                .active_cdp_port
-                .or(s.ide_install.active_cdp_port)
-                .unwrap_or(s.cdp_port);
-            let ring_lbl = if s.enable_context_ring {
-                t("圆环已开")
-            } else {
-                t("圆环关闭")
+            let has_profile = s.current_device_profile.is_some();
+            let detail = match (&s.current_device_profile, s.has_device_baseline) {
+                (Some(p), true) => format!(
+                    "{} · ID {}",
+                    t("已保存原始基线，单号独立指纹就绪"),
+                    p.machine_id.chars().take(12).collect::<String>()
+                ),
+                (Some(p), false) => format!(
+                    "{} · ID {}",
+                    t("已读取设备指纹（尚未建立基线）"),
+                    p.machine_id.chars().take(12).collect::<String>()
+                ),
+                (None, _) => t("切号时自动生成并绑定单号独立机器码"),
             };
             HealthCardData {
-                title: t("CDP 上下文监控圆环"),
-                status: if cdp_ready {
-                    "connected".to_string()
-                } else if any_enabled {
+                title: t("设备指纹隔离保护"),
+                status: if has_profile && s.has_device_baseline {
                     "ready".to_string()
+                } else if has_profile {
+                    "ok".to_string()
                 } else {
-                    "disabled".to_string()
+                    "not_checked".to_string()
                 },
-                ok: cdp_ready || any_enabled,
-                detail: format!("127.0.0.1:{display_port} · {ring_lbl}"),
+                ok: has_profile,
+                detail,
             }
         }
         None => HealthCardData {
-            title: t("CDP 上下文监控圆环"),
+            title: t("设备指纹隔离保护"),
             status: "not_checked".to_string(),
             ok: false,
             detail: t("等待状态检查"),
         },
     };
 
-    vec![desktop_card, ide_card, account_proxy_card, enhance_card]
+    vec![desktop_card, ide_card, account_proxy_card, fingerprint_card]
 }
 
 fn render_2x2_health_panel(

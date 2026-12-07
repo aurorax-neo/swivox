@@ -1,4 +1,4 @@
-//! Antigravity 原生支持核心模块（多账号 OAuth、三端点配额、三层凭据热切号、设备指纹、免 TUN 代理、可逆汉化与上下文圆环）。
+//! Antigravity 原生支持核心模块（多账号 OAuth、配额、三层凭据热切号、设备指纹、免 TUN 代理）。
 
 pub mod cdp_enhance;
 pub mod db;
@@ -17,7 +17,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use cdp_enhance::{AntigravityEnhanceStatus, apply_cdp_enhancements_once, ensure_background_enhance_supervisor};
+pub use cdp_enhance::{cleanup_legacy_cdp_enhancements_once, ensure_background_enhance_supervisor};
 pub use db::{AntigravityClientKind, desktop_user_data_dir, ide_user_data_dir, state_vscdb_path, storage_json_path, user_data_dir_for};
 pub use device::{AntigravityDeviceHistoryEntry, AntigravityDeviceProfile, ensure_device_baseline_saved, generate_device_profile, load_device_baseline, read_device_profile_from_storage_json, write_device_profile_to_storage_json};
 pub use oauth::{AntigravityOAuthStartResponse, TOKEN_REFRESH_SKEW_SECONDS, cancel_pending_oauth_session, complete_manual_oauth_callback, refresh_google_access_token, start_oauth_login, start_oauth_login_with_hint, wait_for_oauth_callback};
@@ -113,12 +113,6 @@ pub struct AntigravityState {
     pub launch_proxy_mode: String,
     #[serde(default)]
     pub launch_proxy_url: String,
-    /// 可逆 CDP 界面汉化（仅桌面版生效，关闭瞬间恢复英文原文）
-    #[serde(default)]
-    pub enable_ui_localization: bool,
-    /// 已下线字段（保留用于兼容旧版配置文件反序列化，恒为 `false`）
-    #[serde(default)]
-    pub enable_context_ring: bool,
     #[serde(default = "default_cdp_port")]
     pub cdp_port: u16,
 }
@@ -133,8 +127,6 @@ impl Default for AntigravityState {
             custom_ide_path: String::new(),
             launch_proxy_mode: "inherit".to_string(),
             launch_proxy_url: String::new(),
-            enable_ui_localization: false,
-            enable_context_ring: false,
             cdp_port: DEFAULT_ANTIGRAVITY_CDP_PORT,
         }
     }
@@ -179,8 +171,6 @@ pub struct AntigravitySnapshot {
     pub effective_launch_proxy: Option<String>,
     pub effective_desktop_proxy: Option<String>,
     pub effective_ide_proxy: Option<String>,
-    pub enable_ui_localization: bool,
-    pub enable_context_ring: bool,
     pub cdp_port: u16,
     pub desktop_install: AntigravityInstallation,
     pub ide_install: AntigravityInstallation,
@@ -199,11 +189,7 @@ pub fn load_antigravity_state() -> AntigravityState {
 }
 
 fn load_antigravity_state_unlocked() -> AntigravityState {
-    let mut st: AntigravityState =
-        crate::settings::load_json_state_or_quarantine(&crate::paths::default_antigravity_state_path());
-    st.enable_ui_localization = false;
-    st.enable_context_ring = false;
-    st
+    crate::settings::load_json_state_or_quarantine(&crate::paths::default_antigravity_state_path())
 }
 
 pub fn save_antigravity_state(state: &AntigravityState) -> anyhow::Result<()> {
@@ -214,10 +200,7 @@ pub fn save_antigravity_state(state: &AntigravityState) -> anyhow::Result<()> {
 fn save_antigravity_state_unlocked(state: &AntigravityState) -> anyhow::Result<()> {
     // 统一走 settings::atomic_write：唯一临时文件名 + 一开始即 0600。
     let path = crate::paths::default_antigravity_state_path();
-    let mut sanitized = state.clone();
-    sanitized.enable_ui_localization = false;
-    sanitized.enable_context_ring = false;
-    let serialized = serde_json::to_string_pretty(&sanitized)?;
+    let serialized = serde_json::to_string_pretty(state)?;
     crate::settings::atomic_write(&path, serialized.as_bytes())
         .with_context(|| format!("写入 Antigravity 状态失败: {}", path.display()))
 }
@@ -400,8 +383,6 @@ pub fn build_antigravity_snapshot() -> AntigravitySnapshot {
             &state.launch_proxy_mode,
             &state.launch_proxy_url,
         ),
-        enable_ui_localization: state.enable_ui_localization,
-        enable_context_ring: state.enable_context_ring,
         cdp_port,
         desktop_install,
         ide_install,
@@ -410,18 +391,34 @@ pub fn build_antigravity_snapshot() -> AntigravitySnapshot {
     }
 }
 
+/// 新增或更新 Antigravity 账号所需的 OAuth 令牌参数。
+pub struct AntigravityUpsertTokenInput {
+    pub email: String,
+    pub name: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expiry_timestamp: i64,
+    pub id_token: Option<String>,
+    pub client_key: String,
+    pub project_id_hint: Option<String>,
+    pub is_gcp_tos: bool,
+}
+
 /// 按忽略大小写邮箱幂等新增或更新 Antigravity 账号，并自动分配独立设备指纹与拉取最新配额。
 pub async fn upsert_account_from_tokens(
-    email: String,
-    name: Option<String>,
-    access_token: String,
-    refresh_token: String,
-    expiry_timestamp: i64,
-    id_token: Option<String>,
-    client_key: String,
-    project_id_hint: Option<String>,
-    is_gcp_tos: bool,
+    input: AntigravityUpsertTokenInput,
 ) -> anyhow::Result<AntigravityAccount> {
+    let AntigravityUpsertTokenInput {
+        email,
+        name,
+        access_token,
+        refresh_token,
+        expiry_timestamp,
+        id_token,
+        client_key,
+        project_id_hint,
+        is_gcp_tos,
+    } = input;
     let now = Utc::now().timestamp();
     let snapshot = load_antigravity_state();
     let existing_for_proxy = snapshot
@@ -605,17 +602,17 @@ pub async fn scan_and_import_local_accounts() -> anyhow::Result<usize> {
                     (em, None)
                 }
             };
-            let _ = upsert_account_from_tokens(
+            let _ = upsert_account_from_tokens(AntigravityUpsertTokenInput {
                 email,
                 name,
-                exchanged.access_token,
-                exchanged.refresh_token,
-                exchanged.expiry_timestamp,
-                exchanged.id_token.or(item.id_token),
-                exchanged.client_key,
-                item.project_id,
-                item.is_gcp_tos,
-            )
+                access_token: exchanged.access_token,
+                refresh_token: exchanged.refresh_token,
+                expiry_timestamp: exchanged.expiry_timestamp,
+                id_token: exchanged.id_token.or(item.id_token),
+                client_key: exchanged.client_key,
+                project_id_hint: item.project_id,
+                is_gcp_tos: item.is_gcp_tos,
+            })
             .await?;
             imported_count += 1;
         }
@@ -685,17 +682,17 @@ pub async fn import_accounts_from_text(raw_text: &str) -> anyhow::Result<usize> 
     for (rt, label) in tokens_to_import {
         let exchanged = refresh_google_access_token(&rt, None, proxy.as_deref()).await?;
         let user = oauth::fetch_google_userinfo(&exchanged.access_token, proxy.as_deref()).await?;
-        let acc = upsert_account_from_tokens(
-            user.email.clone(),
-            user.display_name(),
-            exchanged.access_token,
-            exchanged.refresh_token,
-            exchanged.expiry_timestamp,
-            exchanged.id_token,
-            exchanged.client_key,
-            None,
-            false,
-        )
+        let acc = upsert_account_from_tokens(AntigravityUpsertTokenInput {
+            email: user.email.clone(),
+            name: user.display_name(),
+            access_token: exchanged.access_token,
+            refresh_token: exchanged.refresh_token,
+            expiry_timestamp: exchanged.expiry_timestamp,
+            id_token: exchanged.id_token,
+            client_key: exchanged.client_key,
+            project_id_hint: None,
+            is_gcp_tos: false,
+        })
         .await?;
         if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
             let _ = update_account_metadata(&acc.id, Some(lbl), None, None);
@@ -903,14 +900,16 @@ pub async fn switch_active_account_with_mode(
         }
         db::write_credentials_to_state_vscdb(
             &state_vscdb_path(&data_dir),
-            &acc.email,
-            &acc.token.access_token,
-            &acc.token.refresh_token,
-            acc.token.expiry_timestamp,
-            acc.token.id_token.as_deref(),
-            acc.token.project_id.as_deref(),
-            acc.token.is_gcp_tos,
-            acc.device_profile.as_ref(),
+            &db::StateVscdbCredentials {
+                email: &acc.email,
+                access_token: &acc.token.access_token,
+                refresh_token: &acc.token.refresh_token,
+                expiry_unix_secs: acc.token.expiry_timestamp,
+                id_token: acc.token.id_token.as_deref(),
+                project_id: acc.token.project_id.as_deref(),
+                is_gcp_tos: acc.token.is_gcp_tos,
+                device_profile: acc.device_profile.as_ref(),
+            },
         )?;
         Ok(())
     };
@@ -1034,10 +1033,6 @@ pub async fn switch_active_account_with_mode(
             ))
         }
     }
-}
-
-pub async fn switch_active_account(account_id: &str) -> anyhow::Result<String> {
-    switch_active_account_with_mode(account_id, "desktop_hot").await
 }
 
 pub fn update_account_metadata(

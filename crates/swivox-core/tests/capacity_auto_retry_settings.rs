@@ -32,8 +32,10 @@ fn capacity_auto_retry_round_trips_through_partial_updates() {
     let path = temp.path().join("settings.json");
     let store = SettingsStore::new(path.clone());
 
-    let mut settings = BackendSettings::default();
-    settings.codex_app_capacity_auto_retry = true;
+    let settings = BackendSettings {
+        codex_app_capacity_auto_retry: true,
+        ..BackendSettings::default()
+    };
     store.save(&settings).unwrap();
     assert!(store.load().unwrap().codex_app_capacity_auto_retry);
 

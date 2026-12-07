@@ -908,8 +908,10 @@ mod dictation_privacy_tests {
     }
     #[test]
     fn dictation_settings_bridge_applies_enhancement_switch_without_mutating_settings() {
-        let mut settings = BackendSettings::default();
-        settings.enhancements_enabled = false;
+        let mut settings = BackendSettings {
+            enhancements_enabled: false,
+            ..BackendSettings::default()
+        };
         settings.dictation.enabled = true;
         settings.dictation.api_key = "fake-asr-private-key".to_string();
         let result = settings_payload_value(settings.clone(), String::new()).unwrap();
@@ -1031,11 +1033,10 @@ async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if let Some(length) = response.content_length() {
-        if length > 4 * 1024 * 1024 {
+    if let Some(length) = response.content_length()
+        && length > 4 * 1024 * 1024 {
             anyhow::bail!("LLM Bridge 响应体过大");
         }
-    }
     // 分块累加：无 Content-Length 的 chunked 响应也不能无界读入内存。
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {

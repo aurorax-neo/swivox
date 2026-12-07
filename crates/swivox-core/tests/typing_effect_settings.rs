@@ -26,8 +26,10 @@ fn typing_effect_modes_round_trip_through_save_and_partial_updates() {
     let store = SettingsStore::new(path.clone());
 
     for mode in ["rainbow", "fireworks", "stars", "off"] {
-        let mut settings = BackendSettings::default();
-        settings.codex_app_typing_effect = mode.to_string();
+        let settings = BackendSettings {
+            codex_app_typing_effect: mode.to_string(),
+            ..BackendSettings::default()
+        };
         store.save(&settings).unwrap();
         assert_eq!(store.load().unwrap().codex_app_typing_effect, mode);
 
@@ -67,8 +69,10 @@ fn invalid_saved_typing_effect_values_load_as_off() {
         assert!(settings.codex_app_thread_id_badge);
     }
 
-    let mut settings = BackendSettings::default();
-    settings.codex_app_typing_effect = "unknown".to_string();
+    let settings = BackendSettings {
+        codex_app_typing_effect: "unknown".to_string(),
+        ..BackendSettings::default()
+    };
     store.save(&settings).unwrap();
     assert_eq!(store.load().unwrap().codex_app_typing_effect, "off");
 }
@@ -104,8 +108,10 @@ fn invalid_typing_effect_patches_keep_the_previous_choice() {
 fn partial_updates_preserve_typing_effect_and_other_settings() {
     let temp = tempfile::tempdir().unwrap();
     let store = SettingsStore::new(temp.path().join("settings.json"));
-    let mut settings = BackendSettings::default();
-    settings.codex_app_thread_id_badge = true;
+    let mut settings = BackendSettings {
+        codex_app_thread_id_badge: true,
+        ..BackendSettings::default()
+    };
     settings.dictation.model = "whisper-1".to_string();
     settings.relay_profiles[0].name = "保留的供应商".to_string();
     store.save(&settings).unwrap();

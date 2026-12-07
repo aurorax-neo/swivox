@@ -41,8 +41,8 @@ struct CodexConfig {
 pub async fn read_codex_model_catalog() -> Value {
     let home = codex_home_dir();
     let settings_path = crate::paths::default_settings_path();
-    if settings_path.exists() {
-        if let Ok(settings) = SettingsStore::new(settings_path).load() {
+    if settings_path.exists()
+        && let Ok(settings) = SettingsStore::new(settings_path).load() {
             let pure_official_active = settings.active_relay_id == "__official__" || {
                 let oa_state = crate::official_accounts::load_official_accounts_state();
                 oa_state
@@ -83,12 +83,11 @@ pub async fn read_codex_model_catalog() -> Value {
             if catalog
                 .get("models")
                 .and_then(Value::as_array)
-                .map_or(false, |m| !m.is_empty())
+                .is_some_and(|m| !m.is_empty())
             {
                 return catalog;
             }
         }
-    }
     let env = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
@@ -300,16 +299,14 @@ pub async fn read_codex_model_catalog_from_home(
     }
 
     let mut sources = model_sources_from_environment(env, &auth_api_key);
-    if error.is_none() {
-        if let Some(source) = model_source_from_config(&config, &effective, env, &auth_api_key) {
-            if sources
+    if error.is_none()
+        && let Some(source) = model_source_from_config(&config, &effective, env, &auth_api_key)
+            && sources
                 .iter()
                 .all(|existing| trim_url(&existing.base_url) != trim_url(&source.base_url))
             {
                 sources.push(source);
             }
-        }
-    }
 
     let mut source_statuses = Vec::new();
     let mut models = Vec::new();
@@ -404,11 +401,10 @@ fn load_codex_config(path: &Path) -> (CodexConfig, HashMap<String, String>, Opti
     };
     let config = parse_codex_config(&contents);
     let mut effective = config.root.clone();
-    if let Some(profile) = config.root.get("profile") {
-        if let Some(profile_values) = config.profiles.get(profile) {
+    if let Some(profile) = config.root.get("profile")
+        && let Some(profile_values) = config.profiles.get(profile) {
             effective.extend(profile_values.clone());
         }
-    }
     (config, effective, None)
 }
 
@@ -509,11 +505,10 @@ fn provider_config_for_model_provider(
             config.model_providers.get(model_provider).cloned(),
         );
     }
-    if config.model_providers.len() == 1 {
-        if let Some((name, provider)) = config.model_providers.iter().next() {
+    if config.model_providers.len() == 1
+        && let Some((name, provider)) = config.model_providers.iter().next() {
             return (name.clone(), Some(provider.clone()));
         }
-    }
     (model_provider.to_string(), None)
 }
 
@@ -1455,11 +1450,10 @@ fn string_value(value: Option<&String>) -> String {
 
 fn unquote_toml_string(value: &str) -> String {
     let value = value.trim();
-    if let Ok(parsed) = toml::from_str::<toml::Value>(&format!("value = {value}")) {
-        if let Some(value) = parsed.get("value").and_then(toml::Value::as_str) {
+    if let Ok(parsed) = toml::from_str::<toml::Value>(&format!("value = {value}"))
+        && let Some(value) = parsed.get("value").and_then(toml::Value::as_str) {
             return value.to_string();
         }
-    }
     value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))

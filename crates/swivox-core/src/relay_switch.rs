@@ -159,7 +159,7 @@ fn read_optional_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 fn restore_optional_file(path: &Path, contents: Option<&[u8]>) -> anyhow::Result<()> {
     match contents {
-        Some(contents) => crate::settings::atomic_write(path, contents).map_err(Into::into),
+        Some(contents) => crate::settings::atomic_write(path, contents),
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),

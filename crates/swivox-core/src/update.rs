@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 #[cfg(any(target_os = "macos", test))]
 pub mod macos;
 
-pub const DEFAULT_REPOSITORY: &str = "aurorax-neo/swivox";
 pub const DEFAULT_LATEST_JSON_URL: &str =
     "https://github.com/aurorax-neo/swivox/releases/latest/download/latest.json";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -162,7 +161,7 @@ pub fn select_update_asset(assets: &[(String, String)]) -> Option<ReleaseAsset> 
         if rank >= 2 {
             continue;
         }
-        if best.map_or(true, |(r, _, _)| rank < r) {
+        if best.is_none_or(|(r, _, _)| rank < r) {
             best = Some((rank, name.as_str(), url.as_str()));
         }
     }

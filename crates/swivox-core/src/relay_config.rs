@@ -1189,20 +1189,19 @@ pub fn backfill_relay_profile_from_home(
     profile.auth_contents = read_optional_text(&home.join("auth.json"))?;
     let live_config = profile.config_contents.clone();
     sync_context_limits_from_config(profile, &live_config);
-    if profile.model.trim().is_empty() {
-        if let Some(model) = root_key_string(&live_config, "model")
+    if profile.model.trim().is_empty()
+        && let Some(model) = root_key_string(&live_config, "model")
             .and_then(|model| sanitize_relay_model_name(&model))
         {
             profile.model = model;
         }
-    }
     Ok(())
 }
 
 pub fn backfill_relay_profile_from_home_with_common(
     home: &Path,
     profile: &mut RelayProfile,
-    common_config_contents: &mut String,
+    common_config_contents: &mut str,
 ) -> anyhow::Result<()> {
     backfill_relay_profile_from_home_with_common_and_policy(
         home,
@@ -1223,7 +1222,7 @@ pub enum RelayBackfillPolicy {
 pub fn backfill_relay_profile_from_home_with_common_and_policy(
     home: &Path,
     profile: &mut RelayProfile,
-    common_config_contents: &mut String,
+    common_config_contents: &mut str,
     policy: RelayBackfillPolicy,
 ) -> anyhow::Result<()> {
     // Normalize before backfilling: the live config may carry a corrupted shape
@@ -1308,7 +1307,7 @@ fn backfill_profile_from_text(
         template_base_url = profile.upstream_base_url.trim().to_string();
     }
     profile.config_contents = if profile.use_common_config {
-        strip_common_config_from_config(&live_config, common_config_contents)?
+        strip_common_config_from_config(live_config, common_config_contents)?
     } else {
         ensure_trailing_newline(live_config.to_string())
     };
@@ -1358,17 +1357,16 @@ fn backfill_profile_from_text(
         )?;
     }
     sync_profile_mode_from_backfilled_live(profile);
-    sync_context_limits_from_config(profile, &live_config);
+    sync_context_limits_from_config(profile, live_config);
     // 回填源用剥离工具写入 model 后的 config_contents：live_config 里的
     // `model =` 可能是 apply 写入的隐式默认/目标任务对齐值，固化进
     // profile.model 会挡住后续对齐（issue #2264）。
-    if profile.model.trim().is_empty() {
-        if let Some(model) = root_key_string(&profile.config_contents, "model")
+    if profile.model.trim().is_empty()
+        && let Some(model) = root_key_string(&profile.config_contents, "model")
             .and_then(|model| sanitize_relay_model_name(&model))
         {
             profile.model = model;
         }
-    }
     Ok(())
 }
 
@@ -2081,15 +2079,14 @@ fn write_codex_live_atomic(
         auth_written = true;
     }
 
-    if let Some(config_text) = config_text {
-        if let Err(error) = crate::settings::atomic_write(&config_path, config_text.as_bytes()) {
+    if let Some(config_text) = config_text
+        && let Err(error) = crate::settings::atomic_write(&config_path, config_text.as_bytes()) {
             if auth_written {
                 let _ = restore_optional_file(&auth_path, old_auth.as_deref());
             }
             let _ = restore_optional_file(&config_path, old_config.as_deref());
             return Err(error.context("写入 config.toml 失败"));
         }
-    }
 
     Ok(backup_path)
 }
@@ -2245,13 +2242,11 @@ fn sanitize_common_config_text_fallback(common_config: &str) -> String {
             continue;
         }
 
-        if in_root {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if is_provider_specific_common_root_key(key) {
+        if in_root
+            && let Some((key, _)) = trimmed.split_once('=')
+                && is_provider_specific_common_root_key(key) {
                     continue;
                 }
-            }
-        }
 
         kept.push(line);
     }
@@ -2367,13 +2362,12 @@ fn merge_duplicate_toml_blocks(contents: &str) -> Option<DocumentMut> {
                 current_declared_headers.clear();
                 current_header_path = header_path.map(str::to_string);
             }
-            if let Some(path) = header_path {
-                if !is_array_table {
+            if let Some(path) = header_path
+                && !is_array_table {
                     current_declared_headers.insert(path.to_string());
                 }
-            }
-        } else if current_in_root && !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Some((key, _)) = trimmed.split_once('=') {
+        } else if current_in_root && !trimmed.is_empty() && !trimmed.starts_with('#')
+            && let Some((key, _)) = trimmed.split_once('=') {
                 let key = key.trim().to_string();
                 if !key.is_empty() && !current_root_keys.insert(key) {
                     // 同一个根键在当前块里再次出现：先把当前块切出去，
@@ -2384,7 +2378,6 @@ fn merge_duplicate_toml_blocks(contents: &str) -> Option<DocumentMut> {
                     current_root_keys.clear();
                 }
             }
-        }
 
         current.push_str(line);
         current.push('\n');
@@ -2437,10 +2430,9 @@ fn dedupe_duplicate_headers_within_block(block: &str) -> String {
 fn toml_header_path_of_line(trimmed: &str) -> Option<&str> {
     let inner = if let Some(rest) = trimmed.strip_prefix("[[") {
         rest.strip_suffix("]]")?
-    } else if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.strip_suffix(']')?
     } else {
-        return None;
+        let rest = trimmed.strip_prefix('[')?;
+        rest.strip_suffix(']')?
     };
     let path = inner.trim();
     if path.is_empty() { None } else { Some(path) }
@@ -2479,15 +2471,14 @@ fn normalize_duplicate_toml_text_line_fallback(contents: &str) -> String {
             continue;
         }
 
-        if in_root && !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Some((key, _)) = trimmed.split_once('=') {
+        if in_root && !trimmed.is_empty() && !trimmed.starts_with('#')
+            && let Some((key, _)) = trimmed.split_once('=') {
                 let key = key.trim();
                 if !key.is_empty() && !key.contains('.') && !seen_root_keys.insert(key.to_string())
                 {
                     continue;
                 }
             }
-        }
 
         kept.push(line);
     }
@@ -2520,13 +2511,11 @@ fn strip_common_config_text_fallback(config_text: &str, common_config: &str) -> 
             continue;
         }
 
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if anchors.root_keys.contains(key.trim()) {
+        if !trimmed.is_empty() && !trimmed.starts_with('#')
+            && let Some((key, _)) = trimmed.split_once('=')
+                && anchors.root_keys.contains(key.trim()) {
                     continue;
                 }
-            }
-        }
 
         kept.push(line);
     }
@@ -2552,14 +2541,13 @@ fn common_config_anchors(common_config: &str) -> CommonConfigAnchors {
             continue;
         }
 
-        if in_root && !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if let Some((key, _)) = trimmed.split_once('=') {
+        if in_root && !trimmed.is_empty() && !trimmed.starts_with('#')
+            && let Some((key, _)) = trimmed.split_once('=') {
                 let key = key.trim();
                 if !key.is_empty() {
                     root_keys.insert(key.to_string());
                 }
             }
-        }
     }
 
     CommonConfigAnchors {
@@ -2585,8 +2573,8 @@ fn normalize_config_text_for_write(config_text: &str) -> String {
 
 /// 用 live 的键补齐 target 里缺的键，不覆盖 target 已有的值。
 fn fill_missing_toml_item(target: &mut Item, source: &Item) {
-    if let Some(source_table) = source.as_table_like() {
-        if let Some(target_table) = target.as_table_like_mut() {
+    if let Some(source_table) = source.as_table_like()
+        && let Some(target_table) = target.as_table_like_mut() {
             for (key, source_item) in source_table.iter() {
                 match target_table.get_mut(key) {
                     Some(target_item) => fill_missing_toml_item(target_item, source_item),
@@ -2596,7 +2584,6 @@ fn fill_missing_toml_item(target: &mut Item, source: &Item) {
                 }
             }
         }
-    }
 }
 
 /// mcp_servers 的形状权威在 live。模板里可能留着被压平的残形（启动键缺失、
@@ -2663,11 +2650,10 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     let Ok(live_doc) = parse_toml_document(&live_text) else {
         return Ok(normalize_optional_toml(target_doc));
     };
-    if let Some(live_desktop) = live_doc.get("desktop").cloned() {
-        if !live_desktop.is_none() {
+    if let Some(live_desktop) = live_doc.get("desktop").cloned()
+        && !live_desktop.is_none() {
             merge_toml_item(&mut target_doc["desktop"], &live_desktop);
         }
-    }
     // Windows 沙盒实现属于本机设置，切换模板时保留，避免重启后重新要求设置。
     for key in ["sandbox_mode", "approval_policy", "sandbox_workspace_write", "windows"] {
         if let Some(live_value) = live_doc.get(key).cloned() {
@@ -3185,8 +3171,8 @@ fn apply_model_catalog_to_config_with_live_policy(
     // Swivox 管理的 catalog 必须随当前 profile 切换；否则前一个供应商的模型列表会残留。
     // 该固定文件名属于已知的其他管理器投影，不视为用户手写 catalog；
     // 切换到 Swivox profile 时应接管，否则旧 catalog 会继续覆盖本 profile 的模型元数据。
-    if let Some(existing) = root_key_string(&config_text, "model_catalog_json") {
-        if existing != catalog_relative {
+    if let Some(existing) = root_key_string(&config_text, "model_catalog_json")
+        && existing != catalog_relative {
             if is_swivox_managed_model_catalog(home, &existing)
                 || is_cc_switch_model_catalog(&existing)
             {
@@ -3233,7 +3219,6 @@ fn apply_model_catalog_to_config_with_live_policy(
                 return Ok(config_text);
             }
         }
-    }
     if allow_live_external_catalog && !official_deepseek_responses
         && let Some(external_catalog) = live_external_model_catalog(home)
     {
@@ -3821,8 +3806,8 @@ pub fn apply_deepseek_responses_compatibility(
 
 fn uses_official_deepseek_responses_for_config(profile: &RelayProfile, config_text: &str) -> bool {
     if let Ok(doc) = parse_toml_document(config_text) {
-        if let Some(provider_id) = active_provider_id(&doc) {
-            if let Some(provider) = doc
+        if let Some(provider_id) = active_provider_id(&doc)
+            && let Some(provider) = doc
                 .get("model_providers")
                 .and_then(Item::as_table)
                 .and_then(|providers| providers.get(&provider_id))
@@ -3840,7 +3825,6 @@ fn uses_official_deepseek_responses_for_config(profile: &RelayProfile, config_te
                     return deepseek_api_base_url(base_url);
                 }
             }
-        }
 
         if profile.protocol == RelayProtocol::Responses
             && let Some(base_url) = root_key_string(config_text, "base_url")
@@ -4029,8 +4013,8 @@ fn sync_context_limits_from_config(profile: &mut RelayProfile, config_text: &str
 }
 
 fn root_positive_int_string(config_text: &str, key: &str) -> Option<String> {
-    if let Ok(doc) = parse_toml_document(config_text) {
-        if let Some(value) = doc
+    if let Ok(doc) = parse_toml_document(config_text)
+        && let Some(value) = doc
             .get(key)
             .and_then(Item::as_value)
             .and_then(toml_edit::Value::as_integer)
@@ -4038,7 +4022,6 @@ fn root_positive_int_string(config_text: &str, key: &str) -> Option<String> {
         {
             return Some(value.to_string());
         }
-    }
 
     root_key_value(config_text, key)
         .and_then(|value| value.split('#').next())
@@ -4139,12 +4122,11 @@ fn merge_toml_item(target: &mut Item, source: &Item) {
         }
         return;
     }
-    if let Some(source_table) = source.as_table_like() {
-        if let Some(target_table) = target.as_table_like_mut() {
+    if let Some(source_table) = source.as_table_like()
+        && let Some(target_table) = target.as_table_like_mut() {
             merge_toml_table_like(target_table, source_table);
             return;
         }
-    }
 
     *target = source.clone();
 }
@@ -4161,15 +4143,14 @@ fn merge_toml_table_like(target: &mut dyn TableLike, source: &dyn TableLike) {
 }
 
 fn remove_toml_item(target: &mut Item, source: &Item) {
-    if let Some(source_table) = source.as_table_like() {
-        if let Some(target_table) = target.as_table_like_mut() {
+    if let Some(source_table) = source.as_table_like()
+        && let Some(target_table) = target.as_table_like_mut() {
             remove_toml_table_like(target_table, source_table);
             if target_table.is_empty() {
                 *target = Item::None;
             }
             return;
         }
-    }
 
     if let Some(source_value) = source.as_value() {
         let mut remove_item = false;
@@ -4591,11 +4572,10 @@ fn pure_api_auth_contents_with_live_login(
     // 登录态键：live 有就保留，避免把用户的 ChatGPT 登录凭据抹掉。
     const LOGIN_STATE_KEYS: [&str; 2] = ["tokens", "auth_mode"];
     for key in LOGIN_STATE_KEYS {
-        if let Some(value) = live_object.get(key) {
-            if !value.is_null() {
+        if let Some(value) = live_object.get(key)
+            && !value.is_null() {
                 snapshot.insert(key.to_string(), value.clone());
             }
-        }
     }
 
     // live 里本 profile 未声明的其它键也继承，保持与 Aggregate / Official 一致。
@@ -4830,8 +4810,8 @@ fn complete_relay_profile_config_with_proxy_port(
     let mut model = relay_profile_model(profile);
     // 若用户未填写默认模型，但 model_list 有内容，则取第一条作为默认 model，
     // 避免 codex 启动时回退到历史会话中带后缀的模型名。
-    if model.trim().is_empty() && !profile.model_list.trim().is_empty() {
-        if let Some(first) = profile
+    if model.trim().is_empty() && !profile.model_list.trim().is_empty()
+        && let Some(first) = profile
             .model_list
             .split(['\r', '\n', ','])
             .map(str::trim)
@@ -4840,7 +4820,6 @@ fn complete_relay_profile_config_with_proxy_port(
         {
             model = crate::model_suffix::parse_model_suffix(&first).0;
         }
-    }
     // 若用户把后缀语法（如 deepseek-v4-flash[1M]）写在 model 字段，
     // 写入 config.toml 前需剥离后缀；codex 本身不理解后缀，只会按原串匹配 catalog slug。
     let (model, _) = crate::model_suffix::parse_model_suffix(&model);
@@ -5098,8 +5077,8 @@ fn auth_contents_looks_like_chatgpt_auth(contents: &str) -> bool {
 fn provider_string_from_config(config_contents: &str, key: &str) -> Option<String> {
     let doc = parse_toml_document(config_contents).ok()?;
     let active = active_provider_id(&doc);
-    if let Some(provider_id) = active.as_deref() {
-        if let Some(value) = doc
+    if let Some(provider_id) = active.as_deref()
+        && let Some(value) = doc
             .get("model_providers")
             .and_then(Item::as_table)
             .and_then(|providers| providers.get(provider_id))
@@ -5111,7 +5090,6 @@ fn provider_string_from_config(config_contents: &str, key: &str) -> Option<Strin
         {
             return Some(value.to_string());
         }
-    }
 
     for provider in provider_tables(&doc) {
         if let Some(value) = provider
@@ -5134,11 +5112,10 @@ fn experimental_bearer_token_from_config(config_contents: &str) -> anyhow::Resul
         }
         // OpenAI is the session identity, while Swivox keeps relay
         // credentials in the custom transport table.
-        if provider_id == "openai" {
-            if let Some(token) = provider_token_from_table(&doc, RELAY_PROVIDER) {
+        if provider_id == "openai"
+            && let Some(token) = provider_token_from_table(&doc, RELAY_PROVIDER) {
                 return Ok(Some(token));
             }
-        }
     }
     Ok(None)
 }

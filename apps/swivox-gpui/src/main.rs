@@ -211,7 +211,8 @@ fn main() {
                         .timer(Duration::from_millis(900))
                         .await;
 
-                    let steps: &[(&str, fn(&mut AppStore, &mut Context<AppStore>))] = &[
+                    type TourStep = (&'static str, fn(&mut AppStore, &mut Context<AppStore>));
+                    let steps: &[TourStep] = &[
                         ("01_overview.png", |s, cx| s.navigate(crate::routes::Route::Overview, cx)),
                         ("02_official_accounts.png", |s, cx| {
                             s.navigate(crate::routes::Route::OfficialAccounts, cx)
@@ -271,7 +272,7 @@ fn main() {
                     for (filename, apply_step) in steps {
                         cx.update(|app| {
                             app.activate(true);
-                            tour_store.update(app, |s, cx| apply_step(s, cx));
+                            tour_store.update(app, apply_step);
                             if let Some(win) = *tour_window.borrow() {
                                 let _ = win.update(app, |_, window, _| {
                                     window.activate_window();

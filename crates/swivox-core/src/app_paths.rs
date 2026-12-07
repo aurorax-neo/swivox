@@ -87,7 +87,7 @@ pub fn find_latest_codex_app_dir_from_roots(roots: &[PathBuf]) -> Option<PathBuf
     roots
         .iter()
         .filter_map(|root| find_latest_codex_app_dir(root))
-        .max_by(compare_app_dir_candidates)
+        .max_by(|left, right| compare_app_dir_candidates(left, right))
 }
 
 pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
@@ -100,7 +100,7 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
         windows_app_package_roots()
             .iter()
             .filter_map(|root| find_latest_codex_app_dir(root))
-            .max_by(compare_app_dir_candidates)
+            .max_by(|left, right| compare_app_dir_candidates(left, right))
     }
 
     #[cfg(target_os = "macos")]
@@ -126,7 +126,7 @@ fn find_latest_codex_app_dir_from_appx_package() -> anyhow::Result<Option<PathBu
         .into_iter()
         .filter(|package| is_supported_windows_app_package_name(&package.full_name))
         .filter_map(|package| normalize_codex_app_path(&package.install_location))
-        .max_by(compare_app_dir_candidates))
+        .max_by(|left, right| compare_app_dir_candidates(left, right)))
 }
 
 #[cfg(windows)]
@@ -441,7 +441,7 @@ pub fn resolve_codex_app_dir(app_dir: Option<&Path>) -> Option<PathBuf> {
         return find_linux_codex_app_default();
     }
     // Windows: try MS Store version first, then standalone install
-    find_latest_codex_app_dir_default().or_else(|| find_standalone_codex_app_dir())
+    find_latest_codex_app_dir_default().or_else(find_standalone_codex_app_dir)
 }
 
 /// Search for standalone Codex installations (non-MS Store).
@@ -466,11 +466,10 @@ pub fn find_standalone_codex_app_dir() -> Option<PathBuf> {
     ];
 
     for candidate in candidates {
-        if let Some(path) = normalize_codex_app_path(candidate) {
-            if build_codex_executable(&path).exists() {
+        if let Some(path) = normalize_codex_app_path(candidate)
+            && build_codex_executable(&path).exists() {
                 return Some(path);
             }
-        }
     }
     None
 }
@@ -486,9 +485,8 @@ fn find_standalone_codex_cli_in(bin_dir: &Path) -> Option<PathBuf> {
     if let Some(path) = standalone_cli_in_dir(bin_dir) { candidates.push(path); }
     if let Ok(entries) = std::fs::read_dir(bin_dir) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(path) = standalone_cli_in_dir(&entry.path()) { candidates.push(path); }
-            }
+            if entry.path().is_dir()
+                && let Some(path) = standalone_cli_in_dir(&entry.path()) { candidates.push(path); }
         }
     }
     candidates.sort_by_key(|path| std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok());
@@ -1237,7 +1235,7 @@ fn package_spec_from_path(path: &Path) -> Option<AppPackageSpec> {
     Some(spec)
 }
 
-fn compare_app_dir_candidates(left: &PathBuf, right: &PathBuf) -> std::cmp::Ordering {
+fn compare_app_dir_candidates(left: &Path, right: &Path) -> std::cmp::Ordering {
     app_dir_sort_key(left).cmp(&app_dir_sort_key(right))
 }
 

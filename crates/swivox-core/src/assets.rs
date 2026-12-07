@@ -267,7 +267,7 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
             ""
         };
     format!(
-        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__SWIVOX_VERSION__ = {};\nwindow.__SWIVOX_BUILD__ = {};\nwindow.__SWIVOX_IMAGE_OVERLAY__ = {};\nwindow.__SWIVOX_PASTE_FIX__ = {};\nwindow.__SWIVOX_FORCE_CHINESE_LOCALE__ = {};\nwindow.__SWIVOX_HIDE_OFFICIAL_USAGE_ALERT__ = {};\n{}\n{}",
+        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__SWIVOX_VERSION__ = {};\nwindow.__SWIVOX_BUILD__ = {};\nwindow.__SWIVOX_IMAGE_OVERLAY__ = {};\nwindow.__SWIVOX_PASTE_FIX__ = {};\nwindow.__SWIVOX_FORCE_CHINESE_LOCALE__ = {};\nwindow.__SWIVOX_HIDE_OFFICIAL_USAGE_ALERT__ = {};\nwindow.__SWIVOX_WHALE_IMAGE__ = {};\n{}\n{}\n{}\n{}",
         instance_identity,
         serde_json::to_string(&helper_url).expect("helper URL should serialize"),
         serde_json::to_string(crate::version::VERSION).expect("version should serialize"),
@@ -278,14 +278,11 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
             .expect("force Chinese locale config should serialize"),
         serde_json::to_string(&hide_official_usage_alert)
             .expect("usage alert config should serialize"),
-        format!(
-            "window.__SWIVOX_WHALE_IMAGE__ = {};\n{}\n{}\n{}",
-            serde_json::to_string(&image_data_uri("image/png", WHALE_DEFAULT_IMAGE))
-                .expect("whale image should serialize"),
-            whale_runtime_script(),
-            include_str!("../../../assets/inject/composer-readiness.js"),
-            renderer_script()
-        ),
+        serde_json::to_string(&image_data_uri("image/png", WHALE_DEFAULT_IMAGE))
+            .expect("whale image should serialize"),
+        whale_runtime_script(),
+        include_str!("../../../assets/inject/composer-readiness.js"),
+        renderer_script(),
         stepwise_runtime,
     ) + "\nif (window.__swivoxUserScriptsBootstrap || window.__swivoxUserScripts) window.__swivoxSealInternalBridge?.();\n"
 }

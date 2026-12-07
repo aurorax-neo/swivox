@@ -88,8 +88,10 @@ fn force_chinese_locale_missing_from_old_json_defaults_to_false() {
 
 #[test]
 fn force_chinese_locale_true_round_trips_through_json() {
-    let mut settings = BackendSettings::default();
-    settings.codex_app_force_chinese_locale = true;
+    let settings = BackendSettings {
+        codex_app_force_chinese_locale: true,
+        ..BackendSettings::default()
+    };
 
     let json = serde_json::to_value(&settings).expect("serialize");
     assert_eq!(
@@ -105,8 +107,10 @@ fn force_chinese_locale_true_round_trips_through_json() {
 
 #[test]
 fn force_chinese_locale_config_follows_the_switch() {
-    let mut settings = BackendSettings::default();
-    settings.codex_app_force_chinese_locale = true;
+    let mut settings = BackendSettings {
+        codex_app_force_chinese_locale: true,
+        ..BackendSettings::default()
+    };
     assert_eq!(
         swivox_core::assets::force_chinese_locale_config(&settings),
         json!({ "enabled": true, "locale": "zh-CN" })

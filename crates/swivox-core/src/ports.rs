@@ -182,7 +182,7 @@ impl LoopbackPortGuard {
     pub fn fallback_path(&self) -> Option<&Path> {
         self.using_fallback_lock
             .then_some(())
-            .and_then(|_| self.lock_path.as_deref())
+            .and(self.lock_path.as_deref())
     }
 }
 
@@ -403,15 +403,15 @@ mod tests {
             .lock()
             .expect("guard port env lock should not be poisoned")
     }
-}
 
-/// Clear all guard-port env vars to prevent cross-test contamination
-/// when cargo runs tests in parallel threads.
-fn _clear_guard_port_env_vars() {
-    unsafe {
-        let _ = std::env::remove_var("SWIVOX_GUARD_PORT");
-        let _ = std::env::remove_var("SWIVOX_LAUNCHER_GUARD_PORT");
-        let _ = std::env::remove_var("SWIVOX_MANAGER_GUARD_PORT");
-        let _ = std::env::remove_var("SWIVOX_GUARD_PORT_OFFSET");
+    /// Clear all guard-port env vars to prevent cross-test contamination
+    /// when cargo runs tests in parallel threads.
+    fn _clear_guard_port_env_vars() {
+        unsafe {
+            std::env::remove_var("SWIVOX_GUARD_PORT");
+            std::env::remove_var("SWIVOX_LAUNCHER_GUARD_PORT");
+            std::env::remove_var("SWIVOX_MANAGER_GUARD_PORT");
+            std::env::remove_var("SWIVOX_GUARD_PORT_OFFSET");
+        }
     }
 }

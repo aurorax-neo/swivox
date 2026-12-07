@@ -339,7 +339,7 @@ fn json_server_to_toml(
         .map(|items| {
             items
                 .iter()
-                .map(|item| json_scalar_to_string(item))
+                .map(json_scalar_to_string)
                 .collect()
         })
         .unwrap_or_default();
@@ -431,7 +431,7 @@ fn string_list_field(table: &Table, key: &str) -> Vec<String> {
         .map(|array| {
             array
                 .iter()
-                .map(|value| toml_scalar_to_string(value))
+                .map(toml_scalar_to_string)
                 .collect()
         })
         .unwrap_or_default()

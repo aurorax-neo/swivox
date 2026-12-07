@@ -946,11 +946,9 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             if let Some(providers) = doc
                 .get_mut("model_providers")
                 .and_then(toml_edit::Item::as_table_like_mut)
-            {
-                if let Some(p) = providers.get_mut(&provider_key).and_then(toml_edit::Item::as_table_like_mut) {
+                && let Some(p) = providers.get_mut(&provider_key).and_then(toml_edit::Item::as_table_like_mut) {
                     p.insert("requires_openai_auth", toml_edit::value(true));
                 }
-            }
             let _ = swivox_core::settings::atomic_write(&cfg_path, doc.to_string().as_bytes());
         }
     } else {
@@ -1773,7 +1771,7 @@ fn remove_invalid_multi_instance_mcp_servers(home: &Path) -> anyhow::Result<()> 
             let table = item.as_table_like()?;
             let valid = ["command", "url"].iter().any(|key| {
                 table
-                    .get(*key)
+                    .get(key)
                     .and_then(toml_edit::Item::as_str)
                     .is_some_and(|value| !value.trim().is_empty())
             });
@@ -2227,11 +2225,10 @@ where
     };
 
     if let Err(error) = spawn(request) {
-        if let Some(snapshot) = snapshot {
-            if let Err(restore_error) = snapshot.restore(home) {
+        if let Some(snapshot) = snapshot
+            && let Err(restore_error) = snapshot.restore(home) {
                 anyhow::bail!("启动 Codex 失败：{error}；回滚 live 配置也失败：{restore_error}");
             }
-        }
         return Err(error);
     }
     Ok(warnings)
@@ -2725,7 +2722,7 @@ pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
         match swivox_core::ccs_import::resolve_codex_provider_source(&settings.ccs_db_path) {
             Ok(source) => source.providers,
             Err(error) => {
-                let payload = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
+                let payload = settings_payload_value().unwrap_or_else(|err| err.1);
                 return failed(&format!("读取 cc-switch 供应商配置失败：{error}"), payload);
             }
         };
@@ -2766,7 +2763,7 @@ pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
         ),
         Err(error) => failed(
             &format!("保存 cc-switch 供应商配置失败：{error}"),
-            settings_payload_value().unwrap_or_else(|(_, payload)| payload),
+            settings_payload_value().unwrap_or_else(|err| err.1),
         ),
     }
 }
@@ -2795,7 +2792,7 @@ pub fn confirm_pending_provider_import() -> CommandResult<SettingsPayload> {
         Ok(None) => settings_payload("没有待确认的供应商导入。", "设置读取失败"),
         Err(error) => failed(
             &format!("导入供应商配置失败：{error}"),
-            settings_payload_value().unwrap_or_else(|(_, payload)| payload),
+            settings_payload_value().unwrap_or_else(|err| err.1),
         ),
     }
 }
@@ -3171,8 +3168,8 @@ fn strip_common_config_text_fallback(config_contents: &str, common_config: &str)
             continue;
         }
 
-        if in_root_section && let Some(key) = toml_key_from_line(trimmed) {
-            if common.root_keys.contains(key) {
+        if in_root_section && let Some(key) = toml_key_from_line(trimmed)
+            && common.root_keys.contains(key) {
                 let is_duplicate_common_key = removed_root_keys.contains(key)
                     || source_root_keys.contains(key)
                     || common.table_headers.contains("[features]")
@@ -3187,7 +3184,6 @@ fn strip_common_config_text_fallback(config_contents: &str, common_config: &str)
                     continue;
                 }
             }
-        }
 
         kept.push(line);
     }
@@ -3226,11 +3222,10 @@ fn common_config_anchors(common_config: &str) -> CommonConfigAnchors {
             table_headers.insert(trimmed.to_string());
             continue;
         }
-        if !in_table {
-            if let Some(key) = toml_key_from_line(trimmed) {
+        if !in_table
+            && let Some(key) = toml_key_from_line(trimmed) {
                 root_keys.insert(key.to_string());
             }
-        }
     }
 
     CommonConfigAnchors {
@@ -3414,8 +3409,6 @@ pub async fn apply_session_index_cleanup(
     }
 }
 
-pub const PROVIDER_SYNC_PROGRESS_EVENT: &str = "provider-sync-progress";
-
 /// issue #240：执行前先给「会动到什么、备份在哪」的只读预览。
 ///
 /// 用户报「修复历史会话后会话从列表消失」，所以真实执行前要先看影响范围。
@@ -3463,7 +3456,7 @@ pub async fn sync_providers_now(target_provider: Option<String>) -> CommandResul
 
 pub async fn sync_providers_now_with_progress<F>(
     target_provider: Option<String>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> CommandResult<Value>
 where
     F: FnMut(swivox_data::ProviderSyncProgress) + Send + 'static,
@@ -3499,7 +3492,7 @@ where
         swivox_data::run_provider_sync_with_target_and_progress(
             None,
             target_provider.as_deref(),
-            |progress| on_progress(progress),
+            on_progress,
         )
     })
     .await
@@ -4312,15 +4305,6 @@ pub fn reset_image_overlay_settings() -> CommandResult<SettingsPayload> {
         ),
     }
 }
-pub fn relay_status() -> CommandResult<RelayPayload> {
-    let status = swivox_core::relay_config::default_relay_status();
-    let message = if status.authenticated {
-        "已检测到 ChatGPT 登录状态。"
-    } else {
-        "未检测到 ChatGPT 登录状态，请先在 Codex/ChatGPT 中正常登录。"
-    };
-    ok(message, relay_payload(status, None))
-}
 pub fn read_relay_files() -> CommandResult<RelayFilesPayload> {
     let home = swivox_core::relay_config::default_codex_home_dir();
     match relay_files_payload_from_home(&home) {
@@ -4908,8 +4892,8 @@ pub fn sync_live_context_entries(
             );
         }
     };
-    if let Some(parent) = config_path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
+    if let Some(parent) = config_path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent) {
             return failed(
                 &format!("创建 Codex 配置目录失败：{error}"),
                 LiveContextEntriesPayload {
@@ -4917,7 +4901,6 @@ pub fn sync_live_context_entries(
                 },
             );
         }
-    }
     if let Err(error) = std::fs::write(&config_path, &updated_config) {
         return failed(
             &format!("写入 live config.toml 失败：{error}"),
@@ -5311,13 +5294,7 @@ pub async fn diagnose_relay_profile(profile: RelayProfile) -> CommandResult<Prov
         .iter()
         .filter(|check| check.status == "warning")
         .count();
-    let status = if failed_count > 0 {
-        "failed"
-    } else if warning_count > 0 {
-        "ok"
-    } else {
-        "ok"
-    };
+    let status = if failed_count > 0 { "failed" } else { "ok" };
     let summary = if failed_count > 0 {
         format!("发现 {failed_count} 项失败，Codex 可能无法使用该供应商。")
     } else if warning_count > 0 {
@@ -5917,11 +5894,14 @@ fn open_url(url: &str) -> anyhow::Result<()> {
 fn settings_payload(message: &str, failure_context: &str) -> CommandResult<SettingsPayload> {
     match settings_payload_value() {
         Ok(payload) => ok(message, payload),
-        Err((error, payload)) => failed(&format!("{failure_context}：{error}"), payload),
+        Err(err) => {
+            let (error, payload) = *err;
+            failed(&format!("{failure_context}：{error}"), payload)
+        }
     }
 }
 
-fn settings_payload_value() -> Result<SettingsPayload, (anyhow::Error, SettingsPayload)> {
+fn settings_payload_value() -> Result<SettingsPayload, Box<(anyhow::Error, SettingsPayload)>> {
     let store = SettingsStore::default();
     let settings_path = swivox_core::paths::default_settings_path()
         .to_string_lossy()
@@ -5932,14 +5912,14 @@ fn settings_payload_value() -> Result<SettingsPayload, (anyhow::Error, SettingsP
             settings_path,
             user_scripts: user_script_inventory(),
         }),
-        Err(error) => Err((
+        Err(error) => Err(Box::new((
             error,
             SettingsPayload {
                 settings: BackendSettings::default(),
                 settings_path,
                 user_scripts: user_script_inventory(),
             },
-        )),
+        ))),
     }
 }
 
@@ -6172,11 +6152,10 @@ fn read_tail(path: &Path, max_lines: usize) -> std::io::Result<TailRead> {
     let mut bytes = Vec::with_capacity(read_len as usize);
     file.read_to_end(&mut bytes)?;
     let truncated = start > 0;
-    if truncated {
-        if let Some(pos) = bytes.iter().position(|byte| *byte == b'\n') {
+    if truncated
+        && let Some(pos) = bytes.iter().position(|byte| *byte == b'\n') {
             bytes.drain(..=pos);
         }
-    }
 
     let contents = String::from_utf8_lossy(&bytes);
     let mut lines = contents.lines().rev().take(max_lines).collect::<Vec<_>>();
@@ -7052,9 +7031,13 @@ base_url = "https://example.invalid/v1"
 "#,
         )
         .unwrap();
-        let mut settings = BackendSettings::default();
-        settings.provider_sync_manual_providers =
-            vec!["relay-live".to_string(), "relay-history".to_string()];
+        let settings = BackendSettings {
+            provider_sync_manual_providers: vec![
+                "relay-live".to_string(),
+                "relay-history".to_string(),
+            ],
+            ..BackendSettings::default()
+        };
         let manual = settings.provider_sync_manual_providers.clone();
         let mut targets = swivox_data::ProviderSyncTargetList {
             current_provider: "relay-live".to_string(),

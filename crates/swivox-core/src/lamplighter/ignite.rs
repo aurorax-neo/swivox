@@ -20,17 +20,21 @@ use super::store::IgnitionTargetState;
 pub const IGNITION_TRIGGER_PROMPT: &str =
     "Reply with only OK. Do not think, do not use tools, do not do anything else.";
 
-static REFUSED_MODELS: OnceLock<Mutex<HashMap<(String, String, String), i64>>> = OnceLock::new();
-static CODEX_MODELS_CACHE: OnceLock<Mutex<HashMap<String, (i64, Vec<String>)>>> = OnceLock::new();
+type RefusedModelKey = (String, String, String);
+type RefusedModelsMap = HashMap<RefusedModelKey, i64>;
+type CodexModelsCacheMap = HashMap<String, (i64, Vec<String>)>;
+
+static REFUSED_MODELS: OnceLock<Mutex<RefusedModelsMap>> = OnceLock::new();
+static CODEX_MODELS_CACHE: OnceLock<Mutex<CodexModelsCacheMap>> = OnceLock::new();
 
 const CODEX_MODELS_CACHE_TTL_SECS: i64 = 1_800;
 const CODEX_MODELS_CLIENT_VERSION: &str = "0.159.0";
 
-fn refused_models_map() -> &'static Mutex<HashMap<(String, String, String), i64>> {
+fn refused_models_map() -> &'static Mutex<RefusedModelsMap> {
     REFUSED_MODELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn codex_models_cache() -> &'static Mutex<HashMap<String, (i64, Vec<String>)>> {
+fn codex_models_cache() -> &'static Mutex<CodexModelsCacheMap> {
     CODEX_MODELS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -148,10 +152,6 @@ pub fn next_morning_start_epoch_for(ig_cfg: &IgnitionConfig, after_epoch: i64) -
     }
 }
 
-pub fn next_morning_start_epoch(cfg: &LamplighterConfig, after_epoch: i64) -> i64 {
-    next_morning_start_epoch_for(&cfg.ignition, after_epoch)
-}
-
 fn day_window_bounds_for(ig_cfg: &IgnitionConfig, epoch: i64) -> (i64, i64) {
     let dt = Local
         .timestamp_opt(epoch, 0)
@@ -225,16 +225,6 @@ pub fn compute_next_ignition_due_for_client(
     }
 
     Some(hold)
-}
-
-/// 计算某个支持点火的额度组下一次计划自动点火的 Unix 秒时间戳（兼容默认客户端）。
-pub fn compute_next_ignition_due(
-    cfg: &LamplighterConfig,
-    ts: &IgnitionTargetState,
-    current_5h_reset: Option<i64>,
-    now: i64,
-) -> Option<i64> {
-    compute_next_ignition_due_for_client(cfg, "codex", ts, current_5h_reset, now)
 }
 
 fn numeric_segments(name: &str) -> Vec<u64> {
@@ -628,12 +618,12 @@ async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -
                 cred.google_project_id = Some(pid);
             }
         }
-        "swivox_codex" => {
+        "swivox_codex"
             if crate::official_accounts::is_access_token_expired_or_near_expiry(&cred.access_token)
                 && crate::official_accounts::refresh_official_account_quota(&cred.raw_account_id)
                     .await
                     .is_ok()
-            {
+            => {
                 let reloaded = crate::official_accounts::load_official_accounts_state();
                 if let Some(updated) = reloaded
                     .accounts
@@ -644,7 +634,6 @@ async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -
                     cred.refresh_token = updated.tokens.refresh_token;
                 }
             }
-        }
         _ => {}
     }
     Ok(())
@@ -1046,28 +1035,21 @@ async fn send_minimal_streaming_prompt(
     let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut line_buf = String::new();
 
-    loop {
-        match tokio::time::timeout_at(hard_deadline, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                let mut should_stop = false;
-                while let Some(pos) = line_buf.find('\n') {
-                    let line = line_buf[..pos].trim();
-                    if let Some(data) = line.strip_prefix("data:").map(str::trim)
-                        && sse_data_indicates_stream_active(data)
-                    {
-                        should_stop = true;
-                        break;
-                    }
-                    line_buf.drain(..=pos);
-                }
-                if should_stop {
-                    break;
-                }
-            }
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(hard_deadline, stream.next()).await {
+        line_buf.push_str(&String::from_utf8_lossy(&chunk));
+        let mut should_stop = false;
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim();
+            if let Some(data) = line.strip_prefix("data:").map(str::trim)
+                && sse_data_indicates_stream_active(data)
+            {
+                should_stop = true;
                 break;
             }
+            line_buf.drain(..=pos);
+        }
+        if should_stop {
+            break;
         }
     }
 
@@ -1172,15 +1154,6 @@ pub fn record_auto_ignition_failure_for_client(
     let delay = ig_cfg.failure_retry_seconds.saturating_mul(u64::from(mult));
     ts.retry_at = now + delay as i64;
     None
-}
-
-pub fn record_auto_ignition_failure(
-    cfg: &LamplighterConfig,
-    ts: &mut IgnitionTargetState,
-    err_msg: &str,
-    now: i64,
-) -> Option<(String, i64)> {
-    record_auto_ignition_failure_for_client(cfg, "codex", ts, err_msg, now)
 }
 
 #[cfg(test)]

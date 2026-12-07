@@ -918,9 +918,11 @@ mod tests {
 
     #[test]
     fn settings_with_payload_never_sends_saved_key_to_new_url_or_custom_env() {
-        let mut saved = BackendSettings::default();
-        saved.codex_app_stepwise_base_url = "https://saved.example.test/v1".to_string();
-        saved.codex_app_stepwise_api_key = "sk-saved".to_string();
+        let saved = BackendSettings {
+            codex_app_stepwise_base_url: "https://saved.example.test/v1".to_string(),
+            codex_app_stepwise_api_key: "sk-saved".to_string(),
+            ..BackendSettings::default()
+        };
         let redirected = settings_with_payload(
             saved.clone(),
             &json!({ "settings": {

@@ -36,20 +36,22 @@ fn aggregate_profile_with_backfilled_config_contents_loads_without_recursing() {
     let path = dir.path().join("settings.json");
     let previous = set_settings_path_for_tests(Some(path.clone()));
 
-    let mut settings = BackendSettings::default();
-    settings.relay_profiles = vec![
-        aggregate_profile_with_config_contents(),
-        RelayProfile {
-            id: "member".to_string(),
-            name: "成员".to_string(),
-            model: "model".to_string(),
-            base_url: "https://example.com/v1".to_string(),
-            api_key: "sk-test".to_string(),
-            ..RelayProfile::default()
-        },
-    ];
-    settings.active_relay_id = "aggregate-test".to_string();
-    settings.active_aggregate_relay_id = "aggregate-test".to_string();
+    let settings = BackendSettings {
+        relay_profiles: vec![
+            aggregate_profile_with_config_contents(),
+            RelayProfile {
+                id: "member".to_string(),
+                name: "成员".to_string(),
+                model: "model".to_string(),
+                base_url: "https://example.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                ..RelayProfile::default()
+            },
+        ],
+        active_relay_id: "aggregate-test".to_string(),
+        active_aggregate_relay_id: "aggregate-test".to_string(),
+        ..BackendSettings::default()
+    };
     std::fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
 
     let loaded = SettingsStore::new(path.clone())

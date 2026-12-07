@@ -548,7 +548,7 @@ fn local_asset_signature(path: &Path) -> Option<(u64, u64)> {
 /// 16 kHz 单声道 PCM 转 f32 样本；调用前 `validate_local_wav` 已确认头部格式。
 fn local_wav_samples(audio: &[u8]) -> Vec<f32> {
     audio[44..]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_768.0)
         .collect()
 }
@@ -735,7 +735,7 @@ async fn transcribe_recording(
 
 // 原生 renderer 的 connect-src 不允许 localhost；音频只经已有特权 bridge 传输。
 // 注册表仅保存 UUID 和取消信号，不保存音频、token 或供应商凭据。
-pub const MAX_AUDIO_BASE64_BYTES: usize = ((MAX_AUDIO_BODY_BYTES + 2) / 3) * 4;
+pub const MAX_AUDIO_BASE64_BYTES: usize = MAX_AUDIO_BODY_BYTES.div_ceil(3) * 4;
 const MAX_BRIDGE_REQUESTS: usize = 4;
 const MAX_FINISHED_REQUESTS: usize = 128;
 const FINISHED_REQUEST_TTL: Duration = Duration::from_secs(120);
@@ -758,8 +758,8 @@ impl BridgeRequests {
 
     fn remember(&mut self, id: uuid::Uuid, cancelled: bool, now: Instant) {
         self.prune(now);
-        if !self.finished.contains_key(&id) && self.finished.len() >= MAX_FINISHED_REQUESTS {
-            if let Some(oldest) = self
+        if !self.finished.contains_key(&id) && self.finished.len() >= MAX_FINISHED_REQUESTS
+            && let Some(oldest) = self
                 .finished
                 .iter()
                 .min_by_key(|(_, request)| request.expires_at)
@@ -767,7 +767,6 @@ impl BridgeRequests {
             {
                 self.finished.remove(&oldest);
             }
-        }
         self.finished.insert(
             id,
             FinishedRequest {
@@ -816,8 +815,8 @@ impl BridgeRequests {
 
     fn finish(&mut self, id: uuid::Uuid) -> bool {
         let cancelled = self.active.remove(&id).is_some_and(|sender| {
-            let cancelled = *sender.borrow();
-            cancelled
+            
+            *sender.borrow()
         });
         self.remember(id, cancelled, Instant::now());
         cancelled
@@ -863,11 +862,10 @@ impl BridgeRequestGuard {
 
 impl Drop for BridgeRequestGuard {
     fn drop(&mut self) {
-        if !self.finished {
-            if let Ok(mut requests) = BRIDGE_REQUESTS.lock() {
+        if !self.finished
+            && let Ok(mut requests) = BRIDGE_REQUESTS.lock() {
                 requests.finish(self.id);
             }
-        }
     }
 }
 
@@ -1656,8 +1654,10 @@ mod enhancement_switch_tests {
 
     #[tokio::test]
     async fn dictation_enhancement_switch_disables_runtime_and_preserves_saved_configuration() {
-        let mut settings = BackendSettings::default();
-        settings.enhancements_enabled = false;
+        let mut settings = BackendSettings {
+            enhancements_enabled: false,
+            ..BackendSettings::default()
+        };
         settings.dictation.enabled = true;
         settings.dictation.api_key = "fake-independent-asr-key".to_string();
         let effective = effective_settings(&settings);

@@ -8,9 +8,6 @@ use std::time::Duration;
 #[cfg(windows)]
 pub use crate::windows_integration::WindowsProcessInfo;
 
-pub const WATCHER_INTERVAL_SECONDS: f64 = 3.0;
-pub const CDP_PROBE_TIMEOUT_SECONDS: f64 = 0.5;
-pub const TAKEOVER_FAILURE_BACKOFF_SECONDS: f64 = 30.0;
 pub const RESTART_STOP_WAIT_TIMEOUT_MS: u64 = 10_000;
 const RESTART_STOP_WAIT_INTERVAL_MS: u64 = 100;
 /// 「等旧启动器退出」轮询退避的上限。
@@ -1362,7 +1359,7 @@ mod launcher_exit_tests {
 pub fn stop_launcher_processes_and_wait() {
     terminate_macos_processes_and_wait(
         find_launcher_processes(),
-        || find_launcher_processes(),
+        find_launcher_processes,
         RESTART_STOP_WAIT_TIMEOUT_MS,
         RESTART_STOP_WAIT_INTERVAL_MS,
     );
@@ -1401,7 +1398,7 @@ pub fn stop_codex_processes_and_wait() {
 pub fn stop_codex_processes_and_wait() {
     terminate_macos_processes_and_wait(
         find_codex_processes(),
-        || find_codex_processes(),
+        find_codex_processes,
         RESTART_STOP_WAIT_TIMEOUT_MS,
         RESTART_STOP_WAIT_INTERVAL_MS,
     );

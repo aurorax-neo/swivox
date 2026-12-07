@@ -375,10 +375,6 @@ pub fn get_lamplighter_snapshot_for_client(
 }
 
 /// 根据磁盘缓存与内存快照组装全局即时可读的 `LamplighterSnapshot`（不发起网络请求，毫秒级返回）。
-pub fn get_lamplighter_snapshot_with_hours(history_hours: u64) -> LamplighterSnapshot {
-    get_lamplighter_snapshot_for_client(None, history_hours)
-}
-
 pub fn get_lamplighter_snapshot() -> LamplighterSnapshot {
     get_lamplighter_snapshot_for_client(None, 12)
 }
@@ -733,10 +729,6 @@ pub fn observe_passive_headers_for_account(
     if let Ok(mut cache) = runtime_cache().lock() {
         cache.last_passive_at.insert(cred.account_key, now);
     }
-}
-
-pub fn observe_passive_headers(headers: &BTreeMap<String, String>, requested_at: i64) {
-    observe_passive_headers_for_account(headers, None, None, requested_at);
 }
 
 async fn run_poll_and_ignition_cycle_for_client(

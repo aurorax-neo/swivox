@@ -348,22 +348,6 @@ pub fn append_client_history_sample(
     }
 }
 
-pub fn append_history_sample(
-    timestamp: i64,
-    group_key: &str,
-    window_id: &str,
-    remaining: f64,
-    reset_at: Option<i64>,
-    source: &str,
-) {
-    let cid = if key_belongs_to_client(group_key, "antigravity") {
-        "antigravity"
-    } else {
-        "codex"
-    };
-    append_client_history_sample(cid, timestamp, group_key, window_id, remaining, reset_at, source);
-}
-
 pub fn append_client_event_record(client_id: &str, ev: &LamplighterEventRecord) {
     let path = client_history_file_for_timestamp(client_id, ev.timestamp);
     if let Some(parent) = path.parent() {
@@ -393,15 +377,6 @@ pub fn append_client_event_record(client_id: &str, ev: &LamplighterEventRecord) 
             let _ = f.write_all(line.as_bytes());
         }
     }
-}
-
-pub fn append_event_record(ev: &LamplighterEventRecord) {
-    let cid = if key_belongs_to_client(&ev.group_key, "antigravity") {
-        "antigravity"
-    } else {
-        "codex"
-    };
-    append_client_event_record(cid, ev);
 }
 
 pub fn history_bucket_seconds(span_seconds: i64) -> i64 {
@@ -546,7 +521,7 @@ pub fn query_client_history_and_events(
         });
     }
 
-    events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    events.sort_by_key(|ev| std::cmp::Reverse(ev.timestamp));
     events.truncate(100);
     (out_series, events)
 }
@@ -564,7 +539,7 @@ pub fn query_history_and_events(
         all_series.extend(s);
         all_events.extend(e);
     }
-    all_events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    all_events.sort_by_key(|ev| std::cmp::Reverse(ev.timestamp));
     all_events.truncate(100);
     (all_series, all_events)
 }

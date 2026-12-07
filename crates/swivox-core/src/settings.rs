@@ -2082,20 +2082,18 @@ pub fn redact_settings_secrets(value: &mut Value) {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
                 let lower = key.to_ascii_lowercase();
-                if SECRET_FIELD_NAMES.contains(&lower.as_str()) {
-                    if let Value::String(text) = child {
+                if SECRET_FIELD_NAMES.contains(&lower.as_str())
+                    && let Value::String(text) = child {
                         if !text.trim().is_empty() {
                             *text = REDACTED_SECRET.to_string();
                         }
                         continue;
                     }
-                }
-                if lower.ends_with("configcontents") {
-                    if let Value::String(text) = child {
+                if lower.ends_with("configcontents")
+                    && let Value::String(text) = child {
                         *text = redact_toml_secret_lines(text);
                         continue;
                     }
-                }
                 if lower == "headers" || lower == "customheaders" {
                     redact_header_values(child);
                     continue;
@@ -2351,13 +2349,11 @@ fn restrict_state_dir_permissions(dir: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let state_dir = crate::paths::default_app_state_dir();
-        if dir == state_dir {
-            if let Ok(metadata) = fs::metadata(dir) {
-                if metadata.permissions().mode() & 0o077 != 0 {
+        if dir == state_dir
+            && let Ok(metadata) = fs::metadata(dir)
+                && metadata.permissions().mode() & 0o077 != 0 {
                     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
                 }
-            }
-        }
     }
     #[cfg(not(unix))]
     {
@@ -3093,8 +3089,10 @@ experimental_bearer_token = "sk-existing""#
         let original = r#"{"providerSyncEnabled":false,"customField":"keep"}"#;
         fs::write(&path, original).unwrap();
         let store = SettingsStore::new(path.clone());
-        let mut settings = BackendSettings::default();
-        settings.codex_app_image_overlay_path = "\\".repeat(MAX_SETTINGS_FILE_BYTES / 2);
+        let settings = BackendSettings {
+            codex_app_image_overlay_path: "\\".repeat(MAX_SETTINGS_FILE_BYTES / 2),
+            ..BackendSettings::default()
+        };
 
         assert!(
             store
@@ -3921,8 +3919,10 @@ experimental_bearer_token = "sk-existing""#
     #[test]
     fn relay_profile_standard_openai_protocol_defaults_off_for_legacy_profiles() {
         // 旧 profile 没有该字段：反序列化后默认关闭。
-        let mut enabled = RelayProfile::default();
-        enabled.standard_openai_protocol = true;
+        let enabled = RelayProfile {
+            standard_openai_protocol: true,
+            ..RelayProfile::default()
+        };
         let mut legacy = serde_json::to_value(&enabled).unwrap();
         legacy
             .as_object_mut()
@@ -3969,8 +3969,10 @@ experimental_bearer_token = "sk-existing""#
         let value = serde_json::to_value(RelayProfile::default()).unwrap();
         assert!(value.get("standardOpenaiProtocol").is_none());
 
-        let mut enabled = RelayProfile::default();
-        enabled.standard_openai_protocol = true;
+        let enabled = RelayProfile {
+            standard_openai_protocol: true,
+            ..RelayProfile::default()
+        };
         let value = serde_json::to_value(&enabled).unwrap();
         assert_eq!(value["standardOpenaiProtocol"], json!(true));
         let round_tripped: RelayProfile = serde_json::from_value(value).unwrap();

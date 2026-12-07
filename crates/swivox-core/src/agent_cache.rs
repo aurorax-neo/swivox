@@ -133,14 +133,16 @@ fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
         ] {
             add(app, "cache", home.join("Library/Caches").join(name), true);
         }
-        for (app, name) in [("Codex", "com.openai.codex")] {
+        {
+            let (app, name) = ("Codex", "com.openai.codex");
             add(app, "logs", home.join("Library/Logs").join(name), true);
         }
     }
 
     let mut app_data = Vec::new();
     #[cfg(target_os = "macos")]
-    for (app, name) in [("Codex", "Codex")] {
+    {
+        let (app, name) = ("Codex", "Codex");
         app_data.push((app, home.join("Library/Application Support").join(name)));
     }
     #[cfg(target_os = "windows")]
@@ -222,15 +224,14 @@ fn add_electron_roots(
         let path = base.join(name);
         if name != "Partitions" {
             add_electron_roots(roots, app, &path, home, depth + 1)?;
-        } else if safe_path(home, &path) {
-            if let Ok(entries) = fs::read_dir(&path) {
+        } else if safe_path(home, &path)
+            && let Ok(entries) = fs::read_dir(&path) {
                 for entry in entries.take(256).flatten() {
                     if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                         add_electron_roots(roots, app, &entry.path(), home, depth + 1)?;
                     }
                 }
             }
-        }
     }
     Ok(())
 }
@@ -333,16 +334,14 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
             skipped_files: 0,
             cleanable: root.cleanable,
         };
-        walk(
+        let mut walk_ctx = WalkContext {
             home,
-            &root.path,
-            &mut group,
-            &mut plan.files,
-            &mut plan.report.warnings,
+            files: &mut plan.files,
+            warnings: &mut plan.report.warnings,
             now,
-            &mut visited,
-            0,
-        );
+            visited: &mut visited,
+        };
+        walk(&mut walk_ctx, &root.path, &mut group, 0);
         plan.report.groups.push(group);
         plan.roots.push(root);
         if visited >= MAX_ENTRIES {
@@ -355,31 +354,32 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
     Ok(plan)
 }
 
-fn walk(
-    home: &Path,
-    path: &Path,
-    group: &mut CacheGroup,
-    files: &mut Vec<CacheFile>,
-    warnings: &mut Vec<String>,
+struct WalkContext<'a> {
+    home: &'a Path,
+    files: &'a mut Vec<CacheFile>,
+    warnings: &'a mut Vec<String>,
     now: SystemTime,
-    visited: &mut usize,
-    depth: usize,
-) {
-    if group.cleanable && protected_path(home, path) {
+    visited: &'a mut usize,
+}
+
+fn walk(ctx: &mut WalkContext<'_>, path: &Path, group: &mut CacheGroup, depth: usize) {
+    if group.cleanable && protected_path(ctx.home, path) {
         group.skipped_files += 1;
         return;
     }
-    if *visited >= MAX_ENTRIES || depth > 32 {
+    if *ctx.visited >= MAX_ENTRIES || depth > 32 {
         if depth > 32 {
-            warnings.push(format!("目录层级过深，已跳过：{}", path.display()));
+            ctx.warnings
+                .push(format!("目录层级过深，已跳过：{}", path.display()));
         }
         return;
     }
-    *visited += 1;
+    *ctx.visited += 1;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            warnings.push(format!("读取失败：{}：{error}", path.display()));
+            ctx.warnings
+                .push(format!("读取失败：{}：{error}", path.display()));
             return;
         }
     };
@@ -392,33 +392,27 @@ fn walk(
             Ok(entries) => {
                 for entry in entries {
                     match entry {
-                        Ok(entry) => walk(
-                            home,
-                            &entry.path(),
-                            group,
-                            files,
-                            warnings,
-                            now,
-                            visited,
-                            depth + 1,
-                        ),
+                        Ok(entry) => walk(ctx, &entry.path(), group, depth + 1),
                         Err(error) => {
-                            warnings.push(format!("目录读取失败：{}：{error}", path.display()))
+                            ctx.warnings
+                                .push(format!("目录读取失败：{}：{error}", path.display()))
                         }
                     }
-                    if *visited >= MAX_ENTRIES {
+                    if *ctx.visited >= MAX_ENTRIES {
                         break;
                     }
                 }
             }
-            Err(error) => warnings.push(format!("目录读取失败：{}：{error}", path.display())),
+            Err(error) => ctx
+                .warnings
+                .push(format!("目录读取失败：{}：{error}", path.display())),
         }
     } else if metadata.is_file() {
         group.total_bytes = group.total_bytes.saturating_add(metadata.len());
-        if group.cleanable && eligible(&metadata, now) {
+        if group.cleanable && eligible(&metadata, ctx.now) {
             group.eligible_bytes = group.eligible_bytes.saturating_add(metadata.len());
             group.eligible_files += 1;
-            files.push(CacheFile {
+            ctx.files.push(CacheFile {
                 group: group.id.clone(),
                 path: path.into(),
                 size: metadata.len(),

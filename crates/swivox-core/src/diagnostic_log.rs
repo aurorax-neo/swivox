@@ -223,13 +223,11 @@ fn clear_diagnostic_log_path(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn diagnostic_log_path() -> PathBuf {
-    if let Some(lock) = TEST_LOG_PATH.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(path) = &*guard {
+    if let Some(lock) = TEST_LOG_PATH.get()
+        && let Ok(guard) = lock.lock()
+            && let Some(path) = &*guard {
                 return path.clone();
             }
-        }
-    }
     crate::paths::default_diagnostic_log_path()
 }
 
@@ -279,11 +277,10 @@ fn compact_diagnostic_log(
     let mut tail = Vec::with_capacity(keep as usize);
     file.read_to_end(&mut tail)?;
     drop(file);
-    if len > keep {
-        if let Some(pos) = tail.iter().position(|byte| *byte == b'\n') {
+    if len > keep
+        && let Some(pos) = tail.iter().position(|byte| *byte == b'\n') {
             tail.drain(..=pos);
         }
-    }
 
     replace_log_contents(path, &tail)
 }

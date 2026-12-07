@@ -2,9 +2,8 @@
 
 use serde::Serialize;
 use swivox_core::antigravity::{
-    self, AntigravityClientKind, AntigravityDeviceProfile, AntigravityEnhanceStatus,
-    AntigravityLaunchOutcome, AntigravityOAuthStartResponse, AntigravitySnapshot,
-    DEFAULT_ANTIGRAVITY_CDP_PORT,
+    self, AntigravityClientKind, AntigravityDeviceProfile, AntigravityLaunchOutcome,
+    AntigravityOAuthStartResponse, AntigravitySnapshot, DEFAULT_ANTIGRAVITY_CDP_PORT,
 };
 
 use crate::commands::CommandResult;
@@ -38,13 +37,6 @@ pub struct AntigravityLaunchPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityDevicePayload {
     pub profile: Option<AntigravityDeviceProfile>,
-    pub snapshot: AntigravitySnapshot,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AntigravityEnhanceSyncPayload {
-    pub enhance: AntigravityEnhanceStatus,
     pub snapshot: AntigravitySnapshot,
 }
 
@@ -108,20 +100,20 @@ pub async fn complete_antigravity_oauth(
     match antigravity::wait_for_oauth_callback(&login_id, proxy.as_deref()).await {
         Ok((tokens, user)) => {
             let name = user.display_name();
-            match antigravity::upsert_account_from_tokens(
-                user.email.clone(),
+            match antigravity::upsert_account_from_tokens(antigravity::AntigravityUpsertTokenInput {
+                email: user.email.clone(),
                 name,
-                tokens.access_token,
-                tokens.refresh_token,
-                tokens.expiry_timestamp,
-                tokens.id_token,
-                tokens.client_key,
-                target_acc
+                access_token: tokens.access_token,
+                refresh_token: tokens.refresh_token,
+                expiry_timestamp: tokens.expiry_timestamp,
+                id_token: tokens.id_token,
+                client_key: tokens.client_key,
+                project_id_hint: target_acc
                     .as_ref()
                     .filter(|a| a.email.eq_ignore_ascii_case(&user.email))
                     .and_then(|a| a.token.project_id.clone()),
-                false,
-            )
+                is_gcp_tos: false,
+            })
             .await
             {
                 Ok(_) => {
@@ -174,20 +166,20 @@ pub async fn submit_antigravity_manual_callback(
     match antigravity::complete_manual_oauth_callback(&raw_input, proxy.as_deref()).await {
         Ok((tokens, user)) => {
             let name = user.display_name();
-            match antigravity::upsert_account_from_tokens(
-                user.email.clone(),
+            match antigravity::upsert_account_from_tokens(antigravity::AntigravityUpsertTokenInput {
+                email: user.email.clone(),
                 name,
-                tokens.access_token,
-                tokens.refresh_token,
-                tokens.expiry_timestamp,
-                tokens.id_token,
-                tokens.client_key,
-                target_acc
+                access_token: tokens.access_token,
+                refresh_token: tokens.refresh_token,
+                expiry_timestamp: tokens.expiry_timestamp,
+                id_token: tokens.id_token,
+                client_key: tokens.client_key,
+                project_id_hint: target_acc
                     .as_ref()
                     .filter(|a| a.email.eq_ignore_ascii_case(&user.email))
                     .and_then(|a| a.token.project_id.clone()),
-                false,
-            )
+                is_gcp_tos: false,
+            })
             .await
             {
                 Ok(_) => {
@@ -381,11 +373,8 @@ pub async fn save_antigravity_enhance_settings(
     custom_ide_path: String,
     launch_proxy_mode: String,
     launch_proxy_url: String,
-    enable_ui_localization: bool,
-    enable_context_ring: bool,
     cdp_port: u16,
-) -> CommandResult<AntigravityEnhanceSyncPayload> {
-    let _ = (enable_ui_localization, enable_context_ring);
+) -> CommandResult<AntigravitySnapshotPayload> {
     let effective_port = if cdp_port == 0 {
         DEFAULT_ANTIGRAVITY_CDP_PORT
     } else {
@@ -402,16 +391,13 @@ pub async fn save_antigravity_enhance_settings(
             _ => "inherit".to_string(),
         };
         state.launch_proxy_url = launch_proxy_url.trim().to_string();
-        state.enable_ui_localization = false;
-        state.enable_context_ring = false;
         state.cdp_port = effective_port;
     });
 
     if let Err(err) = save_res {
         return failed(
             err.to_string(),
-            AntigravityEnhanceSyncPayload {
-                enhance: AntigravityEnhanceStatus::default(),
+            AntigravitySnapshotPayload {
                 snapshot: antigravity::build_antigravity_snapshot(),
             },
         );
@@ -419,8 +405,7 @@ pub async fn save_antigravity_enhance_settings(
 
     ok(
         "已保存 Antigravity 启动与免 TUN 代理设置。",
-        AntigravityEnhanceSyncPayload {
-            enhance: AntigravityEnhanceStatus::default(),
+        AntigravitySnapshotPayload {
             snapshot: antigravity::build_antigravity_snapshot(),
         },
     )

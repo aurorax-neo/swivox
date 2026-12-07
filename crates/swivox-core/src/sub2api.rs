@@ -116,11 +116,10 @@ fn validate_sub2api_billing_response(response: &Sub2ApiBillingResponse) -> anyho
             anyhow::bail!("倍率接口返回了无效倍率");
         }
     }
-    if let Some(value) = response.user_rate_multiplier {
-        if !value.is_finite() || value < 0.0 {
+    if let Some(value) = response.user_rate_multiplier
+        && (!value.is_finite() || value < 0.0) {
             anyhow::bail!("倍率接口返回了无效用户倍率");
         }
-    }
     if response.observed_at.trim().is_empty() {
         anyhow::bail!("倍率接口缺少观测时间");
     }

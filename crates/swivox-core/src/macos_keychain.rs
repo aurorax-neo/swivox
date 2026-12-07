@@ -58,7 +58,7 @@ fn validate_service_and_account(service: &str, account: &str) -> anyhow::Result<
 pub fn is_default_keychain_unlocked() -> bool {
     #[cfg(target_os = "macos")]
     {
-        return imp::is_default_keychain_unlocked_native();
+        imp::is_default_keychain_unlocked_native()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -73,7 +73,7 @@ pub fn find_generic_password_silent(service: &str, account: &str) -> Option<Vec<
     }
     #[cfg(target_os = "macos")]
     {
-        return imp::find_generic_password_silent_native(service, account);
+        imp::find_generic_password_silent_native(service, account)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -88,7 +88,7 @@ pub fn has_generic_password_silent(service: &str, account: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        return imp::has_generic_password_silent_native(service, account);
+        imp::has_generic_password_silent_native(service, account)
     }
     #[cfg(not(target_os = "macos"))]
     {

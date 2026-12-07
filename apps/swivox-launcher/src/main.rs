@@ -925,7 +925,7 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
             options.debug_port,
             &settings,
             &settings.codex_extra_args,
-            &swivox_core::launcher::LaunchInstance::from_options(&options),
+            &swivox_core::launcher::LaunchInstance::from_options(options),
         )
         .await;
     let process_ids = swivox_core::watcher::find_codex_processes();
@@ -1794,6 +1794,14 @@ fn default_user_script_manager() -> UserScriptManager {
     )
 }
 
+fn builtin_user_scripts_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .map(|path| path.join("user_scripts"))
+        .unwrap_or_else(|| PathBuf::from("user_scripts"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1822,7 +1830,7 @@ mod tests {
                 let finished = &finished;
                 async move {
                     // This represents the awaited blocking database transaction.
-                    tokio::task::spawn_blocking(|| std::thread::yield_now())
+                    tokio::task::spawn_blocking(std::thread::yield_now)
                         .await
                         .unwrap();
                     finished.set(true);
@@ -2074,7 +2082,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 1024];
-            stream.read(&mut request).unwrap();
+            assert!(stream.read(&mut request).unwrap() > 0);
             let body = format!(
                 r#"[{{"id":"codex","type":"page","title":"Codex","url":"app://-/index.html","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
             );
@@ -2643,12 +2651,4 @@ mod tests {
 
         assert_ne!(result["message"], "Unknown bridge path");
     }
-}
-
-fn builtin_user_scripts_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .map(|path| path.join("user_scripts"))
-        .unwrap_or_else(|| PathBuf::from("user_scripts"))
 }

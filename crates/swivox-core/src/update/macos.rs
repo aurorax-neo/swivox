@@ -106,11 +106,10 @@ fn validate_target_environment(
     if !compatible {
         bail!("更新 app 不支持当前 Mac 的 CPU 架构，请下载匹配本机的安装包。");
     }
-    if let Some(minimum) = minimum_os {
-        if super::is_newer_version(minimum, current_os)? {
+    if let Some(minimum) = minimum_os
+        && super::is_newer_version(minimum, current_os)? {
             bail!("更新 app 至少需要 macOS {minimum}，当前系统为 {current_os}。");
         }
-    }
     Ok(())
 }
 
@@ -162,11 +161,10 @@ fn prepare_bundles(ops: &impl BundleOps, plan: &UpdatePlan, mounted: &Path) -> a
         {
             bail!("安装包版本不符合更新计划：{}", source.display());
         }
-        if let Some(team) = &plan.old_bundles[index].team {
-            if info.team.as_ref() != Some(team) {
+        if let Some(team) = &plan.old_bundles[index].team
+            && info.team.as_ref() != Some(team) {
                 bail!("安装包签名 TeamIdentifier 不匹配：{}", source.display());
             }
-        }
         ops.verify_signature(&source)?;
         let target = staged.join(spec.name);
         ops.copy_bundle(&source, &target)?;
@@ -1337,10 +1335,11 @@ mod tests {
                 .unwrap(),
             root
         );
-        for executable in [executable_path(
+        {
+            let executable = executable_path(
             "Swivox 管理工具.app",
             "SwivoxManager",
-        )] {
+        );
             let error = installed_root_from_executable(&executable).unwrap_err();
             assert!(error.to_string().contains("手动迁移"));
             assert!(

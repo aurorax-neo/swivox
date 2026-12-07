@@ -49,15 +49,14 @@ pub fn session_summary(adapter: &SQLiteStorageAdapter, session: &SessionRef) -> 
     let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
         return unavailable(&id, "会话摘要暂不可用", now.timestamp_millis());
     };
-    if !cache.contains_key(&path) && cache.len() >= CACHE_LIMIT {
-        if let Some(oldest) = cache
+    if !cache.contains_key(&path) && cache.len() >= CACHE_LIMIT
+        && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, item)| item.touched)
             .map(|(p, _)| p.clone())
         {
             cache.remove(&oldest);
         }
-    }
     let reader = cache
         .entry(path.clone())
         .or_insert_with(|| CachedRollout::new(&id));
@@ -183,8 +182,7 @@ impl Summary {
             if let Some(id) = payload["turn_id"]
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 200)
-            {
-                if self.last_turn.as_ref().is_none_or(|turn| turn.id != id) {
+                && self.last_turn.as_ref().is_none_or(|turn| turn.id != id) {
                     self.last_turn = Some(Turn {
                         id: id.to_owned(),
                         status: "unknown",
@@ -192,7 +190,6 @@ impl Summary {
                         updated_at,
                     });
                 }
-            }
             return;
         }
         if kind != "event_msg" {
@@ -231,8 +228,8 @@ impl Summary {
                 if matches!(event, "error" | "stream_error") && !terminal_error {
                     return;
                 }
-                if self.last_turn.is_none() {
-                    if let Some(id) = turn_id {
+                if self.last_turn.is_none()
+                    && let Some(id) = turn_id {
                         self.last_turn = Some(Turn {
                             id: id.to_owned(),
                             status: "unknown",
@@ -240,7 +237,6 @@ impl Summary {
                             updated_at: String::new(),
                         });
                     }
-                }
                 if let Some(turn) = self
                     .last_turn
                     .as_mut()

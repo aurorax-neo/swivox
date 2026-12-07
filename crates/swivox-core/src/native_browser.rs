@@ -487,11 +487,10 @@ fn matching_bindings(text: &str) -> usize {
     while let Some(found) = text[cursor..].find("this.turnEndedTracker") {
         let live = cursor + found;
         cursor = live + "this.turnEndedTracker".len();
-        if let Some(start) = text[..live].rfind("new ") {
-            if find_binding(&text[start..]).is_some_and(|binding| binding.start == 0) {
+        if let Some(start) = text[..live].rfind("new ")
+            && find_binding(&text[start..]).is_some_and(|binding| binding.start == 0) {
                 count += 1;
             }
-        }
     }
     count
 }
@@ -1755,7 +1754,7 @@ mod tests {
     #[test]
     fn newer_binding_uses_structural_match_and_carries_policy_callback() {
         let path = Path::new("C:/state/control.json");
-        let contract = RuntimeContract::adapted("0".repeat(64).into());
+        let contract = RuntimeContract::adapted("0".repeat(64));
         // 旧的两代锚点在这种契约下同样必须可用（结构不认名字）。
         for source in [ANCHOR.to_owned(), CURRENT_ANCHOR.to_owned()] {
             assert!(
@@ -1790,7 +1789,7 @@ mod tests {
     #[test]
     fn structural_binding_still_rejects_ambiguity_and_conflicts() {
         let path = Path::new("C:/state/control.json");
-        let contract = RuntimeContract::adapted("0".repeat(64).into());
+        let contract = RuntimeContract::adapted("0".repeat(64));
         // 两处同类绑定：不能猜一个改。
         assert!(
             transform_binding(
@@ -1807,7 +1806,7 @@ mod tests {
         // 已经适配过：拒绝二次注入。
         assert!(
             transform_binding(
-                format!("cppNativeIdentificationReader(this.runtime,wv,We,x)").as_bytes(),
+                "cppNativeIdentificationReader(this.runtime,wv,We,x)".to_string().as_bytes(),
                 path,
                 &contract
             )

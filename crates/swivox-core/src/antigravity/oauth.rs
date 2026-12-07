@@ -333,7 +333,7 @@ fn scan_client_secrets_with_prefix(bytes: &[u8], prefix: &[u8], body_len: usize)
 
 fn slice_primary_macho_arch(bytes: &[u8]) -> &[u8] {
     // Universal Mach-O fat header: 0xCAFEBABE (big-endian)
-    if bytes.len() >= 28 && &bytes[0..4] == &[0xCA, 0xFE, 0xBA, 0xBE] {
+    if bytes.len() >= 28 && bytes[0..4] == [0xCA, 0xFE, 0xBA, 0xBE] {
         let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
         if nfat >= 1 {
             // 优先匹配当前架构切片（ARM64 = 0x0100000C，x86_64 = 0x01000007），否则取首个切片
@@ -382,7 +382,7 @@ struct BinaryLayout {
 impl BinaryLayout {
     fn parse(bytes: &[u8]) -> Self {
         // 1. Mach-O 64-bit little-endian (`0xfeedfacf`)
-        if bytes.len() >= 32 && &bytes[0..4] == &[0xCF, 0xFA, 0xED, 0xFE] {
+        if bytes.len() >= 32 && bytes[0..4] == [0xCF, 0xFA, 0xED, 0xFE] {
             let ncmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
             let mut segments = Vec::new();
             let mut exec_ranges = Vec::new();
@@ -756,7 +756,7 @@ pub fn resolve_oauth_clients() -> anyhow::Result<AntigravityOAuthClientPair> {
 
         let ls_bytes = std::fs::read(&ls_path)
             .with_context(|| format!("读取 Antigravity language_server 失败: {}", ls_path.display()))?;
-        let sec_prefix = [b'G', b'O', b'C', b'S', b'P', b'X', b'-'];
+        let sec_prefix = *b"GOCSPX-";
         let paired = pair_client_ids_and_secrets_in_binary(&ls_bytes, &sec_prefix, 28);
 
         let personal_sec = paired
@@ -1186,15 +1186,6 @@ struct TokenEndpointResponse {
     id_token: Option<String>,
 }
 
-pub async fn exchange_authorization_code(
-    code: &str,
-    redirect_uri: &str,
-    client_key: Option<&str>,
-    proxy_spec: Option<&str>,
-) -> anyhow::Result<ExchangedGoogleTokens> {
-    exchange_authorization_code_with_verifier(code, redirect_uri, client_key, proxy_spec, None).await
-}
-
 async fn exchange_authorization_code_with_verifier(
     code: &str,
     redirect_uri: &str,
@@ -1521,7 +1512,7 @@ mod tests {
         assert_ne!(personal_cid, gcp_cid);
 
         let ls_bytes = std::fs::read(&ls_path).expect("read local language_server");
-        let sec_prefix = [b'G', b'O', b'C', b'S', b'P', b'X', b'-'];
+        let sec_prefix = *b"GOCSPX-";
         let paired = pair_client_ids_and_secrets_in_binary(&ls_bytes, &sec_prefix, 28);
         let personal_sec = paired.get(&personal_cid).expect("personal secret paired");
         let gcp_sec = paired.get(&gcp_cid).expect("gcp secret paired");

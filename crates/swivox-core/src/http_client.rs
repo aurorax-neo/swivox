@@ -85,15 +85,7 @@ fn build_proxied_client(
     Ok(apply_configured_ca_certificate(builder)?.build()?)
 }
 
-/// VLM 专用 HTTP client（带超时）。
-/// 不复用通用 proxied_client，避免 VLM 服务无响应时永久阻塞整个代理。
-pub fn vlm_http_client() -> anyhow::Result<reqwest::Client> {
-    vlm_http_client_with_timeout(
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_secs(30),
-    )
-}
-
+/// VLM 专用 HTTP client（带超时），避免 VLM 服务无响应时永久阻塞整个代理。
 pub(crate) fn vlm_http_client_with_timeout(
     connect: std::time::Duration,
     total: std::time::Duration,

@@ -70,7 +70,7 @@ impl BackupStore {
                 Some((epoch, path))
             })
             .collect();
-        manifests.sort_by(|a, b| b.0.cmp(&a.0));
+        manifests.sort_by_key(|item| std::cmp::Reverse(item.0));
         for (epoch, path) in manifests.into_iter().skip(RETAINED_BACKUP_MANIFESTS) {
             if now_epoch.saturating_sub(epoch) >= BACKUP_RETENTION_SECS {
                 let _ = fs::remove_file(&path);

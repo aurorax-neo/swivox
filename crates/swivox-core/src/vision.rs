@@ -83,7 +83,6 @@ fn cache_insert(key: String, value: String) {
 }
 
 /// 判断 key 是否在缓存中且未过期。
-#[allow(dead_code)]
 fn cache_contains(key: &str) -> bool {
     let cache = VLM_CACHE.lock().unwrap();
     cache
@@ -208,7 +207,7 @@ pub fn strip_images_only(messages: &mut [Value]) {
                     let is_image = part
                         .get("type")
                         .and_then(Value::as_str)
-                        .map_or(false, |t| t == "image_url" || t == "input_image");
+                        .is_some_and(|t| t == "image_url" || t == "input_image");
                     if is_image {
                         new_content
                             .push(serde_json::json!({"type": block_type, "text": "[图片已省略]"}));
@@ -346,15 +345,14 @@ fn resolve_context_window(
     if let Ok(map) =
         serde_json::from_str::<std::collections::BTreeMap<String, String>>(model_windows_json)
         && let Some(token) = lookup_model_map(&map, model_name)
-        && let Some(w) = crate::model_suffix::parse_window_token(&token)
+        && let Some(w) = crate::model_suffix::parse_window_token(token)
     {
         return w;
     }
-    if let Ok(w) = context_window_str.parse::<u64>() {
-        if w > 0 {
+    if let Ok(w) = context_window_str.parse::<u64>()
+        && w > 0 {
             return w;
         }
-    }
     if let Some(meta) = crate::model_suffix::builtin_model_metadata(request_model)
         && let Some(w) = meta
             .entry
@@ -597,13 +595,12 @@ pub async fn test_vlm_once(
     // 展示副本：图片 base64 可达数 MB，占位替换避免拖垮 IPC/界面（与 spec §4 大小限制同因）
     if let Some(parts) = display["messages"][0]["content"].as_array_mut() {
         for part in parts.iter_mut() {
-            if part["type"] == "image_url" {
-                if let Some(url) = part["image_url"]["url"].as_str() {
+            if part["type"] == "image_url"
+                && let Some(url) = part["image_url"]["url"].as_str() {
                     let head: String = url.chars().take(64).collect();
                     part["image_url"]["url"] =
                         serde_json::json!(format!("{head}…（图片 base64 已省略）"));
                 }
-            }
         }
     }
     let raw_request = serde_json::to_string_pretty(&display).ok();
@@ -763,7 +760,8 @@ pub async fn analyze_all(
     let batch_count = batches.len();
     let local_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(PER_REQUEST_CONCURRENCY));
     // 预分配按 batch index 写入，解决 JoinSet 完成顺序 ≠ batch 顺序的排序问题。
-    let outcomes: std::sync::Arc<std::sync::Mutex<Vec<Option<Result<String, String>>>>> =
+    type BatchOutcomes = std::sync::Arc<std::sync::Mutex<Vec<Option<Result<String, String>>>>>;
+    let outcomes: BatchOutcomes =
         std::sync::Arc::new(std::sync::Mutex::new(
             (0..batch_count).map(|_| None).collect(),
         ));
@@ -931,8 +929,8 @@ pub async fn strip_image_blocks(
             .map(|index| collect_urls(&messages[index]).len())
             .unwrap_or(0);
         strip_all_images(messages);
-        if image_count > 0 {
-            if let Some(index) = latest_image_idx {
+        if image_count > 0
+            && let Some(index) = latest_image_idx {
                 inject_text_into_message(
                     &mut messages[index],
                     &format!(
@@ -942,7 +940,6 @@ pub async fn strip_image_blocks(
                     responses,
                 );
             }
-        }
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "vlm_context_overflow",
             json!({
@@ -1042,7 +1039,7 @@ pub async fn strip_image_blocks(
     }
 
     // 5a. 当前轮：不限量 VLM 同步分析，不计入 X 预算。
-    for (_, (msg_idx, urls)) in all_image_msgs.iter().enumerate() {
+    for (msg_idx, urls) in all_image_msgs.iter() {
         if Some(*msg_idx) != current_round_msg_idx {
             continue;
         }
@@ -1082,7 +1079,7 @@ pub async fn strip_image_blocks(
     };
     let mut golden_injected: usize = 0;
 
-    for (_, (msg_idx, urls)) in all_image_msgs.iter().enumerate() {
+    for (msg_idx, urls) in all_image_msgs.iter() {
         if Some(*msg_idx) == current_round_msg_idx || *msg_idx < golden_user_cutoff {
             continue;
         }
@@ -1149,7 +1146,7 @@ pub async fn strip_image_blocks(
         if bg_target > 0 {
             let mut bg_urls: Vec<String> = Vec::new();
             // 6a. 黄金窗口中未被 Phase 1 覆盖的未缓存 URL（N > cap 场景）。
-            for (_, (msg_idx, urls)) in all_image_msgs.iter().enumerate() {
+            for (msg_idx, urls) in all_image_msgs.iter() {
                 if Some(*msg_idx) == current_round_msg_idx || *msg_idx < golden_user_cutoff {
                     continue;
                 }
@@ -2543,7 +2540,7 @@ mod tests {
         let has_image = parts.iter().any(|p| {
             p.get("type")
                 .and_then(Value::as_str)
-                .map_or(false, |t| t == "image_url" || t == "input_image")
+                .is_some_and(|t| t == "image_url" || t == "input_image")
         });
         assert!(!has_image, "input_image should be stripped");
 

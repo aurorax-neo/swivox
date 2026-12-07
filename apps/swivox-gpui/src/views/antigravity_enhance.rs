@@ -7,7 +7,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
 use swivox_backend::i18n::t;
 
-use crate::store::AppStore;
+use crate::store::{AntigravityEnhanceSettingsInput, AppStore};
 use crate::views::panel_card;
 use crate::widgets::{AppBadge, AppButton};
 
@@ -139,7 +139,17 @@ impl AntigravityEnhanceView {
         let tm = self.target_mode.clone();
         let pm = self.proxy_mode.clone();
         self.store.update(cx, |s, cx| {
-            s.save_antigravity_enhance(tm, dp, ip, pm, pu, false, false, port, cx);
+            s.save_antigravity_enhance(
+                AntigravityEnhanceSettingsInput {
+                    preferred_target: tm,
+                    custom_desktop_path: dp,
+                    custom_ide_path: ip,
+                    launch_proxy_mode: pm,
+                    launch_proxy_url: pu,
+                    cdp_port: port,
+                },
+                cx,
+            );
         });
     }
 

@@ -174,7 +174,7 @@ pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCrede
         let title = provider_display_title(&c.provider);
         let count = provider_counts.get(&c.provider).copied().unwrap_or(1);
         let email_tail = email_last_two_chars(&c.email);
-        let base_label = if let Some(ref name) = c
+        let base_label = if let Some(name) = c
             .note_name
             .as_ref()
             .map(|s| s.lines().next().unwrap_or("").trim())

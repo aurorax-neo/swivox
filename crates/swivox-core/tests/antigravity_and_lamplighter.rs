@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use swivox_core::antigravity::{
     db::{
         read_token_from_state_vscdb, state_vscdb_path, storage_json_path,
-        sync_device_profile_to_state_vscdb, write_credentials_to_state_vscdb,
+        StateVscdbCredentials, sync_device_profile_to_state_vscdb, write_credentials_to_state_vscdb,
     },
     device::{
         generate_device_profile, read_device_profile_from_storage_json,
@@ -68,14 +68,16 @@ fn antigravity_state_vscdb_three_layer_write_reads_back_and_purges_legacy_key() 
 
     write_credentials_to_state_vscdb(
         &db_path,
-        "architect@corp.example.com",
-        "ya29.enterprise-access-token",
-        "1//0g-enterprise-refresh-token",
-        1_890_000_000,
-        Some("eyJ.id.token"),
-        Some("gcp-enterprise-proj-42"),
-        true,
-        Some(&device),
+        &StateVscdbCredentials {
+            email: "architect@corp.example.com",
+            access_token: "ya29.enterprise-access-token",
+            refresh_token: "1//0g-enterprise-refresh-token",
+            expiry_unix_secs: 1_890_000_000,
+            id_token: Some("eyJ.id.token"),
+            project_id: Some("gcp-enterprise-proj-42"),
+            is_gcp_tos: true,
+            device_profile: Some(&device),
+        },
     )
     .expect("write state.vscdb");
 

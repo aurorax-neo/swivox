@@ -17,9 +17,11 @@ impl Fixture {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("whale.sqlite3");
-        let mut settings = BackendSettings::default();
-        settings.codex_app_whale_widget_enabled = true;
-        settings.codex_app_whale_balance_protocol = "off".into();
+        let settings = BackendSettings {
+            codex_app_whale_widget_enabled: true,
+            codex_app_whale_balance_protocol: "off".into(),
+            ..BackendSettings::default()
+        };
         let history = json!({"complete":true,"periods":{"today":{"usage":{"totalTokens":100}},"month":{"usage":{"totalTokens":400}},"all":{"usage":{"totalTokens":1000}}},
             "models":[{"model":"gpt-5-test","usage":{"totalTokens":700}},{"model":"other-test","usage":{"totalTokens":300}}],
             "days":[{"date":"2026-10-08","usage":{"totalTokens":100},"models":[{"model":"gpt-5-test","usage":{"totalTokens":70}},{"model":"other-test","usage":{"totalTokens":30}}]}],

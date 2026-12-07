@@ -134,11 +134,13 @@ fn apply_switch(
 
     let settings_path = dir.path().join("settings.json");
     let _guard = set_settings_path_for_tests(Some(settings_path.clone()));
-    let mut settings = BackendSettings::default();
-    settings.relay_profiles = vec![member, relay_profile()];
-    settings.active_relay_id = AGGREGATE_ID.to_string();
-    settings.active_aggregate_relay_id = AGGREGATE_ID.to_string();
-    settings.aggregate_relay_profiles = vec![aggregate];
+    let settings = BackendSettings {
+        relay_profiles: vec![member, relay_profile()],
+        active_relay_id: AGGREGATE_ID.to_string(),
+        active_aggregate_relay_id: AGGREGATE_ID.to_string(),
+        aggregate_relay_profiles: vec![aggregate],
+        ..BackendSettings::default()
+    };
     std::fs::write(&settings_path, serde_json::to_string(&settings).unwrap()).unwrap();
     apply_relay_profile_to_home_with_switch_rules(&home, &relay_profile(), "").unwrap();
     let auth: Value =

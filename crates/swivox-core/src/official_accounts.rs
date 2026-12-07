@@ -640,8 +640,8 @@ fn find_matching_account_index(
         if let (Some(a), Some(b)) = (
             existing.account_id.as_deref().filter(|s| !s.is_empty()),
             candidate.account_id.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            if a == b {
+        )
+            && a == b {
                 // 若同时有 user_id 则也比对 user_id（支持 Team 下多成员区分）
                 if let (Some(u1), Some(u2)) = (
                     existing.user_id.as_deref().filter(|s| !s.is_empty()),
@@ -651,7 +651,6 @@ fn find_matching_account_index(
                 }
                 return true;
             }
-        }
         !existing.email.is_empty()
             && !candidate.email.is_empty()
             && existing.email.eq_ignore_ascii_case(&candidate.email)
@@ -982,13 +981,11 @@ pub fn sync_live_account_tokens_to_store(codex_home: &Path) {
         .tokens
         .refresh_token
         .filter(|s| !s.trim().is_empty())
-    {
-        if existing.tokens.refresh_token.as_deref() != Some(rt.as_str()) && live_exp >= existing_exp
+        && existing.tokens.refresh_token.as_deref() != Some(rt.as_str()) && live_exp >= existing_exp
         {
             existing.tokens.refresh_token = Some(rt);
             changed = true;
         }
-    }
     if changed {
         let _ = save_state_unlocked(&state);
     }
@@ -1168,12 +1165,11 @@ pub fn build_auth_json_for_account_with_fallback_key(
         root.remove(stale_key);
     }
 
-    if !preserve_api_key {
-        root.insert("OPENAI_API_KEY".to_string(), Value::Null);
-    } else if !root
-        .get("OPENAI_API_KEY")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
+    if !preserve_api_key
+        || !root
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
     {
         root.insert("OPENAI_API_KEY".to_string(), Value::Null);
     }
@@ -1501,6 +1497,7 @@ pub fn update_global_launch_proxy_settings(
 /// 2. 如果该官方账号未绑定第三方供应商（纯官方模式）：
 ///    - 若当前激活的是纯 API 供应商，可自动切回官方模式 profile（若存在）或直接清理第三方路由，将官方账号 `tokens` 写入 `~/.codex/auth.json`。
 /// 3. 同时同步更新所有官方登录模式 `RelayProfile` 快照中的 `auth_contents`，保证聚合代理或后续切换不丢登录态。
+///
 /// 切号前预检：若目标账号 `access_token` 已过期（或将在 5 分钟内过期）且持有 `refresh_token`，
 /// 先向 OpenAI OAuth 端点刷新 Token 并持久化回账号库，确保写入 `auth.json` / Keychain 的凭据始终有效。
 pub async fn prepare_official_account_for_switch(account_id: &str) -> anyhow::Result<OfficialAccount> {
@@ -1567,8 +1564,7 @@ pub fn switch_official_account(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if let Some(relay_idx) = settings
+        && let Some(relay_idx) = settings
             .relay_profiles
             .iter()
             .position(|p| p.id == bound_relay_id)
@@ -1616,7 +1612,6 @@ pub fn switch_official_account(
             mark_official_account_active(account_id)?;
             return Ok(settings);
         }
-    }
 
     // 未绑定特定第三方 API 供应商（纯官方模式）：
     // 将 active_relay_id 设为 "__official__"（使供应商配置页不显示使用中），
@@ -1643,8 +1638,8 @@ pub fn switch_official_account(
     );
     // 额外确保 config.toml 根部残留的第三方 model / openai_base_url / model_catalog_json 被彻底移除
     let config_path = codex_home.join("config.toml");
-    if let Ok(existing_cfg) = std::fs::read_to_string(&config_path) {
-        if let Ok(mut doc) = existing_cfg.parse::<toml_edit::DocumentMut>() {
+    if let Ok(existing_cfg) = std::fs::read_to_string(&config_path)
+        && let Ok(mut doc) = existing_cfg.parse::<toml_edit::DocumentMut>() {
             for key in [
                 "model",
                 "model_provider",
@@ -1664,7 +1659,6 @@ pub fn switch_official_account(
             }
             let _ = crate::settings::atomic_write(&config_path, doc.to_string().as_bytes());
         }
-    }
     let _ = align_forced_login_method_in_config(codex_home, "chatgpt");
     write_auth_json_and_sync_store(codex_home, &official_auth_json)?;
     store.save(&settings)?;
@@ -2089,11 +2083,10 @@ pub async fn submit_official_oauth_callback_url(
             let desc = pairs.get("error_description").cloned().unwrap_or_default();
             anyhow::bail!("OAuth 授权返回错误：{err} {desc}");
         }
-        if let Some(state) = pairs.get("state") {
-            if state != &expected_state {
+        if let Some(state) = pairs.get("state")
+            && state != &expected_state {
                 anyhow::bail!("回调 URL 中的 state 与当前登录会话不匹配，请使用最新生成的授权链接");
             }
-        }
         pairs
             .get("code")
             .cloned()
@@ -2122,11 +2115,10 @@ pub fn cancel_official_oauth_login() {
     let mut guard = oauth_session_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(mut session) = guard.take() {
-        if let Some(cancel) = session.cancel_tx.take() {
+    if let Some(mut session) = guard.take()
+        && let Some(cancel) = session.cancel_tx.take() {
             let _ = cancel.send(());
         }
-    }
 }
 
 fn build_http_client_with_optional_proxy(
@@ -2329,13 +2321,12 @@ pub async fn refresh_official_account_quota(account_id: &str) -> anyhow::Result<
         Err(_) => false,
     };
 
-    if should_refresh {
-        if let Some(refresh_tok) = current_tokens
+    if should_refresh
+        && let Some(refresh_tok) = current_tokens
             .refresh_token
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-        {
-            if let Ok(new_tokens) =
+            && let Ok(new_tokens) =
                 exchange_refresh_token_for_official_tokens(
                     refresh_tok,
                     Some(&current_tokens.id_token),
@@ -2351,8 +2342,6 @@ pub async fn refresh_official_account_quota(account_id: &str) -> anyhow::Result<
                 )
                 .await;
             }
-        }
-    }
 
     let (status, body) = match first_resp {
         Ok(res) => res,
@@ -2623,8 +2612,8 @@ pub fn resolve_codex_launch_proxy_from(
     let active_relay_id = settings.active_relay_id.trim();
 
     // 1. 供应商级代理配置
-    if !active_relay_id.is_empty() {
-        if let Some(spec) = state
+    if !active_relay_id.is_empty()
+        && let Some(spec) = state
             .relay_profile_proxies
             .get(active_relay_id)
             .map(|s| s.trim())
@@ -2643,7 +2632,6 @@ pub fn resolve_codex_launch_proxy_from(
                 return CodexLaunchProxy::Proxy(normalized);
             }
         }
-    }
 
     // 2. 官方账号级代理配置（优先取当前供应商绑定的官方账号，其次取当前激活的官方账号）
     let target_account_id = state
@@ -2652,8 +2640,8 @@ pub fn resolve_codex_launch_proxy_from(
         .cloned()
         .or_else(|| state.active_account_id.clone());
 
-    if let Some(acct_id) = target_account_id {
-        if let Some(acct) = state.accounts.iter().find(|a| a.id == acct_id) {
+    if let Some(acct_id) = target_account_id
+        && let Some(acct) = state.accounts.iter().find(|a| a.id == acct_id) {
             match acct.proxy_mode.trim() {
                 "direct" => return CodexLaunchProxy::Direct,
                 m if m.starts_with("node:") => {
@@ -2674,7 +2662,6 @@ pub fn resolve_codex_launch_proxy_from(
                 _ => {}
             }
         }
-    }
 
     // 3. 全局代理配置
     match state.global_proxy_mode.trim() {
@@ -2944,8 +2931,10 @@ mod tests {
             relay_profile_proxies: HashMap::new(),
             relay_profile_bound_accounts: HashMap::new(),
         };
-        let mut settings = BackendSettings::default();
-        settings.active_relay_id = "relay-1".to_string();
+        let settings = BackendSettings {
+            active_relay_id: "relay-1".to_string(),
+            ..BackendSettings::default()
+        };
 
         // 账号级代理优先于全局代理
         assert_eq!(
@@ -2988,26 +2977,28 @@ mod tests {
         std::fs::create_dir_all(&codex_home).unwrap();
 
         let store = SettingsStore::new(settings_path);
-        let mut settings = BackendSettings::default();
-        settings.relay_profiles = vec![
-            RelayProfile {
-                id: "official-default".to_string(),
-                name: "官方默认".to_string(),
-                relay_mode: RelayMode::Official,
-                ..RelayProfile::default()
-            },
-            RelayProfile {
-                id: "third-party-1".to_string(),
-                name: "第三方中转 A".to_string(),
-                relay_mode: RelayMode::PureApi,
-                base_url: "https://api.thirdparty.test/v1".to_string(),
-                upstream_base_url: "https://api.thirdparty.test/v1".to_string(),
-                api_key: "sk-third-party-key".to_string(),
-                model: "gpt-5.4".to_string(),
-                ..RelayProfile::default()
-            },
-        ];
-        settings.active_relay_id = "official-default".to_string();
+        let settings = BackendSettings {
+            relay_profiles: vec![
+                RelayProfile {
+                    id: "official-default".to_string(),
+                    name: "官方默认".to_string(),
+                    relay_mode: RelayMode::Official,
+                    ..RelayProfile::default()
+                },
+                RelayProfile {
+                    id: "third-party-1".to_string(),
+                    name: "第三方中转 A".to_string(),
+                    relay_mode: RelayMode::PureApi,
+                    base_url: "https://api.thirdparty.test/v1".to_string(),
+                    upstream_base_url: "https://api.thirdparty.test/v1".to_string(),
+                    api_key: "sk-third-party-key".to_string(),
+                    model: "gpt-5.4".to_string(),
+                    ..RelayProfile::default()
+                },
+            ],
+            active_relay_id: "official-default".to_string(),
+            ..BackendSettings::default()
+        };
         store.save(&settings).unwrap();
 
         let jwt = make_fake_jwt(json!({
@@ -3231,7 +3222,7 @@ mod tests {
 
         assert!(export_official_accounts_json(Some(&[])).is_err());
 
-        let only_b = export_official_accounts_json(Some(&[b.id.clone()])).unwrap();
+        let only_b = export_official_accounts_json(Some(std::slice::from_ref(&b.id))).unwrap();
         let parsed: Vec<OfficialAccount> = serde_json::from_str(&only_b).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].email, "beta@openai.com");

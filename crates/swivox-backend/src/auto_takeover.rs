@@ -211,10 +211,7 @@ pub fn pause_until_next_instance() -> Result<(), String> {
 
 /// 「立即接管」：忽略「疑似有人在用」的等待，但仍保留宽限期与防风暴闸门。
 pub fn take_over_now() -> Result<(), String> {
-    let inputs = match collect_inputs() {
-        Ok(inputs) => inputs,
-        Err(error) => return Err(error),
-    };
+    let inputs = collect_inputs()?;
     if !inputs.platform_supported {
         return Err("自动接管目前只支持 macOS。".to_string());
     }

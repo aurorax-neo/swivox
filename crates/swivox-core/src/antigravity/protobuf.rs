@@ -284,7 +284,7 @@ pub fn decode_unified_state_entry_with_target(
             if let Ok(b64_str) = std::str::from_utf8(&b64_bytes) {
                 STANDARD
                     .decode(b64_str.trim())
-                    .unwrap_or_else(|_| b64_bytes)
+                    .unwrap_or(b64_bytes)
             } else {
                 b64_bytes
             }

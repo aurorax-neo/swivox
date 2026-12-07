@@ -80,17 +80,15 @@ impl ExtraContentCache {
 /// 部分供应商也会用 `thought_signature` / `thoughtSignature` 直接挂在 tool_call 上，
 /// 两种形态都收。
 fn tool_call_extra_content(tool_call: &Value) -> Option<Value> {
-    if let Some(value) = tool_call.get("extra_content") {
-        if value.is_object() && !value.as_object().is_some_and(Map::is_empty) {
+    if let Some(value) = tool_call.get("extra_content")
+        && value.is_object() && !value.as_object().is_some_and(Map::is_empty) {
             return Some(value.clone());
         }
-    }
     for key in ["thought_signature", "thoughtSignature"] {
-        if let Some(value) = tool_call.get(key) {
-            if !value.is_null() {
+        if let Some(value) = tool_call.get(key)
+            && !value.is_null() {
                 return Some(json!({ "google": { "thought_signature": value } }));
             }
-        }
     }
     None
 }
@@ -239,7 +237,9 @@ struct CodexFunctionToolSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 enum CodexCustomToolKind {
+    #[default]
     Raw,
     ApplyPatch,
     BuiltIn,
@@ -247,11 +247,6 @@ enum CodexCustomToolKind {
     ToolSearch,
 }
 
-impl Default for CodexCustomToolKind {
-    fn default() -> Self {
-        Self::Raw
-    }
-}
 
 impl CodexToolContext {
     fn is_custom_tool_proxy(&self, upstream_name: &str) -> bool {
@@ -691,14 +686,6 @@ pub async fn send_upstream_request(
     send_upstream_request_with_header_timeout(request, UPSTREAM_HEADER_TIMEOUT).await
 }
 
-pub async fn send_upstream_request_for_responses(
-    request: reqwest::RequestBuilder,
-    is_stream: bool,
-) -> anyhow::Result<reqwest::Response> {
-    let timeout = response_header_timeout(is_stream);
-    send_upstream_request_with_header_timeout(request, timeout).await
-}
-
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
     timeout: Duration,
@@ -709,6 +696,7 @@ pub async fn send_upstream_request_with_header_timeout(
         .context("上游请求失败")
 }
 
+#[derive(Default)]
 pub struct ChatSseToResponsesConverter {
     buffer: String,
     utf8_remainder: Vec<u8>,
@@ -801,7 +789,7 @@ impl NativeResponsesSseObserver {
     pub(crate) fn finish(self) -> Option<String> {
         // failed/incomplete 优先于 completed；[DONE] 或 HTTP EOF 都不能证明成功。
         self.failure
-            .or_else(|| {
+            .or({
                 if self.completed {
                     None
                 } else if self.unclassified_large_event {
@@ -1601,16 +1589,6 @@ fn expand_local_compaction_history(body: &mut Value) {
     }
 }
 
-impl Default for ChatSseToResponsesConverter {
-    fn default() -> Self {
-        Self {
-            buffer: String::new(),
-            utf8_remainder: Vec::new(),
-            state: ChatSseState::default(),
-            failed: false,
-        }
-    }
-}
 
 impl ChatSseToResponsesConverter {
     pub fn has_failed(&self) -> bool {
@@ -2075,15 +2053,17 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
             }),
         );
         let mut upstream = match send_responses_upstream_request_with_timeout(
-            &relay,
-            &endpoint,
-            &upstream_body,
-            wire_api,
-            is_stream,
-            original_user_agent,
-            beta_features,
-            session_headers,
-            official_credential.as_ref(),
+            &ResponsesUpstreamRequest {
+                relay: &relay,
+                endpoint: &endpoint,
+                upstream_body: &upstream_body,
+                wire_api,
+                is_stream,
+                original_user_agent,
+                beta_features,
+                session_headers,
+                official_credential: official_credential.as_ref(),
+            },
             header_timeout,
         )
         .await
@@ -2141,17 +2121,17 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
             match crate::official_login::resolve_official_credential(&relay, true).await {
                 Ok(credential) => {
                     official_credential = Some(credential);
-                    match send_responses_upstream_request(
-                        &relay,
-                        &endpoint,
-                        &upstream_body,
+                    match send_responses_upstream_request(&ResponsesUpstreamRequest {
+                        relay: &relay,
+                        endpoint: &endpoint,
+                        upstream_body: &upstream_body,
                         wire_api,
                         is_stream,
                         original_user_agent,
                         beta_features,
                         session_headers,
-                        official_credential.as_ref(),
-                    )
+                        official_credential: official_credential.as_ref(),
+                    })
                     .await
                     {
                         Ok(retried) => {
@@ -2203,7 +2183,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
         {
             let err_bytes = match read_limited_upstream_body(&mut upstream, 256 * 1024).await {
                 Ok(b) => b.to_vec(),
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
             if !crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status_code, &err_bytes) {
                 prefetched_error_body = Some(err_bytes);
@@ -2221,15 +2201,17 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
             }
             foreign_retries += 1;
             match send_responses_upstream_request_with_timeout(
-                &relay,
-                &endpoint,
-                &upstream_body,
-                wire_api,
-                is_stream,
-                original_user_agent,
-                beta_features,
-                session_headers,
-                official_credential.as_ref(),
+                &ResponsesUpstreamRequest {
+                    relay: &relay,
+                    endpoint: &endpoint,
+                    upstream_body: &upstream_body,
+                    wire_api,
+                    is_stream,
+                    original_user_agent,
+                    beta_features,
+                    session_headers,
+                    official_credential: official_credential.as_ref(),
+                },
                 header_timeout,
             )
             .await
@@ -2264,7 +2246,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
                 {
                     Ok(body) => body.to_vec(),
                     Err(error) => {
-                        return Err(error.into());
+                        return Err(error);
                     }
                 },
             };
@@ -2407,17 +2389,17 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
             endpoint = fallback_endpoint;
             upstream_body = fallback_body;
             wire_api = fallback_wire;
-            upstream = match send_responses_upstream_request(
-                &relay,
-                &endpoint,
-                &upstream_body,
+            upstream = match send_responses_upstream_request(&ResponsesUpstreamRequest {
+                relay: &relay,
+                endpoint: &endpoint,
+                upstream_body: &upstream_body,
                 wire_api,
                 is_stream,
                 original_user_agent,
                 beta_features,
                 session_headers,
-                official_credential.as_ref(),
-            )
+                official_credential: official_credential.as_ref(),
+            })
             .await
             {
                 Ok(upstream) => upstream,
@@ -2475,7 +2457,7 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
                     (!k.is_empty()).then(|| k.to_string())
                 });
             let now_ts = chrono::Utc::now().timestamp();
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 crate::lamplighter::observe_passive_headers_for_account(
                     &passive_headers,
                     passive_account_id.as_deref(),
@@ -3253,60 +3235,44 @@ async fn upstream_request_parts(
     ))
 }
 
-async fn send_responses_upstream_request(
-    relay: &crate::settings::RelayProfile,
-    endpoint: &str,
-    upstream_body: &Value,
+struct ResponsesUpstreamRequest<'a> {
+    relay: &'a crate::settings::RelayProfile,
+    endpoint: &'a str,
+    upstream_body: &'a Value,
     wire_api: UpstreamWireApi,
     is_stream: bool,
-    original_user_agent: Option<&str>,
-    beta_features: Option<&str>,
-    session_headers: ProxySessionHeaders<'_>,
-    official_credential: Option<&crate::official_login::OfficialCredential>,
+    original_user_agent: Option<&'a str>,
+    beta_features: Option<&'a str>,
+    session_headers: ProxySessionHeaders<'a>,
+    official_credential: Option<&'a crate::official_login::OfficialCredential>,
+}
+
+async fn send_responses_upstream_request(
+    req: &ResponsesUpstreamRequest<'_>,
 ) -> anyhow::Result<reqwest::Response> {
-    send_responses_upstream_request_with_timeout(
-        relay,
-        endpoint,
-        upstream_body,
-        wire_api,
-        is_stream,
-        original_user_agent,
-        beta_features,
-        session_headers,
-        official_credential,
-        response_header_timeout(is_stream),
-    )
-    .await
+    send_responses_upstream_request_with_timeout(req, response_header_timeout(req.is_stream)).await
 }
 
 async fn send_responses_upstream_request_with_timeout(
-    relay: &crate::settings::RelayProfile,
-    endpoint: &str,
-    upstream_body: &Value,
-    wire_api: UpstreamWireApi,
-    is_stream: bool,
-    original_user_agent: Option<&str>,
-    beta_features: Option<&str>,
-    session_headers: ProxySessionHeaders<'_>,
-    official_credential: Option<&crate::official_login::OfficialCredential>,
+    req: &ResponsesUpstreamRequest<'_>,
     header_timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
     let mut builder = upstream_request_builder(
         crate::http_client::proxied_streaming_client(&effective_user_agent(
-            &relay.user_agent,
-            original_user_agent,
+            &req.relay.user_agent,
+            req.original_user_agent,
         ))?,
-        endpoint,
-        relay,
-        is_stream,
-        upstream_body,
-        official_credential,
+        req.endpoint,
+        req.relay,
+        req.is_stream,
+        req.upstream_body,
+        req.official_credential,
     );
-    builder = with_client_session_headers(builder, relay, session_headers);
-    if wire_api == UpstreamWireApi::Responses {
-        if let Some(value) = beta_features.filter(|value| !value.is_empty()) {
-            builder = builder.header("x-codex-beta-features", value);
-        }
+    builder = with_client_session_headers(builder, req.relay, req.session_headers);
+    if req.wire_api == UpstreamWireApi::Responses
+        && let Some(value) = req.beta_features.filter(|value| !value.is_empty())
+    {
+        builder = builder.header("x-codex-beta-features", value);
     }
     send_upstream_request_with_header_timeout(builder, header_timeout).await
 }
@@ -3855,11 +3821,10 @@ impl ChatSseState {
         if let Some(id) = chunk.get("id").and_then(Value::as_str) {
             self.response_id = response_id_from_chat_id(Some(id));
         }
-        if let Some(model) = chunk.get("model").and_then(Value::as_str) {
-            if !model.is_empty() {
+        if let Some(model) = chunk.get("model").and_then(Value::as_str)
+            && !model.is_empty() {
                 self.model = model.to_string();
             }
-        }
         if let Some(created) = chunk.get("created").and_then(Value::as_u64) {
             self.created_at = created;
         }
@@ -3882,11 +3847,10 @@ impl ChatSseState {
                 self.push_reasoning_delta_into(&reasoning, output);
             }
 
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                if !content.is_empty() {
+            if let Some(content) = delta.get("content").and_then(Value::as_str)
+                && !content.is_empty() {
                     self.push_content_delta_into(content, output);
                 }
-            }
 
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 self.flush_inline_think_at_boundary_into(output);
@@ -4135,11 +4099,10 @@ impl ChatSseState {
             if !state.call_id.is_empty() {
                 remember_tool_call_extra_content(&state.call_id, tool_call);
             }
-            if let Some(name) = name_delta {
-                if !name.is_empty() {
+            if let Some(name) = name_delta
+                && !name.is_empty() {
                     state.name = name;
                 }
-            }
             if !args_delta.is_empty() {
                 state.arguments.push_str(&args_delta);
             }
@@ -4186,8 +4149,8 @@ impl ChatSseState {
                     &self.tool_context,
                 );
             }
-        } else if !args_delta.is_empty() {
-            if let Some(output_index) = output_index {
+        } else if !args_delta.is_empty()
+            && let Some(output_index) = output_index {
                 let state = ToolCallState {
                     output_index: Some(output_index),
                     item_id,
@@ -4211,7 +4174,6 @@ impl ChatSseState {
                     &self.tool_context,
                 );
             }
-        }
     }
 
     fn finalize_into(&mut self, output: &mut String) {
@@ -4577,8 +4539,8 @@ fn upstream_error_parts(
     content_type: &str,
     body: &[u8],
 ) -> (String, Option<String>, Option<String>, Option<String>) {
-    if content_type.to_ascii_lowercase().contains("json") {
-        if let Ok(value) = serde_json::from_slice::<Value>(body) {
+    if content_type.to_ascii_lowercase().contains("json")
+        && let Ok(value) = serde_json::from_slice::<Value>(body) {
             let error = value.get("error").unwrap_or(&value);
             let message = error
                 .get("message")
@@ -4606,7 +4568,6 @@ fn upstream_error_parts(
                 .map(ToString::to_string);
             return (message, error_type, code, param);
         }
-    }
 
     let preview = truncate_error_preview(&String::from_utf8_lossy(body));
     let message = if preview.trim().is_empty() {
@@ -4776,11 +4737,10 @@ fn append_responses_item(
             }));
             // 把上一轮上游附带的透传数据挂回（Gemini thought_signature 等）。
             // 缺失时保持原样，不影响其它供应商。
-            if let Some(extra) = recall_tool_call_extra_content(call_id) {
-                if let Some(last) = pending_tool_calls.last_mut() {
+            if let Some(extra) = recall_tool_call_extra_content(call_id)
+                && let Some(last) = pending_tool_calls.last_mut() {
                     last["extra_content"] = extra;
                 }
-            }
         }
         Some("function_call_output") => {
             let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
@@ -4827,11 +4787,10 @@ fn append_responses_item(
                     "arguments": arguments
                 }
             }));
-            if let Some(extra) = recall_tool_call_extra_content(call_id) {
-                if let Some(last) = pending_tool_calls.last_mut() {
+            if let Some(extra) = recall_tool_call_extra_content(call_id)
+                && let Some(last) = pending_tool_calls.last_mut() {
                     last["extra_content"] = extra;
                 }
-            }
         }
         Some("tool_search_call") => {
             // Codex 的 tool_search 是客户端执行的代理工具，历史回放时按
@@ -4855,11 +4814,10 @@ fn append_responses_item(
                     )
                 }
             }));
-            if let Some(extra) = recall_tool_call_extra_content(call_id) {
-                if let Some(last) = pending_tool_calls.last_mut() {
+            if let Some(extra) = recall_tool_call_extra_content(call_id)
+                && let Some(last) = pending_tool_calls.last_mut() {
                     last["extra_content"] = extra;
                 }
-            }
         }
         Some("tool_search_output") => {
             let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
@@ -4921,11 +4879,10 @@ fn append_responses_item(
                         "arguments": responses_arguments_to_chat(tool_use.get("input").unwrap_or(&json!({})))
                     }
                 }));
-                if let Some(extra) = recall_tool_call_extra_content(call_id) {
-                    if let Some(last) = pending_tool_calls.last_mut() {
+                if let Some(extra) = recall_tool_call_extra_content(call_id)
+                    && let Some(last) = pending_tool_calls.last_mut() {
                         last["extra_content"] = extra;
                     }
-                }
             }
         }
         Some("tool_result") => {
@@ -4953,11 +4910,10 @@ fn append_responses_item(
             }));
         }
         Some("reasoning") => {
-            if let Some(text) = responses_reasoning_text(item) {
-                if !text.is_empty() {
+            if let Some(text) = responses_reasoning_text(item)
+                && !text.is_empty() {
                     pending_reasoning.push(text);
                 }
-            }
         }
         Some(COMPACTION_TRIGGER_TYPE) => {
             // 控制项不进上游历史；正常请求不该出现，出现即忽略。
@@ -5417,8 +5373,8 @@ fn flush_tool_calls(
         return;
     }
 
-    if let Some(last) = messages.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some("assistant") {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("assistant") {
             merge_tool_calls_into_message(last, std::mem::take(pending_tool_calls));
             // 合并路径同样要消费 pending_reasoning（issue #2210）。
             // 触发时序：reasoning item → 不带 tool_calls 的 assistant 文本消息
@@ -5435,7 +5391,6 @@ fn flush_tool_calls(
             }
             return;
         }
-    }
 
     let mut message = json!({
         "role": "assistant",
@@ -5453,12 +5408,11 @@ fn flush_reasoning(messages: &mut Vec<Value>, pending_reasoning: &mut Vec<String
         return;
     }
     let reasoning = std::mem::take(pending_reasoning).join("\n");
-    if let Some(last) = messages.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some("assistant") {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("assistant") {
             append_reasoning_to_assistant_message(last, &reasoning);
             return;
         }
-    }
     messages.push(json!({
         "role": "assistant",
         "content": "",
@@ -5560,18 +5514,16 @@ fn responses_content_to_chat_content(_role: &str, content: &Value) -> Value {
     for part in parts {
         match part.get("type").and_then(Value::as_str).unwrap_or("") {
             "input_text" | "output_text" | "text" => {
-                if let Some(value) = part.get("text").and_then(Value::as_str) {
-                    if !value.is_empty() {
+                if let Some(value) = part.get("text").and_then(Value::as_str)
+                    && !value.is_empty() {
                         chat_parts.push(json!({ "type": "text", "text": value }));
                     }
-                }
             }
             "refusal" => {
-                if let Some(value) = part.get("refusal").and_then(Value::as_str) {
-                    if !value.is_empty() {
+                if let Some(value) = part.get("refusal").and_then(Value::as_str)
+                    && !value.is_empty() {
                         chat_parts.push(json!({ "type": "text", "text": value }));
                     }
-                }
             }
             "input_image" | "image_url" => {
                 if let Some(image) = image_part_to_chat(part) {
@@ -5814,14 +5766,13 @@ fn detect_codex_custom_tool_kind(tool: &Value, name: &str) -> CodexCustomToolKin
     if name == "apply_patch" {
         return CodexCustomToolKind::ApplyPatch;
     }
-    if let Some(definition) = tool.pointer("/format/definition").and_then(Value::as_str) {
-        if definition.contains("begin_patch")
+    if let Some(definition) = tool.pointer("/format/definition").and_then(Value::as_str)
+        && definition.contains("begin_patch")
             && definition.contains("end_patch")
             && definition.contains("add_hunk")
         {
             return CodexCustomToolKind::ApplyPatch;
         }
-    }
     if matches!(
         tool.get("type").and_then(Value::as_str),
         Some("web_search" | "local_shell" | "computer_use")
@@ -5892,7 +5843,7 @@ fn namespace_tool_to_chat_tools(namespace_tool: &Value, context: &CodexToolConte
             continue;
         };
         let flat = flatten_namespace_tool_name(namespace, name);
-        if namespace != ""
+        if !namespace.is_empty()
             && context
                 .function_tools
                 .get(&flat)
@@ -6047,11 +5998,10 @@ fn flatten_top_level_combinators(schema: Value) -> Value {
         fallback.insert("properties".to_string(), json!({}));
         let mut description: Vec<String> = Vec::new();
         for branch in branches {
-            if let Some(text) = branch.get("description").and_then(Value::as_str) {
-                if !text.trim().is_empty() {
+            if let Some(text) = branch.get("description").and_then(Value::as_str)
+                && !text.trim().is_empty() {
                     description.push(text.trim().to_string());
                 }
-            }
         }
         fallback.insert(
             "x-merged-combinator".to_string(),
@@ -6403,8 +6353,8 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, context: &CodexToolContext
                     }
                 }));
             }
-            if let Some(function) = object.get("function").and_then(Value::as_object) {
-                if let Some(namespace) = function.get("namespace").and_then(Value::as_str) {
+            if let Some(function) = object.get("function").and_then(Value::as_object)
+                && let Some(namespace) = function.get("namespace").and_then(Value::as_str) {
                     let name = function.get("name").and_then(Value::as_str).unwrap_or("");
                     return Some(json!({
                         "type": "function",
@@ -6413,7 +6363,6 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, context: &CodexToolContext
                         }
                     }));
                 }
-            }
             Some(json!({
                 "type": "function",
                 "function": {
@@ -6452,13 +6401,11 @@ fn chat_reasoning_text(message: &Value) -> Option<String> {
         return Some(reasoning);
     }
 
-    if let Some(content) = message.get("content").and_then(Value::as_str) {
-        if let Some((reasoning, _answer)) = split_leading_think_block(content) {
-            if !reasoning.is_empty() {
+    if let Some(content) = message.get("content").and_then(Value::as_str)
+        && let Some((reasoning, _answer)) = split_leading_think_block(content)
+            && !reasoning.is_empty() {
                 return Some(reasoning);
             }
-        }
-    }
 
     None
 }
@@ -6476,30 +6423,27 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
         for part in parts {
             match part.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" | "output_text" => {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty() {
                             content.push(
                                 json!({ "type": "output_text", "text": text, "annotations": [] }),
                             );
                         }
-                    }
                 }
                 "refusal" => {
-                    if let Some(refusal) = part.get("refusal").and_then(Value::as_str) {
-                        if !refusal.is_empty() {
+                    if let Some(refusal) = part.get("refusal").and_then(Value::as_str)
+                        && !refusal.is_empty() {
                             content.push(json!({ "type": "refusal", "refusal": refusal }));
                         }
-                    }
                 }
                 _ => {}
             }
         }
     }
-    if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
-        if !refusal.is_empty() {
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
+        && !refusal.is_empty() {
             content.push(json!({ "type": "refusal", "refusal": refusal }));
         }
-    }
 
     if content.is_empty() {
         return None;
@@ -6909,20 +6853,18 @@ fn strip_think_answer_separator(text: &str) -> &str {
 
 fn extract_reasoning_field_text(value: &Value) -> Option<String> {
     for key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(Value::as_str)
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     if let Some(reasoning) = value.get("reasoning") {
         for key in ["content", "text", "summary"] {
-            if let Some(text) = reasoning.get(key).and_then(Value::as_str) {
-                if !text.is_empty() {
+            if let Some(text) = reasoning.get(key).and_then(Value::as_str)
+                && !text.is_empty() {
                     return Some(text.to_string());
                 }
-            }
         }
     }
 
@@ -6950,11 +6892,10 @@ fn extract_reasoning_details_text(value: &Value) -> Option<String> {
 
 fn extract_reasoning_detail_part_text(value: &Value) -> Option<String> {
     for key in ["text", "content", "summary"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(Value::as_str)
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     if let Some(parts) = value.get("parts").and_then(Value::as_array) {
@@ -6972,11 +6913,10 @@ fn extract_reasoning_detail_part_text(value: &Value) -> Option<String> {
 
 fn extract_reasoning_summary_text(value: &Value) -> Option<String> {
     for key in ["reasoning_content", "content", "text"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(Value::as_str)
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     let summary = value.get("summary")?;

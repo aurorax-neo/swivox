@@ -168,6 +168,16 @@ pub enum PendingActionConfirm {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct AntigravityEnhanceSettingsInput {
+    pub preferred_target: String,
+    pub custom_desktop_path: String,
+    pub custom_ide_path: String,
+    pub launch_proxy_mode: String,
+    pub launch_proxy_url: String,
+    pub cdp_port: u16,
+}
+
 pub struct AppStore {
     pub tokio_handle: tokio::runtime::Handle,
     pub prefs: UiPreferences,
@@ -193,7 +203,6 @@ pub struct AppStore {
     pub oauth_reauth_target: Option<(String, String)>,
     pub import_open: bool,
     pub importing_official: bool,
-    pub export_json_text: String,
     pub official_export_modal_open: bool,
     pub official_export_selected_ids: HashSet<String>,
     pub official_export_saving: bool,
@@ -311,7 +320,6 @@ pub struct AppStore {
     pub ag_oauth_waiting: bool,
     pub ag_oauth_reauth_target: Option<(String, String)>,
     pub ag_import_open: bool,
-    pub ag_export_json: String,
     pub ag_export_modal_open: bool,
     pub ag_export_selected_ids: HashSet<String>,
     pub ag_export_saving: bool,
@@ -382,7 +390,6 @@ impl AppStore {
             oauth_reauth_target: None,
             import_open: false,
             importing_official: false,
-            export_json_text: String::new(),
             official_export_modal_open: false,
             official_export_selected_ids: HashSet::new(),
             official_export_saving: false,
@@ -495,7 +502,6 @@ impl AppStore {
             ag_oauth_waiting: false,
             ag_oauth_reauth_target: None,
             ag_import_open: false,
-            ag_export_json: String::new(),
             ag_export_modal_open: false,
             ag_export_selected_ids: HashSet::new(),
             ag_export_saving: false,
@@ -621,12 +627,11 @@ impl AppStore {
     }
 
     pub fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
-        if let Some(req_tool) = next.required_tool() {
-            if self.active_tool != req_tool {
+        if let Some(req_tool) = next.required_tool()
+            && self.active_tool != req_tool {
                 self.active_tool = req_tool.to_string();
                 cx.notify();
             }
-        }
         if !next.is_global() {
             self.last_workspace_route = next;
         }
@@ -1334,7 +1339,6 @@ impl AppStore {
         let count = ids.len();
         let res = commands::export_official_accounts(Some(ids));
         if res.status == "ok" {
-            self.export_json_text.clear();
             self.official_export_modal_open = false;
             cx.write_to_clipboard(ClipboardItem::new_string(res.payload));
             self.set_notice(
@@ -2553,12 +2557,11 @@ impl AppStore {
             db_path: (!session.db_path.trim().is_empty()).then_some(session.db_path),
         };
         let res = commands::delete_local_session(req);
-        if res.status == "ok" {
-            if let Some(payload) = &mut self.sessions_payload {
+        if res.status == "ok"
+            && let Some(payload) = &mut self.sessions_payload {
                 payload.sessions.retain(|s| s.id != target_id);
                 payload.total_count = payload.total_count.saturating_sub(1);
             }
-        }
         self.set_notice(t("删除会话"), res.message, &res.status, cx);
     }
 
@@ -3538,7 +3541,6 @@ impl AppStore {
         let count = ids.len();
         let res = antigravity_commands::export_antigravity_accounts(Some(ids));
         if res.status == "ok" {
-            self.ag_export_json.clear();
             self.ag_export_modal_open = false;
             cx.write_to_clipboard(ClipboardItem::new_string(res.payload.json));
             self.set_notice(
@@ -3720,28 +3722,19 @@ impl AppStore {
 
     pub fn save_antigravity_enhance(
         &mut self,
-        preferred_target: String,
-        custom_desktop_path: String,
-        custom_ide_path: String,
-        launch_proxy_mode: String,
-        launch_proxy_url: String,
-        enable_ui_localization: bool,
-        enable_context_ring: bool,
-        cdp_port: u16,
+        input: AntigravityEnhanceSettingsInput,
         cx: &mut Context<Self>,
     ) {
         self.spawn_tokio(
             cx,
             async move {
                 antigravity_commands::save_antigravity_enhance_settings(
-                    preferred_target,
-                    custom_desktop_path,
-                    custom_ide_path,
-                    launch_proxy_mode,
-                    launch_proxy_url,
-                    enable_ui_localization,
-                    enable_context_ring,
-                    cdp_port,
+                    input.preferred_target,
+                    input.custom_desktop_path,
+                    input.custom_ide_path,
+                    input.launch_proxy_mode,
+                    input.launch_proxy_url,
+                    input.cdp_port,
                 )
                 .await
             },

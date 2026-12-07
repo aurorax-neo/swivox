@@ -134,22 +134,6 @@ pub fn default_lamplighter_dir() -> PathBuf {
     default_app_state_dir().join(LAMPLIGHTER_DIR)
 }
 
-pub fn default_lamplighter_config_path() -> PathBuf {
-    default_lamplighter_dir().join("config.json")
-}
-
-pub fn default_lamplighter_state_path() -> PathBuf {
-    default_lamplighter_dir().join("state.json")
-}
-
-pub fn default_lamplighter_accounts_path() -> PathBuf {
-    default_lamplighter_dir().join("accounts.json")
-}
-
-pub fn default_lamplighter_history_dir() -> PathBuf {
-    default_lamplighter_dir().join("history")
-}
-
 /// 按客户端隔离的 Lamplighter 目录（`~/.swivox/lamplighter/clients/<client_id>`）。
 pub fn default_lamplighter_client_dir(client_id: &str) -> PathBuf {
     let safe: String = client_id
@@ -160,14 +144,6 @@ pub fn default_lamplighter_client_dir(client_id: &str) -> PathBuf {
         .collect();
     let folder = if safe.is_empty() { "codex" } else { safe.as_str() };
     default_lamplighter_dir().join("clients").join(folder)
-}
-
-pub fn default_lamplighter_client_state_path(client_id: &str) -> PathBuf {
-    default_lamplighter_client_dir(client_id).join("state.json")
-}
-
-pub fn default_lamplighter_client_history_dir(client_id: &str) -> PathBuf {
-    default_lamplighter_client_dir(client_id).join("history")
 }
 
 fn settings_path_for_tests() -> Option<PathBuf> {
@@ -181,14 +157,21 @@ fn settings_path_for_tests() -> Option<PathBuf> {
 static SETTINGS_PATH_FOR_TESTS: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 #[cfg(test)]
-static SETTINGS_PATH_TEST_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+static SETTINGS_PATH_TEST_GUARD: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 #[cfg(test)]
-pub(crate) fn settings_path_test_guard() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn settings_path_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     SETTINGS_PATH_TEST_GUARD
-        .get_or_init(|| Mutex::new(()))
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .blocking_lock()
+}
+
+#[cfg(test)]
+pub(crate) async fn settings_path_test_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    SETTINGS_PATH_TEST_GUARD
+        .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .await
 }
 
 pub fn set_settings_path_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {

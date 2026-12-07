@@ -1011,13 +1011,12 @@ pub async fn fetch_repo_skills(
 
     let mut skills = parse_skills_from_tree(repo, &tree);
     for skill in &mut skills {
-        if let Some(hit) = cached.get(&skill.id) {
-            if hit.content_hash == skill.content_hash && !hit.description.is_empty() {
+        if let Some(hit) = cached.get(&skill.id)
+            && hit.content_hash == skill.content_hash && !hit.description.is_empty() {
                 skill.name = hit.name.clone();
                 skill.description = hit.description.clone();
                 continue;
             }
-        }
         let manifest_url =
             raw_file_url(repo, &format!("{}/{SKILL_MANIFEST_FILE}", skill.repo_path));
         if let Ok(response) = with_github_auth(client.get(manifest_url)).send().await

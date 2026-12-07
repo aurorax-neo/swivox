@@ -144,11 +144,10 @@ pub fn parse_models_dev_json(root: &Value) -> (Vec<Value>, HashMap<String, Value
 pub fn get_models_dev_catalog_status() -> RemoteCatalogStatus {
     let path = models_dev_cache_path();
     let mut guard = cache_lock().lock().unwrap_or_else(|p| p.into_inner());
-    if guard.is_none() {
-        if let Some(loaded) = load_from_disk(&path) {
+    if guard.is_none()
+        && let Some(loaded) = load_from_disk(&path) {
             *guard = Some(loaded);
         }
-    }
 
     if let Some(ref cache) = *guard {
         RemoteCatalogStatus {
@@ -271,19 +270,17 @@ pub fn query_models_dev_catalog(slug: &str) -> Option<Value> {
 
     // 剥离日期后缀
     let stripped = strip_date_suffix(leaf);
-    if stripped != leaf {
-        if let Some(hit) = cache.index_by_slug.get(stripped) {
+    if stripped != leaf
+        && let Some(hit) = cache.index_by_slug.get(stripped) {
             return Some(hit.clone());
         }
-    }
 
     // 点杠互换
     let dashed = leaf.replace('.', "-");
-    if dashed != leaf {
-        if let Some(hit) = cache.index_by_slug.get(&dashed) {
+    if dashed != leaf
+        && let Some(hit) = cache.index_by_slug.get(&dashed) {
             return Some(hit.clone());
         }
-    }
 
     // 只读剥离中转渠道标签与变体后缀（如 [VIP]claude-sonnet-4-6-thinking -> claude-sonnet-4-6），绝不改写原模型名
     let cleaned =
@@ -293,29 +290,13 @@ pub fn query_models_dev_catalog(slug: &str) -> Option<Value> {
             return Some(hit.clone());
         }
         let cleaned_dashed = cleaned.replace('.', "-");
-        if cleaned_dashed != cleaned {
-            if let Some(hit) = cache.index_by_slug.get(&cleaned_dashed) {
+        if cleaned_dashed != cleaned
+            && let Some(hit) = cache.index_by_slug.get(&cleaned_dashed) {
                 return Some(hit.clone());
             }
-        }
     }
 
     None
-}
-
-/// 获取 models.dev 缓存中所有的模型条目（用于全局索引扩展）
-pub fn all_cached_models_dev_models() -> Vec<Value> {
-    let mut guard = cache_lock().lock().unwrap_or_else(|p| p.into_inner());
-    if guard.is_none() {
-        let path = models_dev_cache_path();
-        if let Some(loaded) = load_from_disk(&path) {
-            *guard = Some(loaded);
-        }
-    }
-    guard
-        .as_ref()
-        .map(|c| c.models.clone())
-        .unwrap_or_default()
 }
 
 /// 仅供测试注入内存中的 models.dev 目录快照，使测试在离线或全新 `~/.swivox` 环境下确定性运行。

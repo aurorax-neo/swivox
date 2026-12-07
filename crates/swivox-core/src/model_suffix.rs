@@ -216,7 +216,7 @@ const GPT61_SOL_METADATA_JSON: &str = include_str!(concat!(
 ));
 
 /// 精调/供应商 metadata 来源。数组顺序就是覆盖优先级，条目和来源名始终成对维护。
-const COMPATIBILITY_METADATA_SOURCES: &[(&'static str, &'static str)] = &[
+const COMPATIBILITY_METADATA_SOURCES: &[(&str, &str)] = &[
     (GPT56_METADATA_JSON, "gpt-5.6 兼容"),
     (ASTRA_METADATA_JSON, "gpt-6-astra 兼容"),
     (DEEPSEEK_METADATA_JSON, "DeepSeek"),
@@ -883,16 +883,14 @@ static STATIC_INDEXES: OnceLock<Mutex<HashMap<&'static str, Vec<Value>>>> = Once
 
 /// 清理模型元数据缓存（包含静态解析索引与运行时 models_cache.json 缓存），促使下次查询重新读取
 pub fn clear_builtin_metadata_cache() {
-    if let Some(lock) = RUNTIME_CACHE.get() {
-        if let Ok(mut cache) = lock.lock() {
+    if let Some(lock) = RUNTIME_CACHE.get()
+        && let Ok(mut cache) = lock.lock() {
             cache.clear();
         }
-    }
-    if let Some(lock) = STATIC_INDEXES.get() {
-        if let Ok(mut indexes) = lock.lock() {
+    if let Some(lock) = STATIC_INDEXES.get()
+        && let Ok(mut indexes) = lock.lock() {
             indexes.clear();
         }
-    }
 }
 
 /// 缓存运行时 models_cache.json 的解析结果；以路径和文件指纹隔离 CODEX_HOME，
@@ -964,15 +962,12 @@ fn strip_model_release_suffix(s: &str) -> &str {
     }
     if len >= 5 && (bytes[len - 5] == b'-' || bytes[len - 5] == b'_') {
         let digits = &s[len - 4..];
-        if digits.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(month) = digits[..2].parse::<u32>() {
-                if let Ok(day) = digits[2..].parse::<u32>() {
-                    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+        if digits.chars().all(|c| c.is_ascii_digit())
+            && let Ok(month) = digits[..2].parse::<u32>()
+                && let Ok(day) = digits[2..].parse::<u32>()
+                    && (1..=12).contains(&month) && (1..=31).contains(&day) {
                         return &s[..len - 5];
                     }
-                }
-            }
-        }
     }
     s
 }
@@ -1068,8 +1063,8 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         return Some(entry);
     }
     let leaf = path_leaf(slug);
-    if leaf != slug {
-        if let Some(entry) = models.iter().find(|entry| {
+    if leaf != slug
+        && let Some(entry) = models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
@@ -1077,10 +1072,9 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         }) {
             return Some(entry);
         }
-    }
     let stripped = strip_model_release_suffix(slug);
-    if stripped != slug {
-        if let Some(entry) = models.iter().find(|entry| {
+    if stripped != slug
+        && let Some(entry) = models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
@@ -1088,10 +1082,9 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         }) {
             return Some(entry);
         }
-    }
     let stripped_leaf = strip_model_release_suffix(leaf);
-    if stripped_leaf != slug && stripped_leaf != leaf && stripped_leaf != stripped {
-        if let Some(entry) = models.iter().find(|entry| {
+    if stripped_leaf != slug && stripped_leaf != leaf && stripped_leaf != stripped
+        && let Some(entry) = models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
@@ -1099,14 +1092,12 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         }) {
             return Some(entry);
         }
-    }
     let cleaned = strip_lookup_channel_and_variant_decorations(slug);
     if !cleaned.is_empty()
         && !cleaned.eq_ignore_ascii_case(slug)
         && !cleaned.eq_ignore_ascii_case(leaf)
         && !cleaned.eq_ignore_ascii_case(stripped_leaf)
-    {
-        if let Some(entry) = models.iter().find(|entry| {
+        && let Some(entry) = models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
@@ -1114,7 +1105,6 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         }) {
             return Some(entry);
         }
-    }
     let alias_key = if !cleaned.is_empty() {
         cleaned.to_ascii_lowercase()
     } else {
@@ -1126,8 +1116,8 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         "chatgpt-4o" | "chatgpt-4o-latest" => Some("gpt-4o"),
         _ => None,
     };
-    if let Some(alias_slug) = alias {
-        if let Some(entry) = models.iter().find(|entry| {
+    if let Some(alias_slug) = alias
+        && let Some(entry) = models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
@@ -1135,7 +1125,6 @@ fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> 
         }) {
             return Some(entry);
         }
-    }
     None
 }
 

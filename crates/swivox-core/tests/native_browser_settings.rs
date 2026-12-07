@@ -13,8 +13,10 @@ fn save_and_partial_update_preserve_explicit_choice() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("settings.json");
     let store = SettingsStore::new(path.clone());
-    let mut settings = BackendSettings::default();
-    settings.codex_app_native_browser_require_identification = true;
+    let settings = BackendSettings {
+        codex_app_native_browser_require_identification: true,
+        ..BackendSettings::default()
+    };
     store.save(&settings).unwrap();
     assert!(
         store

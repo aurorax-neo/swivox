@@ -49,7 +49,6 @@ pub mod routes;
 pub mod script_market;
 pub mod session_share;
 pub mod settings;
-pub mod share;
 pub mod skills;
 pub mod status;
 pub mod stepwise;

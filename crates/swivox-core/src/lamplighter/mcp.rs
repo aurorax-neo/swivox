@@ -8,7 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-static MCP_STOP_TX: OnceLock<Mutex<Option<(String, watch::Sender<bool>)>>> = OnceLock::new();
+type McpStopSlot = Option<(String, watch::Sender<bool>)>;
+
+static MCP_STOP_TX: OnceLock<Mutex<McpStopSlot>> = OnceLock::new();
 
 fn constant_time_bearer_eq(got_auth_header: &str, expected_key: &str) -> bool {
     if expected_key.trim().is_empty() {

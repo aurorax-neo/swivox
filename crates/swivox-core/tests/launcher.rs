@@ -2328,7 +2328,7 @@ async fn isolated_quota_gate_stops_on_exit_monitor_error_and_explicit_restart() 
                 .unwrap()
                 .unwrap();
         let mut buffer = [0; 2048];
-        stream.read(&mut buffer).await.unwrap();
+        assert!(stream.read(&mut buffer).await.unwrap() > 0);
         if explicit_stop {
             handle.stop_isolated_api_quota_gate().await;
         } else {

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3072,7 +3072,7 @@ fn namespace_tool_null_type_parameters_normalized() {
 /// 发现 `type: null` 或缺失 required 字段时返回 400（对应 issue #2247 的拒绝行为），
 /// 合法则回 200。返回捕获到的上游请求体，供断言实际收到的 schema 形状。
 async fn strict_provider_accepts(tools: Value) -> Result<(Value, u16, Value), (u16, Value)> {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -3110,10 +3110,10 @@ async fn strict_provider_accepts(tools: Value) -> Result<(Value, u16, Value), (u
                 let body: Value = serde_json::from_slice(&buffer[header_end + 4..]).unwrap();
                 let rejected = body["tools"].as_array().is_some_and(|tools| {
                     tools.iter().any(|tool| {
-                        let has_null_type = serde_json::to_string(&tool).is_ok_and(|text| {
+                        
+                        serde_json::to_string(&tool).is_ok_and(|text| {
                             text.replace("\\u0000", "").contains("\"type\":null")
-                        });
-                        has_null_type
+                        })
                     })
                 });
                 let (status, payload) = if rejected {
@@ -3132,7 +3132,7 @@ async fn strict_provider_accepts(tools: Value) -> Result<(Value, u16, Value), (u
                     payload.len(),
                     payload
                 );
-                let _ = stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
                 return body;
             }
         }
@@ -4493,7 +4493,7 @@ async fn upstream_request_returns_when_provider_accepts_but_never_sends_headers(
 
 #[tokio::test]
 async fn aggregate_proxy_fails_over_to_next_member_in_same_request() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let first = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -4549,7 +4549,7 @@ async fn aggregate_proxy_fails_over_to_next_member_in_same_request() {
 /// 带 OAuth Bearer 与 `chatgpt-account-id`，不能带供应商 API Key。
 #[tokio::test]
 async fn aggregate_official_member_forwards_with_oauth_credentials() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
 
@@ -4639,7 +4639,7 @@ async fn aggregate_official_member_forwards_with_oauth_credentials() {
 /// 第二次请求带刷新后的 Bearer；refresh 请求带轮换前的 refresh token。
 #[tokio::test]
 async fn aggregate_official_member_refreshes_and_retries_after_401() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
 
@@ -5002,7 +5002,7 @@ async fn model_route_rejects_missing_or_non_responses_targets() {
 
 #[tokio::test]
 async fn aggregate_stream_request_sends_sse_accept_header() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -5054,7 +5054,7 @@ async fn aggregate_stream_request_sends_sse_accept_header() {
 
 #[tokio::test]
 async fn aggregate_proxy_rewrites_requested_model_to_selected_member_default_model() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -5087,7 +5087,7 @@ async fn aggregate_proxy_rewrites_requested_model_to_selected_member_default_mod
                     })
                 })
                 .unwrap_or(0);
-            if body.as_bytes().len() >= content_length {
+            if body.len() >= content_length {
                 break;
             }
         }
@@ -5402,7 +5402,7 @@ fn aggregate_proxy_settings(
 }
 #[tokio::test]
 async fn audio_transcriptions_proxy_forwards_multipart_body() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -5433,7 +5433,7 @@ async fn audio_transcriptions_proxy_forwards_multipart_body() {
                     })
                 })
                 .unwrap_or(0);
-            if body.as_bytes().len() >= content_length {
+            if body.len() >= content_length {
                 break;
             }
         }
@@ -5473,7 +5473,7 @@ async fn audio_transcriptions_proxy_forwards_multipart_body() {
 
 #[tokio::test]
 async fn image_generations_proxy_forwards_json_and_upstream_error() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -5522,7 +5522,7 @@ async fn image_generations_proxy_forwards_json_and_upstream_error() {
 
 #[tokio::test]
 async fn image_edits_proxy_preserves_multipart_body_and_content_type() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -5568,7 +5568,7 @@ async fn image_edits_proxy_preserves_multipart_body_and_content_type() {
 
 #[tokio::test]
 async fn chat_completions_proxy_uses_configured_user_agent() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let server = spawn_chat_server();
@@ -5588,7 +5588,7 @@ async fn chat_completions_proxy_uses_configured_user_agent() {
 
 #[tokio::test]
 async fn chat_completions_proxy_passes_through_original_user_agent_when_unconfigured() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let server = spawn_chat_server();
@@ -5608,7 +5608,7 @@ async fn chat_completions_proxy_passes_through_original_user_agent_when_unconfig
 
 #[tokio::test]
 async fn responses_proxy_passes_through_original_user_agent_when_unconfigured() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let server = spawn_chat_server();
@@ -5830,7 +5830,7 @@ async fn responses_proxy_omits_empty_or_invalid_session_headers_and_keeps_legacy
 
 #[tokio::test]
 async fn models_proxy_passes_through_original_user_agent_when_unconfigured() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     let server = spawn_chat_server();
@@ -5847,7 +5847,7 @@ async fn models_proxy_passes_through_original_user_agent_when_unconfigured() {
 
 #[tokio::test]
 async fn no_auth_proxy_endpoints_omit_authorization_header() {
-    let _lock = settings_path_test_lock().lock().unwrap();
+    let _lock = settings_path_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
 
@@ -6000,9 +6000,9 @@ impl Drop for EnvVarGuard {
     }
 }
 
-fn settings_path_test_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+fn settings_path_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 impl SettingsPathGuard {

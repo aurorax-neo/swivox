@@ -420,13 +420,11 @@ async fn load_index(
 ) -> anyhow::Result<(PluginIndex, bool)> {
     let path = index_path(home, source);
     check_regular_file(&path)?;
-    if !refresh {
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok(index) = parse_index(&bytes, source) {
+    if !refresh
+        && let Ok(bytes) = fs::read(&path)
+            && let Ok(index) = parse_index(&bytes, source) {
                 return Ok((index, true));
             }
-        }
-    }
     let bytes = fetch_index(source).await?;
     let index = parse_index(&bytes, source)?;
     crate::settings::atomic_write(&path, &bytes).context("无法缓存插件市场索引")?;
@@ -555,9 +553,9 @@ pub fn install_status(home: &Path, source: &str, id: &str) -> anyhow::Result<Val
         value["stage"] = json!("failed");
         value["message"] = json!("上一次安装已中断，可重新安装。");
     }
-    if value["stage"] == "complete" {
-        if let Ok(state) = read_state(&home) {
-            if let Some(plugin) = state
+    if value["stage"] == "complete"
+        && let Ok(state) = read_state(&home)
+            && let Some(plugin) = state
                 .plugins
                 .values()
                 .find(|plugin| plugin.source == source.id && plugin.id == id)
@@ -565,16 +563,12 @@ pub fn install_status(home: &Path, source: &str, id: &str) -> anyhow::Result<Val
                 value["installedVersion"] = json!(plugin.version);
                 value["restartRequired"] = json!(true);
                 value["nativeResult"] = native_install_result();
-                if let Ok(bytes) = fs::read(index_path(&home, source)) {
-                    if let Ok(index) = parse_index(&bytes, source) {
-                        if let Some(entry) = index.plugins.iter().find(|entry| entry.id == id) {
+                if let Ok(bytes) = fs::read(index_path(&home, source))
+                    && let Ok(index) = parse_index(&bytes, source)
+                        && let Some(entry) = index.plugins.iter().find(|entry| entry.id == id) {
                             value["plugin"] = plugin_payload(&home, source, entry, &state);
                         }
-                    }
-                }
             }
-        }
-    }
     Ok(value)
 }
 
@@ -1188,7 +1182,7 @@ fn config_bytes(home: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     match fs::read(&path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => return Err(error).context("无法读取 Codex 配置"),
+        Err(error) => Err(error).context("无法读取 Codex 配置"),
     }
 }
 
@@ -1212,8 +1206,8 @@ fn updated_config(
     let market = marketplaces[&market_name]
         .as_table_mut()
         .context("独立市场配置冲突，拒绝覆盖")?;
-    if let Some(existing) = market.get("source") {
-        if existing.as_str()
+    if let Some(existing) = market.get("source")
+        && existing.as_str()
             != Some(
                 plugin_market_root(home, source, &plugin.id)
                     .to_string_lossy()
@@ -1222,7 +1216,6 @@ fn updated_config(
         {
             bail!("同名市场已指向其他目录，拒绝覆盖现有配置");
         }
-    }
     market["source_type"] = toml_edit::value("local");
     market["source"] = toml_edit::value(
         plugin_market_root(home, source, &plugin.id)
@@ -1639,9 +1632,9 @@ fn installed_skill_summaries(root: &Path, manifest: &Value, enabled: bool) -> Ve
         }
         let path = directory.join("SKILL.md");
         if path.is_file() && path.canonicalize().is_ok_and(|path| path.starts_with(root)) {
-            if let Ok(metadata) = fs::metadata(&path) {
-                if metadata.len() <= 256 * 1024 {
-                    if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(metadata) = fs::metadata(&path)
+                && metadata.len() <= 256 * 1024
+                    && let Ok(text) = fs::read_to_string(&path) {
                         let fallback = directory
                             .file_name()
                             .and_then(|name| name.to_str())
@@ -1650,8 +1643,6 @@ fn installed_skill_summaries(root: &Path, manifest: &Value, enabled: bool) -> Ve
                             crate::skills::parse_skill_frontmatter(&text, fallback);
                         skills.push(json!({ "name": name, "description": description, "shortDescription": description, "enabled": enabled, "path": path.to_string_lossy(), "interface": null }));
                     }
-                }
-            }
             return;
         }
         if let Ok(entries) = fs::read_dir(directory) {
@@ -1676,11 +1667,10 @@ fn installed_skill_summaries(root: &Path, manifest: &Value, enabled: bool) -> Ve
     };
     let mut result = Vec::new();
     for relative in paths {
-        if let Some(directory) = safe_local_path(&root, relative) {
-            if directory.is_dir() {
+        if let Some(directory) = safe_local_path(&root, relative)
+            && directory.is_dir() {
                 scan(&root, &directory, 0, enabled, &mut result);
             }
-        }
     }
     result
 }
@@ -1745,19 +1735,15 @@ fn native_detail(
                 .get("mcpServers")
                 .and_then(Value::as_str)
                 .unwrap_or(".mcp.json");
-            if let Some(path) = safe_local_path(&directory, mcp_path) {
-                if fs::metadata(&path).is_ok_and(|metadata| metadata.len() <= 1024 * 1024) {
-                    if let Ok(bytes) = fs::read(path) {
-                        if let Ok(config) = serde_json::from_slice::<Value>(&bytes) {
-                            if let Some(servers) =
+            if let Some(path) = safe_local_path(&directory, mcp_path)
+                && fs::metadata(&path).is_ok_and(|metadata| metadata.len() <= 1024 * 1024)
+                    && let Ok(bytes) = fs::read(path)
+                        && let Ok(config) = serde_json::from_slice::<Value>(&bytes)
+                            && let Some(servers) =
                                 config.get("mcpServers").and_then(Value::as_object)
                             {
                                 mcp_servers = servers.keys().cloned().collect();
                             }
-                        }
-                    }
-                }
-            }
         }
     }
     json!({ "plugin": {

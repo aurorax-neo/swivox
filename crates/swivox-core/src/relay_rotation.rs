@@ -450,7 +450,7 @@ fn match_route_for_aggregate(
     };
     let mut routes: Vec<&AggregateRelayRoute> = aggregate.routes.iter().collect();
     // 按 priority 降序；稳定排序保证同 priority 保持数组顺序
-    routes.sort_by(|left, right| right.priority.cmp(&left.priority));
+    routes.sort_by_key(|route| std::cmp::Reverse(route.priority));
     for route in routes {
         if route.pattern.trim().is_empty() {
             continue;

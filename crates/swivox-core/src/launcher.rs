@@ -735,8 +735,8 @@ where
         // 工具写入的隐式默认且有未归档目标任务时，对齐到目标任务模型。
         if settings.relay_profiles_enabled {
             let profile = settings.active_relay_profile();
-            if profile.relay_mode != crate::settings::RelayMode::Official {
-                if let Err(error) =
+            if profile.relay_mode != crate::settings::RelayMode::Official
+                && let Err(error) =
                     crate::relay_config::align_live_config_model_with_goal_thread(&home, &profile)
                 {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -746,7 +746,6 @@ where
                         }),
                     );
                 }
-            }
         }
         if protocol_proxy_enabled {
             timeline.mark("protocol_proxy_config", 55);
@@ -872,11 +871,10 @@ where
             if helper_started {
                 hooks.shutdown_helper(helper_port).await;
             }
-            if let Some(launch) = &launched {
-                if !keep_launched_on_error {
+            if let Some(launch) = &launched
+                && !keep_launched_on_error {
                     hooks.terminate_codex(launch).await;
                 }
-            }
             let message = error.to_string();
             let failure = launch_status("failed", &message, debug_port, helper_port, &app_dir);
             let _ = status_store.save_latest(&failure);
@@ -1494,8 +1492,8 @@ impl LaunchHooks for DefaultLaunchHooks {
                     .await;
                 }
                 #[cfg(not(windows))]
-                if let Some(process_id) = process_id {
-                    if let Err(error) = wait_for_windows_process_id(*process_id).await {
+                if let Some(process_id) = process_id
+                    && let Err(error) = wait_for_windows_process_id(*process_id).await {
                         let _ = crate::diagnostic_log::append_diagnostic_log(
                             "launcher.packaged_process_wait_failed_nonfatal",
                             serde_json::json!({
@@ -1504,7 +1502,6 @@ impl LaunchHooks for DefaultLaunchHooks {
                             }),
                         );
                     }
-                }
             }
         }
         // Another Codex process must not keep this launcher holding the native
@@ -1829,17 +1826,19 @@ async fn handle_helper_connection(
         };
         return handle_protocol_proxy_connection(
             &mut stream,
-            &request_body,
-            request_user_agent.as_deref(),
-            request_beta_features.as_deref(),
-            crate::protocol_proxy::ProxySessionHeaders {
-                session_id: request_session_id.as_deref(),
-                thread_id: request_thread_id.as_deref(),
-                opencode_session: request_opencode_session.as_deref(),
+            ProtocolProxyRequest {
+                request_body: &request_body,
+                request_user_agent: request_user_agent.as_deref(),
+                request_beta_features: request_beta_features.as_deref(),
+                session_headers: crate::protocol_proxy::ProxySessionHeaders {
+                    session_id: request_session_id.as_deref(),
+                    thread_id: request_thread_id.as_deref(),
+                    opencode_session: request_opencode_session.as_deref(),
+                },
+                method,
+                path,
+                remote_addr_text,
             },
-            method,
-            path,
-            remote_addr_text,
         )
         .await;
     }
@@ -1941,9 +1940,7 @@ async fn handle_helper_connection(
         }),
     );
     let response = if method == "OPTIONS" {
-        format!(
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
     } else {
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2121,16 +2118,29 @@ async fn handle_models_proxy_connection(
     stream.shutdown().await?;
     Ok(())
 }
+struct ProtocolProxyRequest<'a> {
+    request_body: &'a str,
+    request_user_agent: Option<&'a str>,
+    request_beta_features: Option<&'a str>,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'a>,
+    method: &'a str,
+    path: &'a str,
+    remote_addr_text: Option<String>,
+}
+
 async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
-    request_body: &str,
-    request_user_agent: Option<&str>,
-    request_beta_features: Option<&str>,
-    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
-    method: &str,
-    path: &str,
-    remote_addr_text: Option<String>,
+    req: ProtocolProxyRequest<'_>,
 ) -> anyhow::Result<()> {
+    let ProtocolProxyRequest {
+        request_body,
+        request_user_agent,
+        request_beta_features,
+        session_headers,
+        method,
+        path,
+        remote_addr_text,
+    } = req;
     let request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
     let mut upstream =
         match crate::protocol_proxy::open_responses_proxy_request_for_path_with_session_headers(
@@ -3398,7 +3408,7 @@ async fn launch_packaged_multi_instance(
         .unwrap_or_else(|| state_dir.join("user-data"));
     let resolved_codex_home = codex_home
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| swivox_default_codex_home());
+        .unwrap_or_else(swivox_default_codex_home);
     let resolved_sqlite_home = sqlite_home
         .map(Path::to_path_buf)
         .unwrap_or_else(|| resolved_codex_home.clone());
@@ -5332,7 +5342,7 @@ mod tests {
 
     #[tokio::test]
     async fn helper_proxies_image_generation_upstream_error_response() {
-        let _settings_guard = crate::paths::settings_path_test_guard();
+        let _settings_guard = crate::paths::settings_path_test_guard_async().await;
         let temp = tempfile::tempdir().unwrap();
         let settings_path = temp.path().join("settings.json");
         let previous_settings_path =
@@ -5400,7 +5410,7 @@ mod tests {
 
     #[tokio::test]
     async fn helper_replaces_chatgpt_auth_when_proxying_zstd_responses_request() {
-        let _settings_guard = crate::paths::settings_path_test_guard();
+        let _settings_guard = crate::paths::settings_path_test_guard_async().await;
         let temp = tempfile::tempdir().unwrap();
         let settings_path = temp.path().join("settings.json");
         let previous_settings_path =
@@ -5434,8 +5444,8 @@ mod tests {
                 let read = stream.read(&mut buffer).await.unwrap();
                 assert!(read > 0, "upstream request ended before body completed");
                 request.extend_from_slice(&buffer[..read]);
-                if expected_len.is_none() {
-                    if let Some(header_end) = find_header_end(&request) {
+                if expected_len.is_none()
+                    && let Some(header_end) = find_header_end(&request) {
                         let headers = String::from_utf8_lossy(&request[..header_end]);
                         let content_length = header_value_from_headers(&headers, "content-length")
                             .unwrap()
@@ -5443,7 +5453,6 @@ mod tests {
                             .unwrap();
                         expected_len = Some(header_end + 4 + content_length);
                     }
-                }
                 if expected_len.is_some_and(|length| request.len() >= length) {
                     break;
                 }
@@ -5502,7 +5511,7 @@ mod tests {
 
     #[tokio::test]
     async fn helper_rejects_encrypted_agent_content_as_bad_request_before_upstream_send() {
-        let _settings_guard = crate::paths::settings_path_test_guard();
+        let _settings_guard = crate::paths::settings_path_test_guard_async().await;
         let temp = tempfile::tempdir().unwrap();
         let settings_path = temp.path().join("settings.json");
         struct RestoreSettingsPath(Option<PathBuf>);
@@ -5596,7 +5605,7 @@ mod tests {
 
     #[tokio::test]
     async fn helper_decodes_fragmented_chunked_binary_multipart_body() {
-        let _settings_guard = crate::paths::settings_path_test_guard();
+        let _settings_guard = crate::paths::settings_path_test_guard_async().await;
         let temp = tempfile::tempdir().unwrap();
         let settings_path = temp.path().join("settings.json");
         let previous_settings_path =
@@ -5637,8 +5646,8 @@ mod tests {
                 let read = stream.read(&mut buffer).await.unwrap();
                 assert!(read > 0, "upstream request ended before body completed");
                 request.extend_from_slice(&buffer[..read]);
-                if expected_len.is_none() {
-                    if let Some(header_end) = find_header_end(&request) {
+                if expected_len.is_none()
+                    && let Some(header_end) = find_header_end(&request) {
                         let headers = String::from_utf8_lossy(&request[..header_end]);
                         let content_length = header_value_from_headers(&headers, "content-length")
                             .unwrap()
@@ -5646,7 +5655,6 @@ mod tests {
                             .unwrap();
                         expected_len = Some(header_end + 4 + content_length);
                     }
-                }
                 if expected_len.is_some_and(|length| request.len() >= length) {
                     break;
                 }

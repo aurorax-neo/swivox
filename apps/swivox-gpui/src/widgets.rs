@@ -45,13 +45,15 @@ pub enum AppButtonVariant {
     Danger,
 }
 
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type SelectHandler = Box<dyn Fn(&mut Window, &mut App)>;
+type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub enum AppButtonSize {
     #[default]
     Medium,
     Small,
-    Icon,
     SmallIcon,
     RailIcon,
 }
@@ -67,7 +69,7 @@ pub struct AppButton {
     tooltip: Option<SharedString>,
     disabled: bool,
     selected: bool,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_click: Option<ClickHandler>,
 }
 
 impl AppButton {
@@ -112,12 +114,6 @@ impl AppButton {
 
     pub fn small(mut self) -> Self {
         self.size = AppButtonSize::Small;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn icon_only(mut self) -> Self {
-        self.size = AppButtonSize::Icon;
         self
     }
 
@@ -227,7 +223,6 @@ impl RenderOnce for AppButton {
         let (height, pad_x, gap_px, font_px, icon_px, radius_px, fixed_square) = match self.size {
             AppButtonSize::Medium => (px(32.), px(12.), px(6.), px(13.), px(15.), px(8.), false),
             AppButtonSize::Small => (px(29.), px(11.), px(5.5), px(12.5), px(14.), px(7.), false),
-            AppButtonSize::Icon => (px(32.), px(0.), px(0.), px(13.), px(15.), px(8.), true),
             AppButtonSize::SmallIcon => (px(29.), px(0.), px(0.), px(12.), px(14.), px(7.), true),
             AppButtonSize::RailIcon => (px(36.), px(0.), px(0.), px(13.), px(17.), px(9.), true),
         };
@@ -309,7 +304,7 @@ pub struct AppSelectOption {
     pub id: SharedString,
     pub label: SharedString,
     pub selected: bool,
-    pub on_select: Box<dyn Fn(&mut Window, &mut App)>,
+    pub on_select: SelectHandler,
 }
 
 impl AppSelectOption {
@@ -335,9 +330,9 @@ pub struct AppSelectTrigger {
     label: SharedString,
     disabled: bool,
     open: bool,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_click: Option<ClickHandler>,
     options: Vec<AppSelectOption>,
-    on_dismiss: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_dismiss: Option<DismissHandler>,
 }
 
 impl AppSelectTrigger {
@@ -353,7 +348,6 @@ impl AppSelectTrigger {
         }
     }
 
-    #[allow(dead_code)]
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -569,7 +563,6 @@ pub struct AppBadge {
 }
 
 impl AppBadge {
-    #[allow(dead_code)]
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),

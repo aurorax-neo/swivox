@@ -224,18 +224,33 @@ pub fn read_token_from_state_vscdb(
     None
 }
 
+/// 写入 `state.vscdb` 所需的 OAuth 凭据与设备指纹参数。
+pub struct StateVscdbCredentials<'a> {
+    pub email: &'a str,
+    pub access_token: &'a str,
+    pub refresh_token: &'a str,
+    pub expiry_unix_secs: i64,
+    pub id_token: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub is_gcp_tos: bool,
+    pub device_profile: Option<&'a AntigravityDeviceProfile>,
+}
+
 /// 将指定账号的 OAuth 凭据与设备指纹写入目标 `state.vscdb`（写前自动备份 `.vscdb.backup`）。
 pub fn write_credentials_to_state_vscdb(
     db_path: &Path,
-    email: &str,
-    access_token: &str,
-    refresh_token: &str,
-    expiry_unix_secs: i64,
-    id_token: Option<&str>,
-    project_id: Option<&str>,
-    is_gcp_tos: bool,
-    device_profile: Option<&AntigravityDeviceProfile>,
+    creds: &StateVscdbCredentials<'_>,
 ) -> anyhow::Result<()> {
+    let StateVscdbCredentials {
+        email,
+        access_token,
+        refresh_token,
+        expiry_unix_secs,
+        id_token,
+        project_id,
+        is_gcp_tos,
+        device_profile,
+    } = *creds;
     if db_path.is_file() {
         let backup = db_path.with_extension("vscdb.backup");
         let _ = std::fs::copy(db_path, backup);

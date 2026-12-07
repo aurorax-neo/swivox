@@ -17,11 +17,6 @@ pub fn detect_system_proxy() -> Option<String> {
     platform_system_proxy()
 }
 
-pub fn detect_system_proxy_for_url(url: &str) -> Option<String> {
-    let _ = url;
-    detect_system_proxy()
-}
-
 fn normalize_proxy_url(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {

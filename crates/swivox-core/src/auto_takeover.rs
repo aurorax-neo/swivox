@@ -99,8 +99,10 @@ impl SessionSnapshot {
 
 /// 「疑似有人在用」时的策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum ActivePolicy {
     /// 疑似有人在用就先不动，等下一轮或用户手动触发（默认）。
+    #[default]
     Defer,
     /// 不判断，直接按判据接管。
     Immediate,
@@ -122,11 +124,6 @@ impl ActivePolicy {
     }
 }
 
-impl Default for ActivePolicy {
-    fn default() -> Self {
-        Self::Defer
-    }
-}
 
 /// 除「当前实例」之外，是否还有同一个 App 的主进程在跑（多开实例）。
 ///
@@ -156,9 +153,9 @@ pub fn has_other_desktop_instance(
         if let Some(pid) = current_pid {
             excluded.push(pid);
         }
-        return all
+        all
             .iter()
-            .any(|process| process.executable == expected && !excluded.contains(&process.pid));
+            .any(|process| process.executable == expected && !excluded.contains(&process.pid))
     }
     #[cfg(windows)]
     {
@@ -220,7 +217,7 @@ pub fn probe_desktop_app(app_dir: &Path) -> AppProbe {
             .to_string();
         // 不带端口过滤：主进程可能在跑但没带调试端口（正是要接管的场景）。
         let processes = crate::watcher::find_macos_codex_desktop_main_processes(None);
-        return match processes
+        match processes
             .into_iter()
             .find(|process| process.executable == expected)
         {
@@ -229,7 +226,7 @@ pub fn probe_desktop_app(app_dir: &Path) -> AppProbe {
                 process.lstart.clone(),
             )),
             None => AppProbe::NotRunning,
-        };
+        }
     }
     #[cfg(windows)]
     {
@@ -321,7 +318,7 @@ fn probe_windows_desktop_app(app_dir: &Path) -> AppProbe {
 pub fn request_desktop_exit(app_dir: &Path, instance: &InstanceKey, graceful: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        return request_macos_exit(app_dir, instance, graceful);
+        request_macos_exit(app_dir, instance, graceful)
     }
     #[cfg(windows)]
     {

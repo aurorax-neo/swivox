@@ -492,20 +492,17 @@ async fn install_isolated_api_quota_gate_target_url(
     // 取消只终止工作 future，随后有界清理同一条 CDP 连接，不再探测或绑定新实例。
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         // 取消可能发生在注册已送达、但返回标识尚未收到时；先回收这份回复。
-        if let Some(id) = pending_registration {
-            if let Ok(Ok(reply)) = tokio::time::timeout(
+        if let Some(id) = pending_registration
+            && let Ok(Ok(reply)) = tokio::time::timeout(
                 Duration::from_millis(500),
                 session.wait_for_id(id, "Page.addScriptToEvaluateOnNewDocument".to_string()),
             )
             .await
-            {
-                if let Some(identifier) =
+                && let Some(identifier) =
                     reply.pointer("/result/identifier").and_then(Value::as_str)
                 {
                     registered_scripts.push(identifier.to_string());
                 }
-            }
-        }
         session.remove_registered_scripts(&registered_scripts).await;
         if binding_added {
             let _ = session
@@ -1016,8 +1013,8 @@ where
     <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut errors = Vec::new();
-    if let Some(id) = state.breakpoint_id.as_deref() {
-        if let Err(error) = session
+    if let Some(id) = state.breakpoint_id.as_deref()
+        && let Err(error) = session
             .send_command_with_timeout(
                 next_message_id(),
                 "Debugger.removeBreakpoint",
@@ -1028,7 +1025,6 @@ where
         {
             errors.push(format!("{error:#}"));
         }
-    }
     if session.current_pause_is_owned(state.breakpoint_id.as_deref()) {
         let resume_epoch = session.pause_epoch;
         if let Err(error) = session
@@ -1826,7 +1822,7 @@ mod native_quota_lifecycle_tests {
         ));
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = [0; 2048];
-        stream.read(&mut request).await.unwrap();
+        assert!(stream.read(&mut request).await.unwrap() > 0);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
             .await

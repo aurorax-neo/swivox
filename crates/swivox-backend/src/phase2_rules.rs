@@ -647,7 +647,7 @@ mod tests {
             relay_profile_bound_accounts: HashMap::new(),
         };
 
-        let mode = resolve_official_account_mode(Some(&snap), &[profile.clone()], "deepseek");
+        let mode = resolve_official_account_mode(Some(&snap), std::slice::from_ref(&profile), "deepseek");
         assert_eq!(
             mode,
             OfficialAccountMode::Mixed {

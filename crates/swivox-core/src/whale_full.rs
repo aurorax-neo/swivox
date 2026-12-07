@@ -694,11 +694,10 @@ fn settings_operation(
                 merge(&mut config, &stored);
                 if writing {
                     for key in ["scale", "vol", "turnCostCloseMs", "scrollGapPx"] {
-                        if let Some(v) = body.get(key) {
-                            if !v.is_number() || !v.as_f64().is_some_and(f64::is_finite) {
+                        if let Some(v) = body.get(key)
+                            && (!v.is_number() || !v.as_f64().is_some_and(f64::is_finite)) {
                                 return Err(error("尺寸、音量与时间必须是有限数字"));
                             }
-                        }
                     }
                     let keys = [
                         "scale",
@@ -1322,15 +1321,14 @@ async fn model_observation(
     let _guard = gate.lock().await;
     let previous = FETCH_CACHE.lock().await.get(&cache_key).cloned();
     let current_day = crate::whale::local_day().ok();
-    if !force {
-        if let Some((at, value)) = &previous {
+    if !force
+        && let Some((at, value)) = &previous {
             let day_matches =
                 !has_balance || value["accounting"]["day"].as_str() == current_day.as_deref();
             if at.elapsed() < Duration::from_secs(25) && day_matches {
                 return value.clone();
             }
         }
-    }
     let mut out = json!({"accountId":account,"hasKey":!key.is_empty()&&!profile.uses_no_auth(),"baseUrl":crate::relay_config::relay_profile_base_url(&profile),
         "balanceDesc":balance,"hasBalanceApi":has_balance,"balanceMode":if has_balance {"api"} else {"events"},"planSupport":has_quota,"balance":null,"error":null,"stale":false,"canAdjustBalance":has_balance,"apiNote":tpl["apiNote"]});
     out["probeUrl"] = tpl["probeUrl"].clone();
@@ -1415,8 +1413,8 @@ async fn model_observation(
             }
             Err(err) => {
                 out["error"] = json!(err.to_string());
-                if let Some((_, value)) = &previous {
-                    if value["balance"].is_number() {
+                if let Some((_, value)) = &previous
+                    && value["balance"].is_number() {
                         for k in ["balance", "bonusBalance", "rechargeBalance"] {
                             out[k] = value[k].clone();
                         }
@@ -1433,7 +1431,6 @@ async fn model_observation(
                         }
                         out["stale"] = json!(true);
                     }
-                }
             }
         }
     }
@@ -1452,15 +1449,14 @@ async fn model_observation(
         };
     }
     let mut cache = FETCH_CACHE.lock().await;
-    if cache.len() >= 128 && !cache.contains_key(&cache_key) {
-        if let Some(first) = cache
+    if cache.len() >= 128 && !cache.contains_key(&cache_key)
+        && let Some(first) = cache
             .iter()
             .min_by_key(|(_, v)| v.0)
             .map(|(k, _)| k.clone())
         {
             cache.remove(&first);
         }
-    }
     cache.insert(cache_key, (Instant::now(), out.clone()));
     out
 }
@@ -1582,12 +1578,10 @@ fn today_estimate(model: &Value, history: &Value) -> Option<(f64, bool)> {
         if let Some(cost) = row["estimatedCosts"]
             .as_array()
             .and_then(|xs| xs.iter().find(|v| v["currency"] == "CNY"))
-        {
-            if let Some(value) = number(&cost["amount"]) {
+            && let Some(value) = number(&cost["amount"]) {
                 amount += value;
                 priced = true;
             }
-        }
     }
     priced.then_some((amount, partial))
 }
@@ -1618,7 +1612,7 @@ fn model_usage_patch(
         for key in ["total", "used", "baseAt"] {
             if !patched["quota"][key].is_null()
                 && !number(&patched["quota"][key])
-                    .is_some_and(|v| v >= 0.0 && v <= 9_007_199_254_740_991.0)
+                    .is_some_and(|v| (0.0..=9_007_199_254_740_991.0).contains(&v))
             {
                 return Err(error("额度总量、已用与基准须为非负有限数"));
             }
@@ -1808,21 +1802,19 @@ fn save_model(settings: &BackendSettings, path: &Path, input: &Value) -> anyhow:
         // 仅保存动作可以批准模板的固定端点。当前供应商自动探测不会批准新域。
         let mut approved = Vec::new();
         for desc in [&tpl["balance"], &tpl["balance"]["usage"], &tpl["quota"]] {
-            if let Ok(url) = reqwest::Url::parse(string(desc, "url")) {
-                if url.scheme() == "https" {
+            if let Ok(url) = reqwest::Url::parse(string(desc, "url"))
+                && url.scheme() == "https" {
                     approved.push(json!(url.origin().ascii_serialization()));
                 }
-            }
         }
         if let Ok(url) = reqwest::Url::parse(
             string(&tpl, "probeUrl")
                 .replace("{key}", "placeholder")
                 .as_str(),
-        ) {
-            if url.scheme() == "https" {
+        )
+            && url.scheme() == "https" {
                 approved.push(json!(url.origin().ascii_serialization()));
             }
-        }
         if model["allowCustomHost"] == true {
             for desc in [
                 &model["balance"],
@@ -1830,11 +1822,10 @@ fn save_model(settings: &BackendSettings, path: &Path, input: &Value) -> anyhow:
                 &model["quotaDesc"],
                 &model["quota"],
             ] {
-                if let Ok(url) = reqwest::Url::parse(string(desc, "url")) {
-                    if url.scheme() == "https" {
+                if let Ok(url) = reqwest::Url::parse(string(desc, "url"))
+                    && url.scheme() == "https" {
                         approved.push(json!(url.origin().ascii_serialization()));
                     }
-                }
             }
         }
         approved.sort_by_key(Value::to_string);
@@ -2069,9 +2060,7 @@ fn peak_info(model: &Value, seconds: i64) -> anyhow::Result<Value> {
         })?;
     let is_peak = |time: i64| -> rusqlite::Result<bool> {
         let (day,dow,hour):(String,i64,i64)=connection.query_row("SELECT date(?1,'unixepoch','+8 hours'),CAST(strftime('%w',?1,'unixepoch','+8 hours') AS INTEGER),CAST(strftime('%H',?1,'unixepoch','+8 hours') AS INTEGER)",[time],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        Ok((!built_in || time >= weekend_effective)
-            .then(|| weekdays.contains(&dow))
-            .unwrap_or(true)
+        Ok((if !built_in || time >= weekend_effective { weekdays.contains(&dow) } else { true })
             && !((!built_in || time >= holiday_effective) && holidays.iter().any(|v| v == &day))
             && windows
                 .iter()
@@ -2386,9 +2375,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     fn enabled_settings() -> BackendSettings {
-        let mut settings = BackendSettings::default();
-        settings.codex_app_whale_widget_enabled = true;
-        settings
+        BackendSettings {
+            codex_app_whale_widget_enabled: true,
+            ..BackendSettings::default()
+        }
     }
     #[tokio::test]
     async fn disabled_api_has_no_io_and_unknown_routes_are_closed() {

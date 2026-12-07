@@ -132,7 +132,7 @@ pub fn group_local_sessions(
     now_ms: i64,
 ) -> Vec<SessionGroup> {
     let mut sorted = sessions.to_vec();
-    sorted.sort_by(|a, b| b.updated_at_ms.unwrap_or(0).cmp(&a.updated_at_ms.unwrap_or(0)));
+    sorted.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms.unwrap_or(0)));
 
     let today_start = now_ms - now_ms.rem_euclid(DAY_MS);
     let yesterday_start = today_start - DAY_MS;

@@ -172,14 +172,12 @@ pub fn default_install_root() -> Option<PathBuf> {
         {
             return Some(sys_apps);
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = macos_applications_dir_from_exe(&exe) {
-                if is_macos_applications_dir(&dir) {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = macos_applications_dir_from_exe(&exe)
+                && is_macos_applications_dir(&dir) {
                     return Some(dir);
                 }
-            }
-        }
-        return Some(sys_apps);
+        Some(sys_apps)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]

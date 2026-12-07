@@ -934,7 +934,7 @@ fn route_wildcard_matches_standard_glob_semantics() {
             models.iter().filter_map(|model| {
                 let actual = match_route_pattern(pattern, model);
                 let expected = glob_reference(pattern, model);
-                (actual != expected).then(|| (*pattern, *model, expected, actual))
+                (actual != expected).then_some((*pattern, *model, expected, actual))
             })
         })
         .collect::<Vec<_>>();

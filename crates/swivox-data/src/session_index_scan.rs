@@ -186,8 +186,7 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                     p["item"]["type"].as_str(),
                     Some("UserMessage" | "userMessage")
                 )
-            {
-                if let Some(turn) = p["turn_id"].as_str().or(current_turn.as_deref()) {
+                && let Some(turn) = p["turn_id"].as_str().or(current_turn.as_deref()) {
                     if let (Some(id), Some(ordinal)) = (
                         p["item"]["id"].as_str().filter(|id| !id.is_empty()),
                         row["ordinal"].as_i64().filter(|ordinal| *ordinal >= 0),
@@ -216,7 +215,6 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                         invalid_first_user_evidence.insert(turn.to_owned());
                     }
                 }
-            }
             match p["type"].as_str() {
                 Some("task_started") => {
                     if let Some((interrupted, _, _)) = active_boundary.take() {
@@ -244,8 +242,8 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                             active_boundary = Some((turn.clone(), ordinal, time));
                         }
                     }
-                    if let Some(previous) = last_started_turn.take() {
-                        if started.is_none_or(|id| id != &previous) {
+                    if let Some(previous) = last_started_turn.take()
+                        && started.is_none_or(|id| id != &previous) {
                             // 只接受紧接的真实开始边界；缺失信息不得跳到更晚的轮次补猜。
                             let following = started.and_then(|id| {
                                 row["ordinal"]
@@ -255,13 +253,11 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                             });
                             following_turns.entry(previous).or_insert(following);
                         }
-                    }
                     last_started_turn = started.cloned();
-                    if let Some((_, _, _, turn)) = goal.as_mut() {
-                        if turn.is_none() {
+                    if let Some((_, _, _, turn)) = goal.as_mut()
+                        && turn.is_none() {
                             *turn = current_turn.clone();
                         }
-                    }
                 }
                 Some(kind @ ("task_complete" | "task_failed" | "turn_aborted")) => {
                     let terminal_turn = p["turn_id"].as_str().or(current_turn.as_deref());
@@ -341,8 +337,8 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                 }
                 Some("user_message") => {
                     let turn = p["turn_id"].as_str().or(current_turn.as_deref());
-                    if let (Some(turn), Some(text)) = (turn, p["message"].as_str()) {
-                        if ordinary(text)
+                    if let (Some(turn), Some(text)) = (turn, p["message"].as_str())
+                        && ordinary(text)
                             && (current_turn.as_deref() == Some(turn)
                                 || (current_turn.is_none() && !ended_turns.contains(turn)))
                         {
@@ -351,7 +347,6 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                                 .or_default()
                                 .push(stream_position);
                         }
-                    }
                 }
                 Some("item_completed")
                     if p["thread_id"].as_str() == Some(thread)
@@ -362,23 +357,19 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                 {
                     if let (Some(turn), Some(text)) =
                         (p["turn_id"].as_str(), text_content(&p["item"]["content"]))
-                    {
-                        if ordinary(&text) {
+                        && ordinary(&text) {
                             if ended_turns.contains(turn) {
                                 invalid_boundaries.insert(turn.to_owned());
                                 invalid_first_user_evidence.insert(turn.to_owned());
                             } else if let (Some(id), Some(ordinal)) =
                                 (p["item"]["id"].as_str(), row["ordinal"].as_i64())
-                            {
-                                if !id.is_empty() && ordinal >= 0 {
+                                && !id.is_empty() && ordinal >= 0 {
                                     projections
                                         .entry((turn.to_owned(), text.clone()))
                                         .or_default()
                                         .push((id.to_owned(), ordinal));
                                 }
-                            }
                         }
-                    }
                 }
                 _ => {}
             }
@@ -402,8 +393,8 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                 .iter()
                 .any(|part| !matches!(part["type"].as_str(), Some("text" | "input_text" | "Text")))
         });
-        if ordinary(&visible_text) || has_attachment {
-            if let Some(turn) = meta["turn_id"].as_str().or(current_turn.as_deref()) {
+        if (ordinary(&visible_text) || has_attachment)
+            && let Some(turn) = meta["turn_id"].as_str().or(current_turn.as_deref()) {
                 if ended_turns.contains(turn) {
                     invalid_boundaries.insert(turn.to_owned());
                     invalid_first_user_evidence.insert(turn.to_owned());
@@ -423,7 +414,6 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                     invalid_first_user_evidence.insert(turn.to_owned());
                 }
             }
-        }
         let (Some(turn), Some(ordinal), Some(text)) = (
             meta["turn_id"].as_str(),
             row["ordinal"].as_i64(),
@@ -434,8 +424,8 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
         if ordinal < 0 {
             continue;
         }
-        if let Some((objective, created, goal_key, Some(goal_turn))) = &goal {
-            if turn == goal_turn
+        if let Some((objective, created, goal_key, Some(goal_turn))) = &goal
+            && turn == goal_turn
                 && text.starts_with("<codex_internal_context")
                 && (text.contains(&format!("<objective>\n{objective}\n</objective>"))
                     || text.contains(&format!("<objective>\r\n{objective}\r\n</objective>")))
@@ -460,7 +450,6 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                 goal = None;
                 continue;
             }
-        }
         if !ordinary(&text) {
             continue;
         }

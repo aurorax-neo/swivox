@@ -332,7 +332,7 @@ impl SQLiteStorageAdapter {
         db: &Connection,
         limit: usize,
     ) -> anyhow::Result<Vec<LocalSession>> {
-        let columns = table_columns(&db, "threads")?
+        let columns = table_columns(db, "threads")?
             .into_iter()
             .collect::<HashSet<_>>();
         let title = optional_column_expression(&columns, "title", "''");
@@ -630,11 +630,10 @@ impl SQLiteStorageAdapter {
                 if let Some(path) = allowed(Path::new(&path)) {
                     return Some(path);
                 }
-                if let Some(alternative) = wsl_path_alternative(&path) {
-                    if let Some(path) = allowed(Path::new(&alternative)) {
+                if let Some(alternative) = wsl_path_alternative(&path)
+                    && let Some(path) = allowed(Path::new(&alternative)) {
                         return Some(path);
                     }
-                }
             }
         }
         // API 模式可能没有 threads 行。只遍历标准目录，限制深度及条目数，不跟随符号链接。
@@ -819,13 +818,11 @@ impl SQLiteStorageAdapter {
             .map(|path| format!("{path}: 读取失败，未删除"))
             .collect::<Vec<_>>();
         for file in file_backups {
-            if let Some(path) = file.get("path").and_then(Value::as_str) {
-                if let Err(err) = fs::remove_file(path) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
+            if let Some(path) = file.get("path").and_then(Value::as_str)
+                && let Err(err) = fs::remove_file(path)
+                    && err.kind() != std::io::ErrorKind::NotFound {
                         file_errors.push(format!("{path}: {err}"));
                     }
-                }
-            }
         }
         let session_index_note = self
             .codex_home
@@ -1313,17 +1310,15 @@ fn restore_backups(
                 .filter_map(Value::as_str)
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
-            if !lines.is_empty() {
-                if let Some(home) = codex_home {
+            if !lines.is_empty()
+                && let Some(home) = codex_home {
                     let _ = crate::provider_sync::restore_session_index_entries(home, &lines);
                 }
-            }
         }
-        if let Some(sidebar) = tables.get("__sidebar") {
-            if let Some(home) = codex_home {
+        if let Some(sidebar) = tables.get("__sidebar")
+            && let Some(home) = codex_home {
                 let _ = crate::provider_sync::restore_thread_sidebar_references(home, sidebar)?;
             }
-        }
     }
     Ok(())
 }

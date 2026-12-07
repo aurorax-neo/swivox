@@ -561,7 +561,7 @@ mod tests {
         let legacy_logs = home.join("logs_2.sqlite");
         let legacy_session = home.join("state_5.sqlite");
         std::fs::create_dir_all(&home).expect("create home");
-        std::fs::create_dir_all(&sqlite_home.join("sqlite")).expect("create override sqlite dir");
+        std::fs::create_dir_all(sqlite_home.join("sqlite")).expect("create override sqlite dir");
 
         let thread_reference_db = sqlite_home.join("sqlite").join("threads-reference.db");
         let connection =

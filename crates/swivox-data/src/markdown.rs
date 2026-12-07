@@ -147,13 +147,12 @@ fn lookup_thread_record(
         return match row {
             Ok(mut row) => {
                 let recorded_is_file = row.rollout_path.as_deref().is_some_and(Path::is_file);
-                if !recorded_is_file {
-                    if let Some(found) =
+                if !recorded_is_file
+                    && let Some(found) =
                         discover_rollout_path(db_path, thread_id, RolloutScan::FileNameOnly)?
                     {
                         row.rollout_path = Some(found);
                     }
-                }
                 Ok(ThreadLookup::Found(row))
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -182,7 +181,7 @@ fn lookup_thread_record(
         let row = db.query_row(
             &sql,
             [thread_id],
-            |row| Ok(row.get::<_, Option<String>>(0)?),
+            |row| row.get::<_, Option<String>>(0),
         );
         return match row {
             Ok(title) => Ok(ThreadLookup::Found(ThreadRecord {
@@ -253,11 +252,10 @@ fn codex_home_candidates(db_path: &Path) -> Vec<PathBuf> {
             homes.push(ancestor.to_path_buf());
         }
     }
-    if homes.is_empty() {
-        if let Some(parent) = db_path.parent().and_then(Path::parent) {
+    if homes.is_empty()
+        && let Some(parent) = db_path.parent().and_then(Path::parent) {
             homes.push(parent.to_path_buf());
         }
-    }
     homes
 }
 

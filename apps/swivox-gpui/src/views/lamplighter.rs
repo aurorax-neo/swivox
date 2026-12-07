@@ -1104,12 +1104,11 @@ impl Render for LamplighterView {
             )
         };
 
-        if !self.hydrated {
-            if let Some(ref sp) = snap {
+        if !self.hydrated
+            && let Some(ref sp) = snap {
                 self.hydrate_inputs(sp.config.clone(), &client_id, window, cx);
                 self.last_client_id = client_id.clone();
             }
-        }
 
         if self.last_client_id != client_id {
             self.last_client_id = client_id.clone();

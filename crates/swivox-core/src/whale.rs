@@ -154,24 +154,22 @@ where
         Err(_) => return with_provider(unavailable("无法确定本地日期")),
     };
     let mut cache = CACHE.lock().await;
-    if let Some(entry) = cache.get(&cache_key) {
-        if entry.checked_at.elapsed() < CACHE_TTL && entry.day == day {
+    if let Some(entry) = cache.get(&cache_key)
+        && entry.checked_at.elapsed() < CACHE_TTL && entry.day == day {
             return with_provider(entry.value.clone());
         }
-    }
     let fetched = fetch(key, request).await;
     let now = now_ms();
     // 网络等待可能跨越午夜，按实际收到样本时的本地日期落账。
     let day = local_day().unwrap_or(day);
     let previous = cache.get(&cache_key).and_then(|entry| {
         entry.last_success.clone().map(|mut value| {
-            if entry.day != day {
-                if let Some(balances) = value["balances"].as_array_mut() {
+            if entry.day != day
+                && let Some(balances) = value["balances"].as_array_mut() {
                     for balance in balances {
                         balance["observedToday"] = json!(0);
                     }
                 }
-            }
             value
         })
     });
@@ -203,15 +201,14 @@ where
             (value, previous)
         }
     };
-    if cache.len() >= 64 && !cache.contains_key(&cache_key) {
-        if let Some(oldest) = cache
+    if cache.len() >= 64 && !cache.contains_key(&cache_key)
+        && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, entry)| entry.checked_at)
             .map(|(key, _)| key.clone())
         {
             cache.remove(&oldest);
         }
-    }
     cache.insert(
         cache_key,
         CacheEntry {

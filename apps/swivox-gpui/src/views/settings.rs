@@ -12,6 +12,16 @@ use crate::store::AppStore;
 use crate::views::panel_card;
 use crate::widgets::{AppBadge, AppButton};
 
+struct ProxyAssignmentRow<'a> {
+    slot: &'static str,
+    title: String,
+    subtitle: String,
+    current_selection: &'a str,
+    effective_desc: &'a str,
+    allow_follow_app: bool,
+    nodes: &'a [ProxyNodeEntry],
+}
+
 pub struct SettingsView {
     store: Entity<AppStore>,
     node_name_input: Entity<InputState>,
@@ -37,17 +47,16 @@ impl SettingsView {
         }
     }
 
-    fn render_proxy_assignment_row(
-        &self,
-        cx: &App,
-        slot: &'static str,
-        title: String,
-        subtitle: String,
-        current_selection: &str,
-        effective_desc: &str,
-        allow_follow_app: bool,
-        nodes: &[ProxyNodeEntry],
-    ) -> Div {
+    fn render_proxy_assignment_row(&self, cx: &App, row: ProxyAssignmentRow<'_>) -> Div {
+        let ProxyAssignmentRow {
+            slot,
+            title,
+            subtitle,
+            current_selection,
+            effective_desc,
+            allow_follow_app,
+            nodes,
+        } = row;
         let mut choices: Vec<(String, String)> = vec![("system".to_string(), t("跟随系统代理"))];
         if allow_follow_app {
             choices.push(("app".to_string(), t("跟随本程序")));
@@ -687,13 +696,15 @@ impl Render for SettingsView {
                     )
                     .child(self.render_proxy_assignment_row(
                         cx,
-                        "app_self",
-                        t("Swivox 本程序自身代理"),
-                        t("用于插件市场、脚本市场、models.dev 目录更新、Bark / Webhook 推送与软件更新检查"),
-                        &px_snap.config.app_self_proxy,
-                        &px_snap.effective_app_self,
-                        false,
-                        &nodes,
+                        ProxyAssignmentRow {
+                            slot: "app_self",
+                            title: t("Swivox 本程序自身代理"),
+                            subtitle: t("用于插件市场、脚本市场、models.dev 目录更新、Bark / Webhook 推送与软件更新检查"),
+                            current_selection: &px_snap.config.app_self_proxy,
+                            effective_desc: &px_snap.effective_app_self,
+                            allow_follow_app: false,
+                            nodes: &nodes,
+                        },
                     )),
             ))
             // 4. 全局默认设置重置

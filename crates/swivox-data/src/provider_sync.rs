@@ -79,8 +79,7 @@ impl ProviderSyncLifecycleGuard {
     /// A mismatched owner is an ABA conflict and must block the successor instead of deleting it.
     pub fn release(mut self) -> std::io::Result<()> {
         if !release_owned_lock(&self.lock_dir, &self.lock_id)? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "provider-sync lock ownership changed before release",
             ));
         }
@@ -1818,9 +1817,7 @@ fn read_current_provider(path: &Path) -> String {
     };
     let provider = root_toml_string_value(&text, "model_provider").unwrap_or_default();
     let provider = provider.trim();
-    is_valid_explicit_provider_id(provider)
-        .then(|| provider.to_string())
-        .unwrap_or_default()
+    if is_valid_explicit_provider_id(provider) { provider.to_string() } else { Default::default() }
 }
 
 fn resolve_provider_sync_target_snapshot(
@@ -1830,11 +1827,10 @@ fn resolve_provider_sync_target_snapshot(
     let explicit_target_provider = explicit_target_provider
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
-    if let Some(trimmed) = explicit_target_provider {
-        if !is_valid_explicit_provider_id(trimmed) {
+    if let Some(trimmed) = explicit_target_provider
+        && !is_valid_explicit_provider_id(trimmed) {
             return Err("Invalid provider sync target identity".to_string());
         }
-    }
 
     let live_config = load_live_provider_config(config_path)?;
     let target_provider = match explicit_target_provider {
@@ -2045,6 +2041,7 @@ fn acquire_lock_inner(path: &Path, log_busy: bool) -> std::io::Result<ProviderSy
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(lifecycle_path)?;
     if let Err(error) = lock_file.try_lock_exclusive() {
         let error = normalize_lock_contention_error(error);
@@ -2396,11 +2393,10 @@ fn scan_bulk_session_rewrites_with_parser(
             {
                 // Keep the existing SQLite subagent exclusion behavior.
             } else {
-                if has_user_event {
-                    if let Some(thread_id) = &thread_id {
+                if has_user_event
+                    && let Some(thread_id) = &thread_id {
                         scan.thread_ids_with_user_events.insert(thread_id.clone());
                     }
-                }
                 if let (Some(thread_id), Some(cwd)) = (thread_id.as_ref(), cwd) {
                     scan.cwd_by_thread_id.insert(thread_id.clone(), cwd);
                 }
@@ -2440,7 +2436,7 @@ fn report_scan_progress(
 ) {
     if scanned_rollout_files == 1
         || scanned_rollout_files == total_rollout_files
-        || scanned_rollout_files % PROVIDER_SYNC_PROGRESS_INTERVAL == 0
+        || scanned_rollout_files.is_multiple_of(PROVIDER_SYNC_PROGRESS_INTERVAL)
     {
         report_provider_sync_progress(
             report_progress,
@@ -2462,7 +2458,6 @@ fn remote_control_rollout_for_thread(
 ) -> anyhow::Result<RemoteControlRolloutLookup> {
     let mut archived_seen = false;
     let mut unsupported_seen = false;
-    let mut candidate_seen = false;
 
     for path in paths {
         if !path.exists() {
@@ -2501,7 +2496,6 @@ fn remote_control_rollout_for_thread(
         })?;
         for row in rows {
             let (provider, archived, rollout_path) = row?;
-            candidate_seen = true;
             if archived != 0 {
                 archived_seen = true;
                 continue;
@@ -2537,8 +2531,6 @@ fn remote_control_rollout_for_thread(
         Ok(RemoteControlRolloutLookup::Archived)
     } else if unsupported_seen {
         Ok(RemoteControlRolloutLookup::UnsupportedProvider)
-    } else if candidate_seen {
-        Ok(RemoteControlRolloutLookup::Missing)
     } else {
         Ok(RemoteControlRolloutLookup::Missing)
     }
@@ -2707,9 +2699,9 @@ fn rewrite_rollout_session_meta_providers_for_threads(
     for segment in text.split_inclusive('\n') {
         let (line, line_ending) = split_line_ending(segment);
         let mut next_line = line.to_string();
-        if !line.trim().is_empty() {
-            if let Ok(mut record) = serde_json::from_str::<Value>(line) {
-                if record.get("type").and_then(Value::as_str) == Some("session_meta") {
+        if !line.trim().is_empty()
+            && let Ok(mut record) = serde_json::from_str::<Value>(line)
+                && record.get("type").and_then(Value::as_str) == Some("session_meta") {
                     let Some(payload) = record.get_mut("payload").and_then(Value::as_object_mut)
                     else {
                         rewrite.next_text.push_str(&next_line);
@@ -2734,8 +2726,6 @@ fn rewrite_rollout_session_meta_providers_for_threads(
                         rewrite.rewrite_needed = true;
                     }
                 }
-            }
-        }
         rewrite.next_text.push_str(&next_line);
         rewrite.next_text.push_str(line_ending);
     }
@@ -3016,7 +3006,8 @@ pub fn apply_session_index_cleanup(
         .unwrap_or_else(default_codex_home_dir);
     let lock_dir = home.join("tmp/provider-sync.lock");
     let _lock_guard = acquire_lock(&lock_dir).map_err(|error| cleanup_apply_error(error, None))?;
-    let result = (|| {
+    
+    (|| {
         let sqlite_paths =
             swivox_core::codex_sqlite::codex_thread_reference_db_paths_from_home(&home);
         let live_thread_ids = collect_live_thread_ids(&home, &sqlite_paths)
@@ -3097,8 +3088,7 @@ pub fn apply_session_index_cleanup(
             pruned_entries: streamed_removed_entries.unwrap_or(0),
             backup_dir: Some(backup_dir),
         })
-    })();
-    result
+    })()
 }
 
 /// Return the `session_index.jsonl` lines (without trailing newline) that
@@ -3908,8 +3898,8 @@ fn to_desktop_workspace_path(value: &str) -> Option<String> {
     if lower.starts_with(r"\\?\unc\") {
         return Some(format!(r"\\{}", stripped[8..].replace('/', r"\")));
     }
-    if stripped.starts_with(r"\\?\") {
-        return Some(stripped[4..].replace('\\', "/"));
+    if let Some(rest) = stripped.strip_prefix(r"\\?\") {
+        return Some(rest.replace('\\', "/"));
     }
     Some(stripped.to_string())
 }
@@ -4168,7 +4158,7 @@ fn report_bulk_rewrite_progress(
 ) {
     if completed_rewrite_files == 1
         || completed_rewrite_files == planned_rewrite_files
-        || completed_rewrite_files % PROVIDER_SYNC_PROGRESS_INTERVAL == 0
+        || completed_rewrite_files.is_multiple_of(PROVIDER_SYNC_PROGRESS_INTERVAL)
     {
         report_provider_sync_progress(
             report_progress,
@@ -7431,7 +7421,7 @@ mod deleted_thread_tombstone_tests {
             second.message
         );
         assert!(
-            collect_rebuildable_canonical_threads(&home, &[state_db.clone()], "custom")
+            collect_rebuildable_canonical_threads(&home, std::slice::from_ref(&state_db), "custom")
                 .unwrap()
                 .iter()
                 .all(|thread| thread.id != thread_id),

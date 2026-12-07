@@ -141,8 +141,8 @@ fn account_id_from_tokens(tokens: &Value) -> String {
         if token.is_empty() {
             continue;
         }
-        if let Some(claims) = jwt_claims(&token) {
-            if let Some(id) = claims
+        if let Some(claims) = jwt_claims(&token)
+            && let Some(id) = claims
                 .get("https://api.openai.com/auth")
                 .and_then(|auth| auth.get("chatgpt_account_id"))
                 .and_then(Value::as_str)
@@ -151,7 +151,6 @@ fn account_id_from_tokens(tokens: &Value) -> String {
             {
                 return id.to_string();
             }
-        }
     }
     String::new()
 }
@@ -197,10 +196,6 @@ fn now_ms() -> i64 {
 }
 
 /// 读取 live auth.json 里同一账号的登录凭据（仅 chatgpt 登录态）。
-pub fn live_chatgpt_login() -> Option<OfficialLogin> {
-    live_chatgpt_login_from(&crate::codex_home::default_codex_home_dir())
-}
-
 fn live_chatgpt_login_from(home: &Path) -> Option<OfficialLogin> {
     let contents = std::fs::read_to_string(home.join("auth.json")).ok()?;
     let value: Value = serde_json::from_str(&contents).ok()?;
@@ -613,9 +608,9 @@ async fn refresh_codex_tokens(
     let account_id = value
         .get("id_token")
         .and_then(Value::as_str)
-        .and_then(|token| {
+        .map(|token| {
             let tokens = serde_json::json!({ "id_token": token });
-            Some(account_id_from_tokens(&tokens))
+            account_id_from_tokens(&tokens)
         })
         .unwrap_or_default();
     Ok(RefreshedTokens {
@@ -847,8 +842,10 @@ mod tests {
             "tokens": { "access_token": expired, "refresh_token": "old-refresh", "account_id": "acct-1" }
         })
         .to_string());
-        let mut settings = crate::settings::BackendSettings::default();
-        settings.relay_profiles = vec![profile.clone()];
+        let settings = crate::settings::BackendSettings {
+            relay_profiles: vec![profile.clone()],
+            ..crate::settings::BackendSettings::default()
+        };
         store.save(&settings).unwrap();
 
         let credential = resolve_official_credential_with(

@@ -36,8 +36,10 @@ fn activity_overlay_right_layout_is_opt_in_and_persisted() {
 fn whale_widget_partial_updates_preserve_other_settings_and_ignore_invalid_patches() {
     let temp = tempfile::tempdir().unwrap();
     let store = SettingsStore::new(temp.path().join("settings.json"));
-    let mut settings = BackendSettings::default();
-    settings.codex_app_thread_id_badge = true;
+    let mut settings = BackendSettings {
+        codex_app_thread_id_badge: true,
+        ..BackendSettings::default()
+    };
     settings.relay_profiles[0].name = "原供应商".to_string();
     store.save(&settings).unwrap();
     let enabled = store

@@ -26,11 +26,6 @@ pub struct ProviderImportResult {
     pub profile_name: String,
 }
 
-pub fn import_provider_from_url(url: &str) -> anyhow::Result<ProviderImportResult> {
-    let request = request_from_url(url)?;
-    import_provider(request)
-}
-
 pub fn save_pending_provider_import_from_url(url: &str) -> anyhow::Result<ProviderImportRequest> {
     let request = request_from_url(url)?;
     save_pending_provider_import(&request)?;
@@ -302,13 +297,12 @@ fn percent_decode(value: &str) -> String {
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+        if bytes[index] == b'%' && index + 2 < bytes.len()
+            && let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
                 output.push(hex);
                 index += 3;
                 continue;
             }
-        }
         output.push(bytes[index]);
         index += 1;
     }

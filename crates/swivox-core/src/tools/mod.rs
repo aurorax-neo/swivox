@@ -9,17 +9,14 @@ use crate::settings::{
 
 /// 工具标识。`Unknown` 兜底任何本版本不认识的值，保证前向兼容。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default)]
 pub enum ToolId {
+    #[default]
     Codex,
     Antigravity,
     Unknown(String),
 }
 
-impl Default for ToolId {
-    fn default() -> Self {
-        Self::Codex
-    }
-}
 
 impl ToolId {
     pub fn as_str(&self) -> &str {
@@ -223,8 +220,10 @@ mod tests {
 
     #[test]
     fn sync_mirrors_flat_fields_into_codex_shard() {
-        let mut settings = BackendSettings::default();
-        settings.active_relay_id = "relay-x".to_string();
+        let mut settings = BackendSettings {
+            active_relay_id: "relay-x".to_string(),
+            ..BackendSettings::default()
+        };
         settings.relay_profiles[0].name = "测试供应商".to_string();
         settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
 

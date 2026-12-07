@@ -75,10 +75,12 @@ async fn main() -> Result<()> {
         .web_socket_debugger_url
         .as_deref()
         .context("没有页面调试连接")?;
-    let mut settings = BackendSettings::default();
-    settings.relay_profiles_enabled = false;
-    settings.codex_app_model_whitelist_unlock = false;
-    settings.codex_app_plugin_marketplace_unlock = true;
+    let settings = BackendSettings {
+        relay_profiles_enabled: false,
+        codex_app_model_whitelist_unlock: false,
+        codex_app_plugin_marketplace_unlock: true,
+        ..BackendSettings::default()
+    };
     let context = BridgeContext::new(
         Arc::new(SmokeSettings(settings.clone())),
         Arc::new(CoreRuntimeService::new(debug_port, StatusStore::default())),

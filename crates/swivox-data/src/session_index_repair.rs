@@ -345,14 +345,13 @@ fn resolve_owner(
         RolloutOwner::Absent | RolloutOwner::Ambiguous => None,
     };
     let owner = anchored_split_owner(db, path, items, turns)?.or(directory_owner);
-    if let Some(owner) = &owner {
-        if items
+    if let Some(owner) = &owner
+        && items
             .iter()
             .any(|c| turns.get(&c.turn).is_some_and(|ids| !ids.contains(owner)))
         {
             bail!("目录归属与原生轮次身份冲突，未写入");
         }
-    }
     Ok(owner)
 }
 
@@ -395,8 +394,8 @@ impl Drop for RepairLock {
 }
 
 fn recovery_id(c: &Candidate) -> String {
-    if c.goal {
-        if let Some(key) = &c.goal_key {
+    if c.goal
+        && let Some(key) = &c.goal_key {
             return format!(
                 "recovered-goal-{:x}",
                 Sha256::digest(
@@ -405,7 +404,6 @@ fn recovery_id(c: &Candidate) -> String {
                 )
             );
         }
-    }
     format!("recovered-user-{}-{}", c.turn, c.ordinal)
 }
 
@@ -688,15 +686,14 @@ fn inspect(db: &Connection, c: &Candidate) -> anyhow::Result<Action> {
         return Ok(Action::Wait("原生数据库中尚无对应轮次"));
     };
     let mut finished = matches!(status.as_str(), "completed" | "interrupted" | "failed");
-    if !finished && status == "inProgress" {
-        if let Some((next, ordinal)) = &c.following_turn {
+    if !finished && status == "inProgress"
+        && let Some((next, ordinal)) = &c.following_turn {
             // 旧投影状态可能没结束。只有原始日志后继边界与原生后继轮次一致时
             // 才允许补用户消息；不改写原生 status，也不把时间长当作结束证据。
             if next != &c.turn && *ordinal > position {
                 finished = db.query_row("SELECT EXISTS(SELECT 1 FROM thread_turns WHERE thread_id=?1 AND turn_id=?2 AND rollout_ordinal=?3) AND EXISTS(SELECT 1 FROM thread_turns WHERE thread_id=?1 AND turn_id=?4 AND rollout_ordinal=?5)",params![c.thread,next,ordinal,c.turn,c.start_ordinal],|r|r.get(0))?;
             }
         }
-    }
     let mut stmt = db.prepare_cached("SELECT item_id,item_json,rollout_ordinal FROM thread_items WHERE thread_id=?1 AND turn_id=?2 AND item_type='userMessage'")?;
     let rows = stmt
         .query_map(params![c.thread, c.turn], |r| {
@@ -779,13 +776,11 @@ fn inspect(db: &Connection, c: &Candidate) -> anyhow::Result<Action> {
         }
         // 目标有目标事件与内部 objective 双重证据，位置又早于全部用户消息。
         // 补回目标并调整首条指针，完整保留其后的选项回复和 steering。
-        if c.goal && is_original_first(c) && rows.iter().all(|(_, _, n)| *n > position) {
-            if let Some((first_id, _, first_ordinal)) = valid_first {
-                if rows.iter().all(|(_, _, n)| n >= first_ordinal) {
+        if c.goal && is_original_first(c) && rows.iter().all(|(_, _, n)| *n > position)
+            && let Some((first_id, _, first_ordinal)) = valid_first
+                && rows.iter().all(|(_, _, n)| n >= first_ordinal) {
                     return Ok(Action::Prepend(recovery_id(c), first_id.clone()));
                 }
-            }
-        }
         // steering 是同轮次的后续用户消息；只在首条指针有效且顺序明确时补入。
         if c.goal || c.projection.is_none() || !valid_first.is_some_and(|(_, _, n)| *n < position) {
             return Ok(Action::Skip("该轮次用户消息顺序无法可靠确认"));
@@ -862,8 +857,7 @@ fn inspect_with_source(
     if matches!(action, Action::Wait("原生数据库中尚无对应轮次"))
         && verified_source
         && c.first_user_evidence_valid
-    {
-        if let Some(b) = &c.turn_boundary {
+        && let Some(b) = &c.turn_boundary {
             let position = c.projection.as_ref().map_or(c.ordinal, |(_, n)| *n);
             let original_first = if c.goal {
                 b.first_user_response_ordinal.is_none_or(|n| c.ordinal < n)
@@ -888,7 +882,6 @@ fn inspect_with_source(
                 }
             }
         }
-    }
     Ok(action)
 }
 

@@ -33,15 +33,14 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
         return json!({"status":"unavailable","complete":false,"message":"用量索引暂不可用","records":[],"updatedAt":now.timestamp_millis()});
     };
-    if !cache.contains_key(&home) && cache.len() >= MAX_HOMES {
-        if let Some(oldest) = cache
+    if !cache.contains_key(&home) && cache.len() >= MAX_HOMES
+        && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, index)| index.touched)
             .map(|(p, _)| p.clone())
         {
             cache.remove(&oldest);
         }
-    }
     let index = cache.entry(home.clone()).or_insert_with(HistoryIndex::new);
     index.touched = Instant::now();
     index.update(&home);
@@ -562,7 +561,7 @@ impl HistoryIndex {
                 indexed += 1;
             }
             incomplete_records |=
-                file.truncated || file.invalid_usage || file.pending.len() > 0 || file.skipping;
+                file.truncated || file.invalid_usage || !file.pending.is_empty() || file.skipping;
             if effective
                 .iter()
                 .any(|candidate| std::ptr::eq(*candidate, file))
@@ -1185,11 +1184,10 @@ impl FileIndex {
             }
             return row;
         }
-        if self.records.len() >= MAX_RECORDS {
-            if let Some(record) = self.records.pop_front() {
+        if self.records.len() >= MAX_RECORDS
+            && let Some(record) = self.records.pop_front() {
                 self.archive_record(record);
             }
-        }
         let session = self.session.clone().unwrap();
         self.records.push_back(Record {
             id: format!(
@@ -1388,7 +1386,7 @@ mod tests {
         let line = tokens(&now, 150, 60, 30).to_string();
         let split = line.len() / 2;
         let mut append = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        append.write_all(line[..split].as_bytes()).unwrap();
+        append.write_all(&line.as_bytes()[..split]).unwrap();
         let partial = f.query(json!({}));
         assert_eq!(partial["complete"], false);
         assert_eq!(partial["periods"]["all"]["usage"]["totalTokens"], 120);

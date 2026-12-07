@@ -463,13 +463,12 @@ pub fn resolve_account_or_client_proxy_spec(
     if mode.eq_ignore_ascii_case("direct") {
         return Some("direct".to_string());
     }
-    if mode.starts_with("node:") {
-        if let Some(node) = cfg.find_node(mode) {
+    if mode.starts_with("node:")
+        && let Some(node) = cfg.find_node(mode) {
             return Some(node.url.clone());
         }
-    }
-    if mode.eq_ignore_ascii_case("custom") {
-        if let Some(u) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if mode.eq_ignore_ascii_case("custom")
+        && let Some(u) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
             if u.starts_with("node:") {
                 if let Some(node) = cfg.find_node(u) {
                     return Some(node.url.clone());
@@ -478,7 +477,6 @@ pub fn resolve_account_or_client_proxy_spec(
                 return Some(norm);
             }
         }
-    }
     resolve_client_proxy_spec_from(&cfg, client_key)
 }
 

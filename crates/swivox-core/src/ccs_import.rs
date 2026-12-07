@@ -32,10 +32,6 @@ pub fn default_ccs_db_path() -> PathBuf {
         .join(format!("{}-{}.db", "cc", "switch"))
 }
 
-pub fn list_codex_providers_from_default_db() -> anyhow::Result<Vec<CcsProviderImport>> {
-    list_codex_providers_from_db(&default_ccs_db_path())
-}
-
 pub fn resolve_codex_provider_source(
     configured_db_path: &str,
 ) -> anyhow::Result<CcsProviderSource> {
@@ -235,20 +231,17 @@ fn extract_api_key(config: &Value) -> Option<String> {
 }
 
 fn extract_protocol(config: &Value) -> RelayProtocol {
-    if let Some(api_format) = string_at(config, &["api_format", "apiFormat"]) {
-        if is_chat_protocol(&api_format) {
+    if let Some(api_format) = string_at(config, &["api_format", "apiFormat"])
+        && is_chat_protocol(&api_format) {
             return RelayProtocol::ChatCompletions;
         }
-    }
     if let Some(wire_api) = config
         .get("config")
         .and_then(Value::as_str)
         .and_then(extract_toml_wire_api)
-    {
-        if is_chat_protocol(&wire_api) {
+        && is_chat_protocol(&wire_api) {
             return RelayProtocol::ChatCompletions;
         }
-    }
     if extract_base_url(config)
         .map(|value| value.to_ascii_lowercase().ends_with("/chat/completions"))
         .unwrap_or(false)

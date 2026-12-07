@@ -843,51 +843,67 @@ fn generate_stable_account_storage_id(
 
 /// 插入或更新官方账号，保留已有的绑定配置、标签、备注与配额缓存。
 pub fn upsert_official_account(incoming: OfficialAccount, set_active: bool) -> anyhow::Result<OfficialAccount> {
-    let _guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_state_unlocked();
-    let now = now_seconds();
+    let (saved, old_refresh_to_propagate) = {
+        let _guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = load_state_unlocked();
+        let now = now_seconds();
+        let mut old_refresh: Option<String> = None;
 
-    let saved = if let Some(idx) = find_matching_account_index(&state.accounts, &incoming) {
-        let existing = &mut state.accounts[idx];
-        existing.email = incoming.email;
-        if incoming.label.is_some() {
-            existing.label = incoming.label;
+        let saved = if let Some(idx) = find_matching_account_index(&state.accounts, &incoming) {
+            let existing = &mut state.accounts[idx];
+            old_refresh = existing.tokens.refresh_token.clone();
+            existing.email = incoming.email;
+            if incoming.label.is_some() {
+                existing.label = incoming.label;
+            }
+            if incoming.user_id.is_some() {
+                existing.user_id = incoming.user_id;
+            }
+            if incoming.plan_type.is_some() {
+                existing.plan_type = incoming.plan_type;
+            }
+            if incoming.account_id.is_some() {
+                existing.account_id = incoming.account_id;
+            }
+            if incoming.organization_id.is_some() {
+                existing.organization_id = incoming.organization_id;
+            }
+            if incoming.account_name.is_some() {
+                existing.account_name = incoming.account_name;
+            }
+            existing.tokens = incoming.tokens;
+            if incoming.quota.is_some() {
+                existing.quota = incoming.quota;
+            }
+            existing.last_used = now;
+            existing.clone()
+        } else {
+            let mut acct = incoming;
+            if acct.created_at == 0 {
+                acct.created_at = now;
+            }
+            acct.last_used = now;
+            state.accounts.push(acct.clone());
+            acct
+        };
+
+        if set_active || state.active_account_id.is_none() {
+            state.active_account_id = Some(saved.id.clone());
         }
-        if incoming.user_id.is_some() {
-            existing.user_id = incoming.user_id;
-        }
-        if incoming.plan_type.is_some() {
-            existing.plan_type = incoming.plan_type;
-        }
-        if incoming.account_id.is_some() {
-            existing.account_id = incoming.account_id;
-        }
-        if incoming.organization_id.is_some() {
-            existing.organization_id = incoming.organization_id;
-        }
-        if incoming.account_name.is_some() {
-            existing.account_name = incoming.account_name;
-        }
-        existing.tokens = incoming.tokens;
-        if incoming.quota.is_some() {
-            existing.quota = incoming.quota;
-        }
-        existing.last_used = now;
-        existing.clone()
-    } else {
-        let mut acct = incoming;
-        if acct.created_at == 0 {
-            acct.created_at = now;
-        }
-        acct.last_used = now;
-        state.accounts.push(acct.clone());
-        acct
+        save_state_unlocked(&state)?;
+        (saved, old_refresh)
     };
 
-    if set_active || state.active_account_id.is_none() {
-        state.active_account_id = Some(saved.id.clone());
+    // 若是对已有账号重新授权且刷新令牌已更新，同步替换 live auth.json 与同源供应商快照中的旧令牌
+    if let Some(old_rt) = old_refresh_to_propagate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && saved.tokens.refresh_token.as_deref().map(str::trim) != Some(old_rt)
+    {
+        propagate_rotated_tokens(old_rt, &saved.tokens);
     }
-    save_state_unlocked(&state)?;
+
     Ok(saved)
 }
 
@@ -1289,12 +1305,21 @@ pub async fn import_official_accounts_from_input(
 pub fn export_official_accounts_json(account_ids: Option<&[String]>) -> anyhow::Result<String> {
     let state = load_official_accounts_state();
     let list: Vec<&OfficialAccount> = match account_ids {
-        Some(ids) if !ids.is_empty() => state
-            .accounts
-            .iter()
-            .filter(|a| ids.iter().any(|id| id == &a.id))
-            .collect(),
-        _ => state.accounts.iter().collect(),
+        Some(ids) => {
+            if ids.is_empty() {
+                anyhow::bail!("请至少选择一个要导出的官方账号");
+            }
+            let filtered: Vec<&OfficialAccount> = state
+                .accounts
+                .iter()
+                .filter(|a| ids.iter().any(|id| id == &a.id))
+                .collect();
+            if filtered.is_empty() {
+                anyhow::bail!("未找到选中的官方账号");
+            }
+            filtered
+        }
+        None => state.accounts.iter().collect(),
     };
     serde_json::to_string_pretty(&list).context("导出官方账号 JSON 失败")
 }
@@ -1791,6 +1816,7 @@ struct ActiveOAuthSession {
     redirect_uri: String,
     code_verifier: String,
     state_token: String,
+    target_account_id: Option<String>,
     code_rx: std::sync::Arc<tokio::sync::Mutex<Option<oneshot::Receiver<String>>>>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -1813,9 +1839,14 @@ fn generate_pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-fn build_oauth_authorize_url(redirect_uri: &str, code_challenge: &str, state: &str) -> String {
+fn build_oauth_authorize_url(
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    login_hint: Option<&str>,
+) -> String {
     let scope = "openid profile email offline_access";
-    let params = [
+    let mut params: Vec<(&str, &str)> = vec![
         ("response_type", "code"),
         ("client_id", OFFICIAL_OAUTH_CLIENT_ID),
         ("redirect_uri", redirect_uri),
@@ -1827,6 +1858,9 @@ fn build_oauth_authorize_url(redirect_uri: &str, code_challenge: &str, state: &s
         ("state", state),
         ("originator", "codex_cli_rs"),
     ];
+    if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("login_hint", hint));
+    }
     let query = params
         .iter()
         .map(|(k, v)| format!("{}={}", k, urlencoding_encode(v)))
@@ -1841,8 +1875,27 @@ fn urlencoding_encode(input: &str) -> String {
 
 /// 启动本地 OAuth PKCE 登录流程：绑定 127.0.0.1:1455（或备选端口）并返回授权链接。
 pub async fn start_official_oauth_login() -> anyhow::Result<OAuthLoginStartResponse> {
+    start_official_oauth_login_for_account(None).await
+}
+
+/// 启动本地 OAuth PKCE 登录或针对指定已有账号重新授权（自动带 `login_hint` 并在换取令牌时复用该账号专属代理）。
+pub async fn start_official_oauth_login_for_account(
+    target_account_id: Option<&str>,
+) -> anyhow::Result<OAuthLoginStartResponse> {
     // 取消之前未完成的会话
     cancel_official_oauth_login();
+
+    let normalized_target_id = target_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let target_email = normalized_target_id.as_deref().and_then(|tid| {
+        load_official_accounts_state()
+            .accounts
+            .into_iter()
+            .find(|a| a.id == tid)
+            .map(|a| a.email)
+    });
 
     let mut listener_opt = None;
     for candidate_port in [DEFAULT_OAUTH_PORT, FALLBACK_OAUTH_PORT, 0] {
@@ -1859,7 +1912,12 @@ pub async fn start_official_oauth_login() -> anyhow::Result<OAuthLoginStartRespo
     let code_verifier = generate_pkce_verifier();
     let code_challenge = generate_pkce_challenge(&code_verifier);
     let state_token = uuid::Uuid::new_v4().simple().to_string();
-    let auth_url = build_oauth_authorize_url(&redirect_uri, &code_challenge, &state_token);
+    let auth_url = build_oauth_authorize_url(
+        &redirect_uri,
+        &code_challenge,
+        &state_token,
+        target_email.as_deref(),
+    );
 
     let (code_tx, code_rx) = oneshot::channel::<String>();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -1932,6 +1990,7 @@ pub async fn start_official_oauth_login() -> anyhow::Result<OAuthLoginStartRespo
         redirect_uri: redirect_uri.clone(),
         code_verifier,
         state_token,
+        target_account_id: normalized_target_id,
         code_rx: std::sync::Arc::new(tokio::sync::Mutex::new(Some(code_rx))),
         cancel_tx: Some(cancel_tx),
     };
@@ -1953,7 +2012,7 @@ pub async fn wait_for_official_oauth_callback(
     label: Option<String>,
     set_active: bool,
 ) -> anyhow::Result<OfficialAccount> {
-    let (rx_arc, redirect_uri, code_verifier) = {
+    let (rx_arc, redirect_uri, code_verifier, target_account_id) = {
         let guard = oauth_session_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1967,6 +2026,7 @@ pub async fn wait_for_official_oauth_callback(
             session.code_rx.clone(),
             session.redirect_uri.clone(),
             session.code_verifier.clone(),
+            session.target_account_id.clone(),
         )
     };
 
@@ -1982,7 +2042,13 @@ pub async fn wait_for_official_oauth_callback(
         .context("等待浏览器 OAuth 授权回调超时（5 分钟）")?
         .context("OAuth 授权会话已取消")?;
 
-    let tokens = exchange_code_for_official_tokens(&code, &code_verifier, &redirect_uri).await?;
+    let tokens = exchange_code_for_official_tokens(
+        &code,
+        &code_verifier,
+        &redirect_uri,
+        target_account_id.as_deref(),
+    )
+    .await?;
     cancel_official_oauth_login();
 
     let account = build_account_from_tokens(tokens, None, label)?;
@@ -2001,7 +2067,7 @@ pub async fn submit_official_oauth_callback_url(
         anyhow::bail!("回调链接或授权码不能为空");
     }
 
-    let (redirect_uri, code_verifier, expected_state) = {
+    let (redirect_uri, code_verifier, expected_state, target_account_id) = {
         let guard = oauth_session_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2012,6 +2078,7 @@ pub async fn submit_official_oauth_callback_url(
             session.redirect_uri.clone(),
             session.code_verifier.clone(),
             session.state_token.clone(),
+            session.target_account_id.clone(),
         )
     };
 
@@ -2036,7 +2103,13 @@ pub async fn submit_official_oauth_callback_url(
         trimmed.to_string()
     };
 
-    let tokens = exchange_code_for_official_tokens(&code, &code_verifier, &redirect_uri).await?;
+    let tokens = exchange_code_for_official_tokens(
+        &code,
+        &code_verifier,
+        &redirect_uri,
+        target_account_id.as_deref(),
+    )
+    .await?;
     cancel_official_oauth_login();
 
     let account = build_account_from_tokens(tokens, None, label)?;
@@ -2109,8 +2182,18 @@ async fn exchange_code_for_official_tokens(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    target_account_id: Option<&str>,
 ) -> anyhow::Result<OfficialTokens> {
-    let proxy = effective_proxy_for_account(None);
+    let target_account = target_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tid| {
+            load_official_accounts_state()
+                .accounts
+                .into_iter()
+                .find(|a| a.id == tid)
+        });
+    let proxy = effective_proxy_for_account(target_account.as_ref());
     let client = build_http_client_with_optional_proxy(proxy.as_deref(), 30)?;
     let resp = client
         .post(OFFICIAL_OAUTH_TOKEN_URL)
@@ -3095,5 +3178,67 @@ mod tests {
         assert_eq!(auth_val["auth_mode"], "apikey");
         assert_eq!(auth_val["OPENAI_API_KEY"], "sk-test-pure-key");
         assert!(config_text.contains("forced_login_method = \"api\""));
+    }
+
+    #[test]
+    fn oauth_authorize_url_includes_login_hint_only_when_reauthorizing() {
+        let plain = build_oauth_authorize_url("http://localhost:1455/auth/callback", "chal", "st", None);
+        assert!(!plain.contains("login_hint="));
+
+        let hinted = build_oauth_authorize_url(
+            "http://localhost:1455/auth/callback",
+            "chal",
+            "st",
+            Some("user@example.com"),
+        );
+        assert!(hinted.contains("login_hint=user%40example.com"));
+    }
+
+    #[test]
+    fn export_official_accounts_filters_selected_ids_and_rejects_empty_slice() {
+        let temp = tempfile::tempdir().unwrap();
+        let _accounts_scope = ScopedTestAccountsFile::new(temp.path().join("official-accounts.json"));
+        let jwt_a = make_fake_jwt(json!({ "email": "alpha@openai.com" }));
+        let jwt_b = make_fake_jwt(json!({ "email": "beta@openai.com" }));
+        let a = upsert_official_account(
+            build_account_from_tokens(
+                OfficialTokens {
+                    id_token: jwt_a.clone(),
+                    access_token: jwt_a,
+                    refresh_token: Some("rt_a".to_string()),
+                },
+                None,
+                Some("Alpha".to_string()),
+            )
+            .unwrap(),
+            true,
+        )
+        .unwrap();
+        let b = upsert_official_account(
+            build_account_from_tokens(
+                OfficialTokens {
+                    id_token: jwt_b.clone(),
+                    access_token: jwt_b,
+                    refresh_token: Some("rt_b".to_string()),
+                },
+                None,
+                Some("Beta".to_string()),
+            )
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+
+        assert!(export_official_accounts_json(Some(&[])).is_err());
+
+        let only_b = export_official_accounts_json(Some(&[b.id.clone()])).unwrap();
+        let parsed: Vec<OfficialAccount> = serde_json::from_str(&only_b).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].email, "beta@openai.com");
+        assert_ne!(parsed[0].id, a.id);
+
+        let all = export_official_accounts_json(None).unwrap();
+        let parsed_all: Vec<OfficialAccount> = serde_json::from_str(&all).unwrap();
+        assert_eq!(parsed_all.len(), 2);
     }
 }

@@ -6270,6 +6270,8 @@ pub struct CompleteOfficialOAuthRequest {
     pub label: Option<String>,
     #[serde(default = "default_true_bool")]
     pub set_active: bool,
+    #[serde(default)]
+    pub expected_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -6280,6 +6282,8 @@ pub struct SubmitOfficialOAuthCallbackRequest {
     pub label: Option<String>,
     #[serde(default = "default_true_bool")]
     pub set_active: bool,
+    #[serde(default)]
+    pub expected_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -6329,7 +6333,16 @@ pub fn load_official_accounts()
 }
 pub async fn start_official_oauth_login()
 -> CommandResult<Option<swivox_core::official_accounts::OAuthLoginStartResponse>> {
-    match swivox_core::official_accounts::start_official_oauth_login().await {
+    start_official_oauth_login_for(None).await
+}
+pub async fn start_official_oauth_login_for(
+    target_account_id: Option<String>,
+) -> CommandResult<Option<swivox_core::official_accounts::OAuthLoginStartResponse>> {
+    match swivox_core::official_accounts::start_official_oauth_login_for_account(
+        target_account_id.as_deref(),
+    )
+    .await
+    {
         Ok(resp) => ok("已启动本地 OAuth 授权监听。", Some(resp)),
         Err(err) => failed(&format!("启动 OAuth 登录失败：{err}"), None),
     }
@@ -6348,7 +6361,17 @@ pub async fn complete_official_oauth_login(
             let _ = swivox_core::official_accounts::refresh_official_account_quota(&account.id)
                 .await;
             let snapshot = swivox_core::official_accounts::get_official_accounts_snapshot();
-            ok(&format!("官方账号「{}」授权登录成功。", account.email), snapshot)
+            let msg = match request.expected_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exp) if account.email.eq_ignore_ascii_case(exp) => {
+                    format!("官方账号「{}」重新授权成功，令牌与配额已更新。", account.email)
+                }
+                Some(exp) => format!(
+                    "已完成授权「{}」（与原目标账号「{exp}」不同，已按实际授权邮箱保存/更新）。",
+                    account.email
+                ),
+                None => format!("官方账号「{}」授权登录成功。", account.email),
+            };
+            ok(&msg, snapshot)
         }
         Err(err) => failed(
             &format!("OAuth 登录未完成：{err}"),
@@ -6370,7 +6393,17 @@ pub async fn submit_official_oauth_callback(
             let _ = swivox_core::official_accounts::refresh_official_account_quota(&account.id)
                 .await;
             let snapshot = swivox_core::official_accounts::get_official_accounts_snapshot();
-            ok(&format!("官方账号「{}」验证并添加成功。", account.email), snapshot)
+            let msg = match request.expected_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exp) if account.email.eq_ignore_ascii_case(exp) => {
+                    format!("官方账号「{}」重新授权成功，令牌与配额已更新。", account.email)
+                }
+                Some(exp) => format!(
+                    "已完成授权「{}」（与原目标账号「{exp}」不同，已按实际授权邮箱保存/更新）。",
+                    account.email
+                ),
+                None => format!("官方账号「{}」验证并添加成功。", account.email),
+            };
+            ok(&msg, snapshot)
         }
         Err(err) => failed(
             &format!("解析回调或兑换 Token 失败：{err}"),

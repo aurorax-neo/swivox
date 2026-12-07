@@ -1,4 +1,4 @@
-use swivox_backend::i18n::t;
+use swivox_backend::i18n::{t, tf};
 use swivox_backend::phase2_rules::{
     QuotaTone, account_initial, build_account_quota_windows, format_plan_display_name,
     resolve_official_account_mode,
@@ -27,7 +27,6 @@ pub struct OfficialAccountsView {
     import_body_input: Entity<TextareaState>,
     edit_label_input: Entity<InputState>,
     edit_proxy_input: Entity<InputState>,
-    edit_proxy_mode: String,
 }
 
 impl OfficialAccountsView {
@@ -77,8 +76,11 @@ impl OfficialAccountsView {
             import_body_input,
             edit_label_input,
             edit_proxy_input,
-            edit_proxy_mode: "inherit".to_string(),
         }
+    }
+
+    pub fn edit_inputs(&self) -> (Entity<InputState>, Entity<InputState>) {
+        (self.edit_label_input.clone(), self.edit_proxy_input.clone())
     }
 
     fn render_metric_card(
@@ -113,7 +115,14 @@ impl OfficialAccountsView {
     }
 
     fn render_oauth_box(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let session = self.store.read(cx).oauth_session.clone()?;
+        let (session, reauth_email) = {
+            let data = self.store.read(cx);
+            (
+                data.oauth_session.clone()?,
+                data.oauth_reauth_target.as_ref().map(|(_, e)| e.clone()),
+            )
+        };
+        let is_reauth = reauth_email.is_some();
         let auth_url_copy = session.auth_url.clone();
         let auth_url_open = session.auth_url.clone();
         let store_copy = self.store.clone();
@@ -122,6 +131,17 @@ impl OfficialAccountsView {
         let store_submit = self.store.clone();
         let label_input = self.oauth_label_input.clone();
         let callback_input = self.manual_callback_input.clone();
+        let heading = match reauth_email {
+            Some(email) => tf(
+                "正在重新授权官方账号「{0}」（127.0.0.1:{1}）",
+                &[&email, &session.callback_port.to_string()],
+            ),
+            None => format!(
+                "{}（127.0.0.1:{}）",
+                t("正在等待浏览器完成授权"),
+                session.callback_port
+            ),
+        };
 
         Some(
             div()
@@ -148,11 +168,7 @@ impl OfficialAccountsView {
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
-                                .child(format!(
-                                    "{}（127.0.0.1:{}）",
-                                    t("正在等待浏览器完成授权"),
-                                    session.callback_port
-                                )),
+                                .child(heading),
                         )
                         .child(
                             div()
@@ -210,20 +226,22 @@ impl OfficialAccountsView {
                         .flex_wrap()
                         .w_full()
                         .gap_3()
-                        .child(
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w(px(200.))
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t("账号备注（可选）")),
-                                )
-                                .child(Input::new(&self.oauth_label_input)),
-                        )
+                        .when(!is_reauth, |row| {
+                            row.child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t("账号备注（可选）")),
+                                    )
+                                    .child(Input::new(&self.oauth_label_input)),
+                            )
+                        })
                         .child(
                             div()
                                 .v_flex()
@@ -354,70 +372,6 @@ impl OfficialAccountsView {
         )
     }
 
-    fn render_export_box(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let text = self.store.read(cx).export_json_text.clone();
-        if text.is_empty() {
-            return None;
-        }
-        let store_close = self.store.clone();
-        let preview = if text.chars().count() > 600 {
-            let head: String = text.chars().take(600).collect();
-            format!("{head}…")
-        } else {
-            text
-        };
-
-        Some(
-            div()
-                .v_flex()
-                .w_full()
-                .gap_2p5()
-                .p_4()
-                .rounded(px(10.))
-                .bg(cx.theme().secondary.opacity(0.32))
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(t("账号导出 JSON（已复制到剪贴板）")),
-                        )
-                        .child(
-                            AppButton::new("official-close-export")
-                                .ghost()
-                                .small_icon()
-                                .icon(IconName::X)
-                                .on_click(move |_, _, cx| {
-                                    store_close.update(cx, |s, cx| {
-                                        s.export_json_text.clear();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(preview),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn render_account_card(
         &self,
         acc: &OfficialAccountView,
@@ -426,6 +380,7 @@ impl OfficialAccountsView {
         let data = self.store.read(cx);
         let profiles = &data.settings.relay_profiles;
         let is_editing = data.editing_account_id.as_deref() == Some(acc.id.as_str());
+        let oauth_waiting = data.oauth_waiting;
         let dropdown_open = data.open_binding_dropdown_for.as_deref() == Some(acc.id.as_str());
         let switching = data.switching_account_id.as_deref() == Some(acc.id.as_str());
         let refreshing_this = data.refreshing_quota_id.as_deref() == Some(acc.id.as_str());
@@ -478,14 +433,15 @@ impl OfficialAccountsView {
         let store_multi = self.store.clone();
         let acc_id_quota = acc.id.clone();
         let store_quota = self.store.clone();
+        let acc_reauth = acc.clone();
+        let store_reauth = self.store.clone();
         let acc_id_edit = acc.id.clone();
         let initial_edit_label = acc.label.clone().unwrap_or_default();
         let initial_edit_pmode = acc.proxy_mode.clone();
         let initial_edit_purl = acc.egress_proxy_url.clone().unwrap_or_default();
         let edit_input = self.edit_label_input.clone();
         let edit_proxy_inp = self.edit_proxy_input.clone();
-        let store_edit_toggle = self.store.clone();
-        let proxy_nodes = data.network_proxy_snapshot.config.nodes.clone();
+        let store_edit_open = self.store.clone();
         let acc_del = acc.clone();
         let store_del = self.store.clone();
 
@@ -623,127 +579,6 @@ impl OfficialAccountsView {
                 .collect()
         } else {
             Vec::new()
-        };
-
-        // 编辑备注与专属代理内联框
-        let inline_edit_box: Option<AnyElement> = if is_editing {
-            let acc_save = acc.clone();
-            let store_save = self.store.clone();
-            let store_cancel_edit = self.store.clone();
-            let edit_input_read = self.edit_label_input.clone();
-            let edit_proxy_read = self.edit_proxy_input.clone();
-            let cur_pmode = self.edit_proxy_mode.clone();
-
-            let mut proxy_choices: Vec<(String, String)> = vec![
-                ("inherit".to_string(), t("跟随 Codex 客户端代理")),
-                ("direct".to_string(), t("强制直连")),
-            ];
-            for n in &proxy_nodes {
-                proxy_choices.push((format!("node:{}", n.id), n.name.clone()));
-            }
-            proxy_choices.push(("custom".to_string(), t("自定义地址")));
-
-            let pmode_btns: Vec<AnyElement> = proxy_choices
-                .into_iter()
-                .map(|(m, lbl)| {
-                    let selected = self.edit_proxy_mode == m;
-                    let btn = AppButton::new(SharedString::from(format!(
-                        "official-pmode-{}-{}",
-                        acc.id, m
-                    )))
-                    .small()
-                    .label(lbl);
-                    let btn = if selected {
-                        btn.selected(true)
-                    } else {
-                        btn.outline()
-                    };
-                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                        view.edit_proxy_mode = m.clone();
-                        cx.notify();
-                    }))
-                    .into_any_element()
-                })
-                .collect();
-
-            Some(
-                div()
-                    .v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border.opacity(0.6))
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(t("账号备注")),
-                            )
-                            .child(Input::new(&self.edit_label_input)),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(t("账号专属配额与点火代理（可从设置页代理列表中选取）")),
-                            )
-                            .child(div().h_flex().flex_wrap().gap_1p5().children(pmode_btns))
-                            .when(self.edit_proxy_mode == "custom", |col| {
-                                col.child(Input::new(&self.edit_proxy_input))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                AppButton::new(SharedString::from(format!(
-                                    "official-save-label-{}",
-                                    acc.id
-                                )))
-                                .primary()
-                                .small()
-                                .label(t("保存"))
-                                .on_click(move |_, _, cx| {
-                                    let val = edit_input_read.read(cx).value().to_string();
-                                    let purl = edit_proxy_read.read(cx).value().to_string();
-                                    let target = acc_save.clone();
-                                    let pm = cur_pmode.clone();
-                                    store_save.update(cx, |s, cx| {
-                                        s.save_official_account_meta(target, val, pm, purl, cx);
-                                    });
-                                }),
-                            )
-                            .child(
-                                AppButton::new(SharedString::from(format!(
-                                    "official-cancel-label-{}",
-                                    acc.id
-                                )))
-                                .secondary()
-                                .small()
-                                .label(t("取消"))
-                                .on_click(move |_, _, cx| {
-                                    store_cancel_edit.update(cx, |s, cx| {
-                                        s.editing_account_id = None;
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
         };
 
         let active_border = if acc.is_active {
@@ -888,6 +723,22 @@ impl OfficialAccountsView {
                             )
                             .child(
                                 AppButton::new(SharedString::from(format!(
+                                    "official-reauth-{}",
+                                    acc.id
+                                )))
+                                .ghost()
+                                .small_icon()
+                                .disabled(oauth_waiting)
+                                .icon(IconName::KeyRound)
+                                .tooltip(t("重新授权"))
+                                .on_click(move |_, _, cx| {
+                                    let target = acc_reauth.clone();
+                                    store_reauth
+                                        .update(cx, |s, cx| s.start_official_reauth(target, cx));
+                                }),
+                            )
+                            .child(
+                                AppButton::new(SharedString::from(format!(
                                     "official-edit-{}",
                                     acc.id
                                 )))
@@ -895,27 +746,24 @@ impl OfficialAccountsView {
                                 .small_icon()
                                 .selected(is_editing)
                                 .icon(IconName::SquarePen)
-                                .tooltip(t("备注与专属代理"))
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                                .tooltip(t("编辑账号"))
+                                .on_click(move |_, window, cx| {
                                     let id = acc_id_edit.clone();
                                     let draft = initial_edit_label.clone();
                                     let purl = initial_edit_purl.clone();
-                                    view.edit_proxy_mode = initial_edit_pmode.clone();
+                                    let pmode = initial_edit_pmode.clone();
                                     edit_input.update(cx, |inp, cx| {
                                         inp.set_value(draft, window, cx);
                                     });
                                     edit_proxy_inp.update(cx, |inp, cx| {
                                         inp.set_value(purl, window, cx);
                                     });
-                                    store_edit_toggle.update(cx, |s, cx| {
-                                        if s.editing_account_id.as_deref() == Some(id.as_str()) {
-                                            s.editing_account_id = None;
-                                        } else {
-                                            s.editing_account_id = Some(id);
-                                        }
+                                    store_edit_open.update(cx, |s, cx| {
+                                        s.official_edit_proxy_mode = pmode;
+                                        s.editing_account_id = Some(id);
                                         cx.notify();
                                     });
-                                })),
+                                }),
                             )
                             .child(
                                 AppButton::new(SharedString::from(format!(
@@ -993,7 +841,6 @@ impl OfficialAccountsView {
                             ),
                     ),
             )
-            .when_some(inline_edit_box, |d, edit| d.child(edit))
             .into_any_element()
     }
 }
@@ -1073,7 +920,6 @@ impl Render for OfficialAccountsView {
 
         let oauth_box = self.render_oauth_box(cx);
         let import_box = self.render_import_box(cx);
-        let export_box = self.render_export_box(cx);
 
         let accounts_content: AnyElement = if loading && !has_accounts {
             div()
@@ -1201,11 +1047,11 @@ impl Render for OfficialAccountsView {
                             .secondary()
                             .small()
                             .disabled(!has_accounts)
-                            .icon(IconName::Copy)
+                            .icon(IconName::Save)
                             .label(t("导出"))
                             .on_click(move |_, _, cx| {
                                 store_export
-                                    .update(cx, |s, cx| s.export_official_accounts(cx));
+                                    .update(cx, |s, cx| s.open_official_export_modal(cx));
                             }),
                     )
                     .child(
@@ -1250,7 +1096,6 @@ impl Render for OfficialAccountsView {
                     )
                     .when_some(oauth_box, |d, b| d.child(b))
                     .when_some(import_box, |d, b| d.child(b))
-                    .when_some(export_box, |d, b| d.child(b))
                     .child(
                         div()
                             .h_flex()

@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub use cdp_enhance::{AntigravityEnhanceStatus, apply_cdp_enhancements_once, ensure_background_enhance_supervisor};
 pub use db::{AntigravityClientKind, desktop_user_data_dir, ide_user_data_dir, state_vscdb_path, storage_json_path, user_data_dir_for};
 pub use device::{AntigravityDeviceHistoryEntry, AntigravityDeviceProfile, ensure_device_baseline_saved, generate_device_profile, load_device_baseline, read_device_profile_from_storage_json, write_device_profile_to_storage_json};
-pub use oauth::{AntigravityOAuthStartResponse, TOKEN_REFRESH_SKEW_SECONDS, cancel_pending_oauth_session, complete_manual_oauth_callback, refresh_google_access_token, start_oauth_login, wait_for_oauth_callback};
+pub use oauth::{AntigravityOAuthStartResponse, TOKEN_REFRESH_SKEW_SECONDS, cancel_pending_oauth_session, complete_manual_oauth_callback, refresh_google_access_token, start_oauth_login, start_oauth_login_with_hint, wait_for_oauth_callback};
 pub use process::{
     AntigravityInstallation, AntigravityLaunchOutcome, DEFAULT_ANTIGRAVITY_CDP_PORT,
     discover_installation, launch_antigravity_instance, resolve_effective_target,
@@ -426,7 +426,11 @@ pub async fn upsert_account_from_tokens(
 ) -> anyhow::Result<AntigravityAccount> {
     let now = Utc::now().timestamp();
     let snapshot = load_antigravity_state();
-    let proxy = effective_proxy_for_ag_account(None, &snapshot)?;
+    let existing_for_proxy = snapshot
+        .accounts
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(&email));
+    let proxy = effective_proxy_for_ag_account(existing_for_proxy, &snapshot)?;
     drop(snapshot);
 
     let quota = fetch_antigravity_quota(
@@ -704,10 +708,32 @@ pub async fn import_accounts_from_text(raw_text: &str) -> anyhow::Result<usize> 
     Ok(count)
 }
 
-pub fn export_accounts_json() -> anyhow::Result<String> {
+pub fn export_accounts_json(account_ids: Option<&[String]>) -> anyhow::Result<String> {
     let state = load_antigravity_state();
-    let exported: Vec<serde_json::Value> = state
-        .accounts
+    export_accounts_json_from_slice(&state.accounts, account_ids)
+}
+
+fn export_accounts_json_from_slice(
+    accounts: &[AntigravityAccount],
+    account_ids: Option<&[String]>,
+) -> anyhow::Result<String> {
+    let selected: Vec<&AntigravityAccount> = match account_ids {
+        Some(ids) => {
+            if ids.is_empty() {
+                bail!("请至少选择一个要导出的 Antigravity 账号。");
+            }
+            let filtered: Vec<&AntigravityAccount> = accounts
+                .iter()
+                .filter(|a| ids.iter().any(|id| id == &a.id))
+                .collect();
+            if filtered.is_empty() {
+                bail!("未找到选中的 Antigravity 账号。");
+            }
+            filtered
+        }
+        None => accounts.iter().collect(),
+    };
+    let exported: Vec<serde_json::Value> = selected
         .iter()
         .map(|a| {
             serde_json::json!({
@@ -1112,4 +1138,61 @@ pub fn restore_original_device_baseline() -> anyhow::Result<AntigravityDevicePro
     write_device_profile_to_storage_json(&storage_json_path(&data_dir), &baseline)?;
     let _ = db::sync_device_profile_to_state_vscdb(&state_vscdb_path(&data_dir), &baseline);
     Ok(baseline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ag_account(id: &str, email: &str, rt: &str) -> AntigravityAccount {
+        AntigravityAccount {
+            id: id.to_string(),
+            email: email.to_string(),
+            name: Some(id.to_string()),
+            label: Some(format!("lbl-{id}")),
+            token: AntigravityTokenData {
+                access_token: "at".to_string(),
+                refresh_token: rt.to_string(),
+                expiry_timestamp: 0,
+                id_token: None,
+                project_id: Some("proj-1".to_string()),
+                oauth_client_key: "personal".to_string(),
+                is_gcp_tos: false,
+            },
+            quota: None,
+            device_profile: None,
+            device_history: Vec::new(),
+            proxy_mode: "inherit".to_string(),
+            egress_proxy_url: None,
+            disabled: false,
+            disabled_reason: None,
+            created_at: 0,
+            last_used: 0,
+        }
+    }
+
+    #[test]
+    fn export_accounts_json_filters_selected_ids_and_rejects_empty_slice() {
+        let accounts = vec![
+            sample_ag_account("a1", "one@gmail.com", "rt-1"),
+            sample_ag_account("a2", "two@gmail.com", "rt-2"),
+            sample_ag_account("a3", "three@gmail.com", "rt-3"),
+        ];
+
+        assert!(export_accounts_json_from_slice(&accounts, Some(&[])).is_err());
+
+        let selected = export_accounts_json_from_slice(
+            &accounts,
+            Some(&["a1".to_string(), "a3".to_string()]),
+        )
+        .unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&selected).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["email"], "one@gmail.com");
+        assert_eq!(parsed[1]["email"], "three@gmail.com");
+
+        let all = export_accounts_json_from_slice(&accounts, None).unwrap();
+        let parsed_all: Vec<serde_json::Value> = serde_json::from_str(&all).unwrap();
+        assert_eq!(parsed_all.len(), 3);
+    }
 }

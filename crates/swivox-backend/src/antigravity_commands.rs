@@ -75,8 +75,11 @@ pub fn load_antigravity_snapshot() -> CommandResult<AntigravitySnapshotPayload> 
 
 pub async fn start_antigravity_oauth(
     client_key: Option<String>,
+    login_hint: Option<String>,
 ) -> CommandResult<AntigravityOAuthStartPayload> {
-    match antigravity::start_oauth_login(client_key.as_deref()).await {
+    match antigravity::start_oauth_login_with_hint(client_key.as_deref(), login_hint.as_deref())
+        .await
+    {
         Ok(session) => ok(
             "已生成 Google OAuth 授权地址，请在浏览器中完成登录。",
             AntigravityOAuthStartPayload {
@@ -92,9 +95,14 @@ pub async fn start_antigravity_oauth(
 
 pub async fn complete_antigravity_oauth(
     login_id: String,
+    target_account_id: Option<String>,
 ) -> CommandResult<AntigravitySnapshotPayload> {
     let state = antigravity::load_antigravity_state();
-    let proxy = antigravity::effective_proxy_for_ag_account(None, &state)
+    let target_acc = target_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id))
+        .cloned();
+    let proxy = antigravity::effective_proxy_for_ag_account(target_acc.as_ref(), &state)
         .ok()
         .flatten();
     match antigravity::wait_for_oauth_callback(&login_id, proxy.as_deref()).await {
@@ -108,17 +116,32 @@ pub async fn complete_antigravity_oauth(
                 tokens.expiry_timestamp,
                 tokens.id_token,
                 tokens.client_key,
-                None,
+                target_acc
+                    .as_ref()
+                    .filter(|a| a.email.eq_ignore_ascii_case(&user.email))
+                    .and_then(|a| a.token.project_id.clone()),
                 false,
             )
             .await
             {
-                Ok(_) => ok(
-                    format!("已成功添加 Antigravity 账号：{}", user.email),
-                    AntigravitySnapshotPayload {
-                        snapshot: antigravity::build_antigravity_snapshot(),
-                    },
-                ),
+                Ok(_) => {
+                    let msg = match target_acc.as_ref() {
+                        Some(exp) if user.email.eq_ignore_ascii_case(&exp.email) => {
+                            format!("已重新授权 Antigravity 账号：{}，令牌与配额已更新。", user.email)
+                        }
+                        Some(exp) => format!(
+                            "已完成授权「{}」（与原目标账号「{}」不同，已按实际授权邮箱保存/更新）。",
+                            user.email, exp.email
+                        ),
+                        None => format!("已成功添加 Antigravity 账号：{}", user.email),
+                    };
+                    ok(
+                        msg,
+                        AntigravitySnapshotPayload {
+                            snapshot: antigravity::build_antigravity_snapshot(),
+                        },
+                    )
+                }
                 Err(err) => failed(
                     err.to_string(),
                     AntigravitySnapshotPayload {
@@ -138,9 +161,14 @@ pub async fn complete_antigravity_oauth(
 
 pub async fn submit_antigravity_manual_callback(
     raw_input: String,
+    target_account_id: Option<String>,
 ) -> CommandResult<AntigravitySnapshotPayload> {
     let state = antigravity::load_antigravity_state();
-    let proxy = antigravity::effective_proxy_for_ag_account(None, &state)
+    let target_acc = target_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id))
+        .cloned();
+    let proxy = antigravity::effective_proxy_for_ag_account(target_acc.as_ref(), &state)
         .ok()
         .flatten();
     match antigravity::complete_manual_oauth_callback(&raw_input, proxy.as_deref()).await {
@@ -154,17 +182,32 @@ pub async fn submit_antigravity_manual_callback(
                 tokens.expiry_timestamp,
                 tokens.id_token,
                 tokens.client_key,
-                None,
+                target_acc
+                    .as_ref()
+                    .filter(|a| a.email.eq_ignore_ascii_case(&user.email))
+                    .and_then(|a| a.token.project_id.clone()),
                 false,
             )
             .await
             {
-                Ok(_) => ok(
-                    format!("已验证回调并添加 Antigravity 账号：{}", user.email),
-                    AntigravitySnapshotPayload {
-                        snapshot: antigravity::build_antigravity_snapshot(),
-                    },
-                ),
+                Ok(_) => {
+                    let msg = match target_acc.as_ref() {
+                        Some(exp) if user.email.eq_ignore_ascii_case(&exp.email) => {
+                            format!("已重新授权 Antigravity 账号：{}，令牌与配额已更新。", user.email)
+                        }
+                        Some(exp) => format!(
+                            "已完成授权「{}」（与原目标账号「{}」不同，已按实际授权邮箱保存/更新）。",
+                            user.email, exp.email
+                        ),
+                        None => format!("已验证回调并添加 Antigravity 账号：{}", user.email),
+                    };
+                    ok(
+                        msg,
+                        AntigravitySnapshotPayload {
+                            snapshot: antigravity::build_antigravity_snapshot(),
+                        },
+                    )
+                }
                 Err(err) => failed(
                     err.to_string(),
                     AntigravitySnapshotPayload {
@@ -222,8 +265,10 @@ pub async fn import_antigravity_accounts_text(
     }
 }
 
-pub fn export_antigravity_accounts() -> CommandResult<AntigravityExportPayload> {
-    match antigravity::export_accounts_json() {
+pub fn export_antigravity_accounts(
+    account_ids: Option<Vec<String>>,
+) -> CommandResult<AntigravityExportPayload> {
+    match antigravity::export_accounts_json(account_ids.as_deref()) {
         Ok(json) => ok(
             "已导出 Antigravity 账号 JSON。",
             AntigravityExportPayload { json },

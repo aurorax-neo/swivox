@@ -184,12 +184,17 @@ pub struct AppStore {
     pub official_page: usize,
     pub oauth_session: Option<OAuthLoginStartResponse>,
     pub oauth_waiting: bool,
+    pub oauth_reauth_target: Option<(String, String)>,
     pub import_open: bool,
     pub importing_official: bool,
     pub export_json_text: String,
+    pub official_export_modal_open: bool,
+    pub official_export_selected_ids: HashSet<String>,
+    pub official_export_saving: bool,
     pub switching_account_id: Option<String>,
     pub refreshing_quota_id: Option<String>,
     pub editing_account_id: Option<String>,
+    pub official_edit_proxy_mode: String,
     pub open_binding_dropdown_for: Option<String>,
     pub use_confirm_account: Option<OfficialAccountView>,
     pub delete_confirm_account: Option<OfficialAccountView>,
@@ -298,11 +303,16 @@ pub struct AppStore {
     pub ag_search_query: String,
     pub ag_oauth_session: Option<AntigravityOAuthStartResponse>,
     pub ag_oauth_waiting: bool,
+    pub ag_oauth_reauth_target: Option<(String, String)>,
     pub ag_import_open: bool,
     pub ag_export_json: String,
+    pub ag_export_modal_open: bool,
+    pub ag_export_selected_ids: HashSet<String>,
+    pub ag_export_saving: bool,
     pub ag_switching_id: Option<String>,
     pub ag_refreshing_id: Option<String>,
     pub ag_editing_id: Option<String>,
+    pub ag_edit_proxy_mode: String,
     pub ag_use_confirm_account: Option<AntigravityAccountView>,
     pub ag_delete_confirm_id: Option<String>,
 
@@ -363,12 +373,17 @@ impl AppStore {
             official_page: 1,
             oauth_session: None,
             oauth_waiting: false,
+            oauth_reauth_target: None,
             import_open: false,
             importing_official: false,
             export_json_text: String::new(),
+            official_export_modal_open: false,
+            official_export_selected_ids: HashSet::new(),
+            official_export_saving: false,
             switching_account_id: None,
             refreshing_quota_id: None,
             editing_account_id: None,
+            official_edit_proxy_mode: "inherit".to_string(),
             open_binding_dropdown_for: None,
             use_confirm_account: None,
             delete_confirm_account: None,
@@ -472,11 +487,16 @@ impl AppStore {
             ag_search_query: String::new(),
             ag_oauth_session: None,
             ag_oauth_waiting: false,
+            ag_oauth_reauth_target: None,
             ag_import_open: false,
             ag_export_json: String::new(),
+            ag_export_modal_open: false,
+            ag_export_selected_ids: HashSet::new(),
+            ag_export_saving: false,
             ag_switching_id: None,
             ag_refreshing_id: None,
             ag_editing_id: None,
+            ag_edit_proxy_mode: "inherit".to_string(),
             ag_use_confirm_account: None,
             ag_delete_confirm_id: None,
 
@@ -680,10 +700,14 @@ impl AppStore {
     pub fn dismiss_all_confirm_modals(&mut self, cx: &mut Context<Self>) {
         self.use_confirm_account = None;
         self.delete_confirm_account = None;
+        self.editing_account_id = None;
+        self.official_export_modal_open = false;
         self.use_confirm_relay_id = None;
         self.delete_confirm_relay_id = None;
         self.ag_use_confirm_account = None;
         self.ag_delete_confirm_id = None;
+        self.ag_editing_id = None;
+        self.ag_export_modal_open = false;
         self.reset_confirm_open = false;
         self.session_delete_confirm = None;
         self.cache_confirm_open = false;
@@ -1042,6 +1066,7 @@ impl AppStore {
             return;
         }
         self.oauth_waiting = true;
+        self.oauth_reauth_target = None;
         cx.notify();
 
         self.spawn_tokio(
@@ -1066,6 +1091,7 @@ impl AppStore {
                             login_id,
                             label,
                             set_active: true,
+                            expected_email: None,
                         })
                         .await
                     },
@@ -1073,9 +1099,71 @@ impl AppStore {
                         store.oauth_waiting = false;
                         if complete_res.status == "ok" {
                             store.oauth_session = None;
+                            store.oauth_reauth_target = None;
                             store.official_snapshot = Some(complete_res.payload);
                             store.refresh_settings_silent(cx);
+                            store.reload_lamplighter_local(cx);
                             store.set_notice(t("官方账号"), complete_res.message, "ok", cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    pub fn start_official_reauth(
+        &mut self,
+        account: OfficialAccountView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.oauth_waiting {
+            return;
+        }
+        let target_id = account.id.clone();
+        let target_email = account.email.clone();
+        let expected_email = target_email.clone();
+        self.oauth_waiting = true;
+        self.oauth_reauth_target = Some((target_id.clone(), target_email));
+        cx.notify();
+
+        self.spawn_tokio(
+            cx,
+            async move { commands::start_official_oauth_login_for(Some(target_id)).await },
+            move |store, start_res, cx| {
+                if start_res.status != "ok" || start_res.payload.is_none() {
+                    store.oauth_waiting = false;
+                    store.oauth_reauth_target = None;
+                    store.set_notice(t("重新授权"), start_res.message, "failed", cx);
+                    return;
+                }
+                let session = start_res.payload.unwrap();
+                let _ = commands::open_external_url(session.auth_url.clone());
+                let login_id = session.login_id.clone();
+                store.oauth_session = Some(session);
+                cx.notify();
+
+                store.spawn_tokio(
+                    cx,
+                    async move {
+                        commands::complete_official_oauth_login(CompleteOfficialOAuthRequest {
+                            login_id,
+                            label: None,
+                            set_active: false,
+                            expected_email: Some(expected_email),
+                        })
+                        .await
+                    },
+                    |store, complete_res, cx| {
+                        store.oauth_waiting = false;
+                        if complete_res.status == "ok" {
+                            store.oauth_session = None;
+                            store.oauth_reauth_target = None;
+                            store.official_snapshot = Some(complete_res.payload);
+                            store.refresh_settings_silent(cx);
+                            store.reload_lamplighter_local(cx);
+                            store.set_notice(t("重新授权"), complete_res.message, "ok", cx);
                         } else {
                             cx.notify();
                         }
@@ -1101,13 +1189,16 @@ impl AppStore {
             );
             return;
         }
+        let reauth_email = self.oauth_reauth_target.as_ref().map(|(_, e)| e.clone());
+        let is_reauth = reauth_email.is_some();
         self.spawn_tokio(
             cx,
             async move {
                 commands::submit_official_oauth_callback(SubmitOfficialOAuthCallbackRequest {
                     callback_url: trimmed,
-                    label,
-                    set_active: true,
+                    label: if is_reauth { None } else { label },
+                    set_active: !is_reauth,
+                    expected_email: reauth_email,
                 })
                 .await
             },
@@ -1115,8 +1206,10 @@ impl AppStore {
                 if res.status == "ok" {
                     store.oauth_session = None;
                     store.oauth_waiting = false;
+                    store.oauth_reauth_target = None;
                     store.official_snapshot = Some(res.payload);
                     store.refresh_settings_silent(cx);
+                    store.reload_lamplighter_local(cx);
                     store.set_notice(t("官方账号"), res.message, "ok", cx);
                 } else {
                     store.set_notice(t("手动回调验证"), res.message, "failed", cx);
@@ -1129,6 +1222,7 @@ impl AppStore {
         let _ = commands::cancel_official_oauth_login();
         self.oauth_session = None;
         self.oauth_waiting = false;
+        self.oauth_reauth_target = None;
         cx.notify();
     }
 
@@ -1190,20 +1284,124 @@ impl AppStore {
         );
     }
 
-    pub fn export_official_accounts(&mut self, cx: &mut Context<Self>) {
-        let res = commands::export_official_accounts(None);
+    pub fn open_official_export_modal(&mut self, cx: &mut Context<Self>) {
+        let all_ids: HashSet<String> = self
+            .official_snapshot
+            .as_ref()
+            .map(|s| s.accounts.iter().map(|a| a.id.clone()).collect())
+            .unwrap_or_default();
+        if all_ids.is_empty() {
+            self.set_notice(t("导出官方账号"), t("暂无可导出的官方账号。"), "failed", cx);
+            return;
+        }
+        self.official_export_selected_ids = all_ids;
+        self.official_export_modal_open = true;
+        self.official_export_saving = false;
+        cx.notify();
+    }
+
+    fn selected_official_ids_in_order(&self) -> Vec<String> {
+        self.official_snapshot
+            .as_ref()
+            .map(|s| {
+                s.accounts
+                    .iter()
+                    .filter(|a| self.official_export_selected_ids.contains(&a.id))
+                    .map(|a| a.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn copy_selected_official_accounts(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_official_ids_in_order();
+        if ids.is_empty() {
+            self.set_notice(t("导出官方账号"), t("请至少选择一个要导出的账号。"), "failed", cx);
+            return;
+        }
+        let count = ids.len();
+        let res = commands::export_official_accounts(Some(ids));
         if res.status == "ok" {
-            self.export_json_text = res.payload.clone();
+            self.export_json_text.clear();
+            self.official_export_modal_open = false;
             cx.write_to_clipboard(ClipboardItem::new_string(res.payload));
             self.set_notice(
                 t("导出官方账号"),
-                t("已导出全部官方账号 JSON 并复制到剪贴板。"),
+                swivox_backend::i18n::tf(
+                    "已复制 {0} 个官方账号 JSON 到剪贴板。",
+                    &[&count.to_string()],
+                ),
                 "ok",
                 cx,
             );
         } else {
             self.set_notice(t("导出官方账号"), res.message, "failed", cx);
         }
+    }
+
+    pub fn export_selected_official_accounts_to_file(&mut self, cx: &mut Context<Self>) {
+        if self.official_export_saving {
+            return;
+        }
+        let ids = self.selected_official_ids_in_order();
+        if ids.is_empty() {
+            self.set_notice(t("导出官方账号"), t("请至少选择一个要导出的账号。"), "failed", cx);
+            return;
+        }
+        let count = ids.len();
+        let res = commands::export_official_accounts(Some(ids));
+        if res.status != "ok" {
+            self.set_notice(t("导出官方账号"), res.message, "failed", cx);
+            return;
+        }
+        let json_payload = res.payload;
+        let default_name = format!(
+            "swivox-codex-accounts-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        self.official_export_saving = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let dialog_res = rfd::AsyncFileDialog::new()
+                .set_title(t("导出 Codex 官方账号"))
+                .set_file_name(default_name)
+                .add_filter("JSON", &["json"])
+                .save_file()
+                .await;
+            let _ = weak.update(cx, |store, cx| {
+                store.official_export_saving = false;
+                if let Some(handle) = dialog_res {
+                    let path = handle.path().to_path_buf();
+                    match swivox_core::settings::atomic_write(&path, json_payload.as_bytes()) {
+                        Ok(()) => {
+                            store.official_export_modal_open = false;
+                            let path_str = path.to_string_lossy().to_string();
+                            store.set_notice(
+                                t("导出官方账号"),
+                                swivox_backend::i18n::tf(
+                                    "已将 {0} 个官方账号导出到文件：{1}",
+                                    &[&count.to_string(), &path_str],
+                                ),
+                                "ok",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            store.set_notice(
+                                t("导出官方账号"),
+                                format!("{}：{err}", t("写入导出文件失败")),
+                                "failed",
+                                cx,
+                            );
+                        }
+                    }
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn switch_official_account(
@@ -3085,12 +3283,19 @@ impl AppStore {
     }
 
     pub fn start_antigravity_oauth(&mut self, client_key: &'static str, cx: &mut Context<Self>) {
+        if self.ag_oauth_waiting {
+            return;
+        }
         let key_str = client_key.to_string();
+        self.ag_oauth_reauth_target = None;
+        self.ag_oauth_waiting = true;
+        cx.notify();
         self.spawn_tokio(
             cx,
-            async move { antigravity_commands::start_antigravity_oauth(Some(key_str)).await },
+            async move { antigravity_commands::start_antigravity_oauth(Some(key_str), None).await },
             |store, start_res, cx| {
                 if start_res.status != "ok" || start_res.payload.session.is_none() {
+                    store.ag_oauth_waiting = false;
                     store.set_notice(t("Antigravity 登录"), start_res.message, "failed", cx);
                     return;
                 }
@@ -3098,20 +3303,91 @@ impl AppStore {
                 let auth_url = session.verification_uri.clone();
                 let login_id = session.login_id.clone();
                 store.ag_oauth_session = Some(session);
-                store.ag_oauth_waiting = true;
                 let _ = commands::open_external_url(auth_url);
                 cx.notify();
 
                 store.spawn_tokio(
                     cx,
-                    async move { antigravity_commands::complete_antigravity_oauth(login_id).await },
+                    async move {
+                        antigravity_commands::complete_antigravity_oauth(login_id, None).await
+                    },
                     |store, done_res, cx| {
                         store.ag_oauth_waiting = false;
                         if done_res.status == "ok" {
                             store.ag_oauth_session = None;
+                            store.ag_oauth_reauth_target = None;
                             store.ag_snapshot = Some(done_res.payload.snapshot);
                             store.tool_entries = commands::list_tools().payload.tools;
+                            store.reload_lamplighter_local(cx);
                             store.set_notice(t("Antigravity 账号"), done_res.message, "ok", cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    pub fn start_antigravity_reauth(
+        &mut self,
+        account: AntigravityAccountView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ag_oauth_waiting {
+            return;
+        }
+        let target_id = account.id.clone();
+        let target_email = account.email.clone();
+        let client_key = if account.oauth_client_key.eq_ignore_ascii_case("gcp") {
+            "gcp".to_string()
+        } else {
+            "personal".to_string()
+        };
+        let hint_email = target_email.clone();
+        self.ag_oauth_reauth_target = Some((target_id.clone(), target_email));
+        self.ag_oauth_waiting = true;
+        cx.notify();
+
+        self.spawn_tokio(
+            cx,
+            async move {
+                antigravity_commands::start_antigravity_oauth(Some(client_key), Some(hint_email))
+                    .await
+            },
+            move |store, start_res, cx| {
+                if start_res.status != "ok" || start_res.payload.session.is_none() {
+                    store.ag_oauth_waiting = false;
+                    store.ag_oauth_reauth_target = None;
+                    store.set_notice(t("重新授权"), start_res.message, "failed", cx);
+                    return;
+                }
+                let session = start_res.payload.session.unwrap();
+                let auth_url = session.verification_uri.clone();
+                let login_id = session.login_id.clone();
+                store.ag_oauth_session = Some(session);
+                let _ = commands::open_external_url(auth_url);
+                cx.notify();
+
+                let tid_for_done = target_id.clone();
+                store.spawn_tokio(
+                    cx,
+                    async move {
+                        antigravity_commands::complete_antigravity_oauth(
+                            login_id,
+                            Some(tid_for_done),
+                        )
+                        .await
+                    },
+                    |store, done_res, cx| {
+                        store.ag_oauth_waiting = false;
+                        if done_res.status == "ok" {
+                            store.ag_oauth_session = None;
+                            store.ag_oauth_reauth_target = None;
+                            store.ag_snapshot = Some(done_res.payload.snapshot);
+                            store.tool_entries = commands::list_tools().payload.tools;
+                            store.reload_lamplighter_local(cx);
+                            store.set_notice(t("重新授权"), done_res.message, "ok", cx);
                         } else {
                             cx.notify();
                         }
@@ -3125,6 +3401,7 @@ impl AppStore {
         antigravity_commands::cancel_antigravity_oauth();
         self.ag_oauth_session = None;
         self.ag_oauth_waiting = false;
+        self.ag_oauth_reauth_target = None;
         cx.notify();
     }
 
@@ -3138,17 +3415,22 @@ impl AppStore {
             );
             return;
         }
+        let target_id = self.ag_oauth_reauth_target.as_ref().map(|(id, _)| id.clone());
         self.ag_oauth_waiting = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { antigravity_commands::submit_antigravity_manual_callback(raw).await },
+            async move {
+                antigravity_commands::submit_antigravity_manual_callback(raw, target_id).await
+            },
             |store, res, cx| {
                 store.ag_oauth_waiting = false;
                 if res.status == "ok" {
                     store.ag_oauth_session = None;
+                    store.ag_oauth_reauth_target = None;
                     store.ag_snapshot = Some(res.payload.snapshot);
                     store.tool_entries = commands::list_tools().payload.tools;
+                    store.reload_lamplighter_local(cx);
                     store.set_notice(t("Antigravity 账号"), res.message, "ok", cx);
                 } else {
                     store.set_notice(t("手动回调验证"), res.message, "failed", cx);
@@ -3196,20 +3478,139 @@ impl AppStore {
         );
     }
 
-    pub fn export_antigravity_accounts(&mut self, cx: &mut Context<Self>) {
-        let res = antigravity_commands::export_antigravity_accounts();
+    pub fn open_antigravity_export_modal(&mut self, cx: &mut Context<Self>) {
+        let all_ids: HashSet<String> = self
+            .ag_snapshot
+            .as_ref()
+            .map(|s| s.accounts.iter().map(|a| a.id.clone()).collect())
+            .unwrap_or_default();
+        if all_ids.is_empty() {
+            self.set_notice(
+                t("导出 Antigravity 账号"),
+                t("暂无可导出的 Antigravity 账号。"),
+                "failed",
+                cx,
+            );
+            return;
+        }
+        self.ag_export_selected_ids = all_ids;
+        self.ag_export_modal_open = true;
+        self.ag_export_saving = false;
+        cx.notify();
+    }
+
+    fn selected_antigravity_ids_in_order(&self) -> Vec<String> {
+        self.ag_snapshot
+            .as_ref()
+            .map(|s| {
+                s.accounts
+                    .iter()
+                    .filter(|a| self.ag_export_selected_ids.contains(&a.id))
+                    .map(|a| a.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn copy_selected_antigravity_accounts(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_antigravity_ids_in_order();
+        if ids.is_empty() {
+            self.set_notice(
+                t("导出 Antigravity 账号"),
+                t("请至少选择一个要导出的账号。"),
+                "failed",
+                cx,
+            );
+            return;
+        }
+        let count = ids.len();
+        let res = antigravity_commands::export_antigravity_accounts(Some(ids));
         if res.status == "ok" {
-            self.ag_export_json = res.payload.json.clone();
+            self.ag_export_json.clear();
+            self.ag_export_modal_open = false;
             cx.write_to_clipboard(ClipboardItem::new_string(res.payload.json));
             self.set_notice(
                 t("导出 Antigravity 账号"),
-                t("已导出并复制账号 JSON 到剪贴板。"),
+                swivox_backend::i18n::tf(
+                    "已复制 {0} 个 Antigravity 账号 JSON 到剪贴板。",
+                    &[&count.to_string()],
+                ),
                 "ok",
                 cx,
             );
         } else {
             self.set_notice(t("导出 Antigravity 账号"), res.message, "failed", cx);
         }
+    }
+
+    pub fn export_selected_antigravity_accounts_to_file(&mut self, cx: &mut Context<Self>) {
+        if self.ag_export_saving {
+            return;
+        }
+        let ids = self.selected_antigravity_ids_in_order();
+        if ids.is_empty() {
+            self.set_notice(
+                t("导出 Antigravity 账号"),
+                t("请至少选择一个要导出的账号。"),
+                "failed",
+                cx,
+            );
+            return;
+        }
+        let count = ids.len();
+        let res = antigravity_commands::export_antigravity_accounts(Some(ids));
+        if res.status != "ok" {
+            self.set_notice(t("导出 Antigravity 账号"), res.message, "failed", cx);
+            return;
+        }
+        let json_payload = res.payload.json;
+        let default_name = format!(
+            "swivox-antigravity-accounts-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        self.ag_export_saving = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let dialog_res = rfd::AsyncFileDialog::new()
+                .set_title(t("导出 Antigravity 账号"))
+                .set_file_name(default_name)
+                .add_filter("JSON", &["json"])
+                .save_file()
+                .await;
+            let _ = weak.update(cx, |store, cx| {
+                store.ag_export_saving = false;
+                if let Some(handle) = dialog_res {
+                    let path = handle.path().to_path_buf();
+                    match swivox_core::settings::atomic_write(&path, json_payload.as_bytes()) {
+                        Ok(()) => {
+                            store.ag_export_modal_open = false;
+                            let path_str = path.to_string_lossy().to_string();
+                            store.set_notice(
+                                t("导出 Antigravity 账号"),
+                                swivox_backend::i18n::tf(
+                                    "已将 {0} 个 Antigravity 账号导出到文件：{1}",
+                                    &[&count.to_string(), &path_str],
+                                ),
+                                "ok",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            store.set_notice(
+                                t("导出 Antigravity 账号"),
+                                format!("{}：{err}", t("写入导出文件失败")),
+                                "failed",
+                                cx,
+                            );
+                        }
+                    }
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn switch_antigravity_account_with_mode(
@@ -3291,6 +3692,9 @@ impl AppStore {
         );
         self.ag_editing_id = None;
         self.ag_snapshot = Some(res.payload.snapshot);
+        if res.status == "ok" {
+            self.reload_lamplighter_local(cx);
+        }
         self.set_notice(t("账号设置"), res.message, &res.status, cx);
     }
 

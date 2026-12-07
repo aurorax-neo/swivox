@@ -22,6 +22,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::routes::{StatusTone, status_label, status_tone};
@@ -166,6 +167,120 @@ where
                             .text_color(cx.theme().muted_foreground)
                             .child(soft_wrap_long_text(body.into().as_ref(), 1200)),
                     )
+                    .child(
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .children(actions),
+                    ),
+            ),
+    )
+    .with_priority(20)
+    .into_any_element()
+}
+
+/// 渲染全局统一居中遮罩富内容弹窗（用于账号编辑、多选导出等复杂交互，`deferred` + 全窗半透明遮罩 + `.occlude()`）。
+#[allow(clippy::too_many_arguments)]
+pub fn modal_content_overlay<F>(
+    cx: &App,
+    dialog_id: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    width: Pixels,
+    on_dismiss: F,
+    content: AnyElement,
+    actions: Vec<AnyElement>,
+) -> AnyElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let dialog_id = dialog_id.into();
+    let backdrop_id = SharedString::from(format!("{dialog_id}-backdrop"));
+    let close_id = SharedString::from(format!("{dialog_id}-close"));
+    let on_dismiss = std::rc::Rc::new(on_dismiss);
+    let on_backdrop = on_dismiss.clone();
+    let on_close = on_dismiss;
+
+    deferred(
+        div()
+            .id(backdrop_id)
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, 0.54))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(move |_, window, cx| {
+                on_backdrop(window, cx);
+            })
+            .child(
+                div()
+                    .id(dialog_id)
+                    .occlude()
+                    .v_flex()
+                    .w(width)
+                    .max_w_full()
+                    .overflow_hidden()
+                    .gap_4()
+                    .p_5()
+                    .rounded(px(12.))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .shadow_xl()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_base()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(title.into()),
+                                    )
+                                    .when_some(subtitle, |col, sub| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(sub),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                AppButton::new(close_id)
+                                    .ghost()
+                                    .small_icon()
+                                    .icon(IconName::X)
+                                    .on_click(move |_, window, cx| {
+                                        on_close(window, cx);
+                                    }),
+                            ),
+                    )
+                    .child(div().v_flex().w_full().min_w_0().child(content))
                     .child(
                         div()
                             .h_flex()

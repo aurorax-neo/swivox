@@ -1,8 +1,11 @@
 use swivox_backend::i18n::{Language, t, tf};
+use swivox_backend::phase2_rules::format_plan_display_name;
 use swivox_backend::phase5_rules::format_bytes_human;
 use swivox_backend::ui_prefs::UiThemeMode;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
@@ -1630,6 +1633,779 @@ impl ManagerShell {
                         .on_click(move |_, _, cx| {
                             let act = action_exec.clone();
                             st_exec.update(cx, |s, cx| s.execute_confirmed_action(act, cx));
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // 11. Codex 官方账号编辑弹窗（备注与专属代理）
+        if let Some(edit_id) = data.editing_account_id.clone()
+            && let Some(acc) = data
+                .official_snapshot
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|a| a.id == edit_id))
+                .cloned()
+        {
+            let (edit_label_input, edit_proxy_input) =
+                self.official_accounts_view.read(cx).edit_inputs();
+            let cur_pmode = data.official_edit_proxy_mode.clone();
+            let proxy_nodes = data.network_proxy_snapshot.config.nodes.clone();
+            let plan_raw = acc
+                .plan_type
+                .as_deref()
+                .or_else(|| acc.quota.as_ref().and_then(|q| q.plan_type.as_deref()));
+            let plan_label = format_plan_display_name(plan_raw);
+            let subtitle = if plan_label.is_empty() {
+                acc.email.clone()
+            } else {
+                format!("{} · {}", acc.email, plan_label)
+            };
+
+            let mut proxy_choices: Vec<(String, String)> = vec![
+                ("inherit".to_string(), t("跟随 Codex 客户端代理")),
+                ("direct".to_string(), t("强制直连")),
+            ];
+            for n in &proxy_nodes {
+                proxy_choices.push((format!("node:{}", n.id), n.name.clone()));
+            }
+            proxy_choices.push(("custom".to_string(), t("自定义地址")));
+
+            let pmode_btns: Vec<AnyElement> = proxy_choices
+                .into_iter()
+                .map(|(m, lbl)| {
+                    let selected = cur_pmode == m;
+                    let st_pmode = self.store.clone();
+                    let btn = AppButton::new(SharedString::from(format!(
+                        "official-modal-pmode-{m}"
+                    )))
+                    .small()
+                    .label(lbl);
+                    let btn = if selected {
+                        btn.selected(true)
+                    } else {
+                        btn.outline()
+                    };
+                    btn.on_click(move |_, _, cx| {
+                        let next = m.clone();
+                        st_pmode.update(cx, |s, cx| {
+                            s.official_edit_proxy_mode = next;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+                })
+                .collect();
+
+            let content = div()
+                .v_flex()
+                .w_full()
+                .gap_3p5()
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("账号备注")),
+                        )
+                        .child(Input::new(&edit_label_input)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("账号专属配额与点火代理（可从设置页代理列表中选取）")),
+                        )
+                        .child(div().h_flex().flex_wrap().gap_1p5().children(pmode_btns))
+                        .when(cur_pmode == "custom", |col| {
+                            col.child(Input::new(&edit_proxy_input))
+                        }),
+                )
+                .into_any_element();
+
+            let st_dismiss = self.store.clone();
+            let st_cancel = self.store.clone();
+            let st_save = self.store.clone();
+            let lbl_inp = edit_label_input.clone();
+            let proxy_inp = edit_proxy_input.clone();
+
+            return Some(views::modal_content_overlay(
+                cx,
+                "modal-edit-official-account",
+                t("编辑官方账号"),
+                Some(SharedString::from(subtitle)),
+                px(560.),
+                move |_, cx| {
+                    st_dismiss.update(cx, |s, cx| {
+                        s.editing_account_id = None;
+                        cx.notify();
+                    });
+                },
+                content,
+                vec![
+                    AppButton::new("official-modal-edit-cancel")
+                        .outline()
+                        .small()
+                        .label(t("取消"))
+                        .on_click(move |_, _, cx| {
+                            st_cancel.update(cx, |s, cx| {
+                                s.editing_account_id = None;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    AppButton::new("official-modal-edit-save")
+                        .primary()
+                        .small()
+                        .icon(IconName::Save)
+                        .label(t("保存设置"))
+                        .on_click(move |_, _, cx| {
+                            let val = lbl_inp.read(cx).value().to_string();
+                            let purl = proxy_inp.read(cx).value().to_string();
+                            let target = acc.clone();
+                            let pm = cur_pmode.clone();
+                            st_save.update(cx, |s, cx| {
+                                s.save_official_account_meta(target, val, pm, purl, cx);
+                            });
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // 12. Antigravity 账号编辑弹窗（备注与专属代理）
+        if let Some(edit_id) = data.ag_editing_id.clone()
+            && let Some(acc) = data
+                .ag_snapshot
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|a| a.id == edit_id))
+                .cloned()
+        {
+            let (edit_label_input, edit_proxy_input) =
+                self.antigravity_accounts_view.read(cx).edit_inputs();
+            let cur_pmode = data.ag_edit_proxy_mode.clone();
+            let proxy_nodes = data.network_proxy_snapshot.config.nodes.clone();
+            let tier_name = match acc.subscription_tier.as_str() {
+                "ULTRA" => "Google AI Ultra",
+                "PRO" => "Google AI Pro",
+                "ENTERPRISE" => "GCP Enterprise",
+                _ => "Free",
+            };
+            let subtitle = format!("{} · {}", acc.email, tier_name);
+
+            let mut proxy_choices: Vec<(String, String)> = vec![
+                ("inherit".to_string(), t("跟随客户端代理")),
+                ("direct".to_string(), t("强制直连")),
+            ];
+            for n in &proxy_nodes {
+                proxy_choices.push((format!("node:{}", n.id), n.name.clone()));
+            }
+            proxy_choices.push(("custom".to_string(), t("自定义地址")));
+
+            let pmode_btns: Vec<AnyElement> = proxy_choices
+                .into_iter()
+                .map(|(m, lbl)| {
+                    let selected = cur_pmode == m;
+                    let st_pmode = self.store.clone();
+                    let btn = AppButton::new(SharedString::from(format!("ag-modal-pmode-{m}")))
+                        .small()
+                        .label(lbl);
+                    let btn = if selected {
+                        btn.selected(true)
+                    } else {
+                        btn.outline()
+                    };
+                    btn.on_click(move |_, _, cx| {
+                        let next = m.clone();
+                        st_pmode.update(cx, |s, cx| {
+                            s.ag_edit_proxy_mode = next;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+                })
+                .collect();
+
+            let content = div()
+                .v_flex()
+                .w_full()
+                .gap_3p5()
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("账号备注")),
+                        )
+                        .child(Input::new(&edit_label_input)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("账号专属配额与点火代理（可从设置页代理列表中选取）")),
+                        )
+                        .child(div().h_flex().flex_wrap().gap_1p5().children(pmode_btns))
+                        .when(cur_pmode == "custom", |col| {
+                            col.child(Input::new(&edit_proxy_input))
+                        }),
+                )
+                .into_any_element();
+
+            let st_dismiss = self.store.clone();
+            let st_cancel = self.store.clone();
+            let st_save = self.store.clone();
+            let lbl_inp = edit_label_input.clone();
+            let proxy_inp = edit_proxy_input.clone();
+            let id_save = acc.id.clone();
+
+            return Some(views::modal_content_overlay(
+                cx,
+                "modal-edit-ag-account",
+                t("编辑 Antigravity 账号"),
+                Some(SharedString::from(subtitle)),
+                px(560.),
+                move |_, cx| {
+                    st_dismiss.update(cx, |s, cx| {
+                        s.ag_editing_id = None;
+                        cx.notify();
+                    });
+                },
+                content,
+                vec![
+                    AppButton::new("ag-modal-edit-cancel")
+                        .outline()
+                        .small()
+                        .label(t("取消"))
+                        .on_click(move |_, _, cx| {
+                            st_cancel.update(cx, |s, cx| {
+                                s.ag_editing_id = None;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    AppButton::new("ag-modal-edit-save")
+                        .primary()
+                        .small()
+                        .icon(IconName::Save)
+                        .label(t("保存设置"))
+                        .on_click(move |_, _, cx| {
+                            let lbl = lbl_inp.read(cx).value().to_string();
+                            let purl = proxy_inp.read(cx).value().to_string();
+                            let id = id_save.clone();
+                            let m = cur_pmode.clone();
+                            st_save.update(cx, |s, cx| {
+                                s.save_antigravity_account_meta(id, lbl, m, purl, cx);
+                            });
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // 13. Codex 官方账号多选导出弹窗（支持保存文件与复制 JSON）
+        if data.official_export_modal_open {
+            let accounts = data
+                .official_snapshot
+                .as_ref()
+                .map(|s| s.accounts.clone())
+                .unwrap_or_default();
+            let selected_ids = data.official_export_selected_ids.clone();
+            let saving = data.official_export_saving;
+            let total_count = accounts.len();
+            let selected_count = accounts
+                .iter()
+                .filter(|a| selected_ids.contains(&a.id))
+                .count();
+            let all_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+            let all_ids_inv = all_ids.clone();
+
+            let st_sel_all = self.store.clone();
+            let st_sel_inv = self.store.clone();
+            let st_sel_none = self.store.clone();
+            let st_dismiss = self.store.clone();
+            let st_cancel = self.store.clone();
+            let st_copy = self.store.clone();
+            let st_file = self.store.clone();
+
+            let rows: Vec<AnyElement> = accounts
+                .iter()
+                .map(|acc| {
+                    let checked = selected_ids.contains(&acc.id);
+                    let id_chk = acc.id.clone();
+                    let id_row = acc.id.clone();
+                    let st_chk = self.store.clone();
+                    let st_row = self.store.clone();
+                    let plan_raw = acc
+                        .plan_type
+                        .as_deref()
+                        .or_else(|| acc.quota.as_ref().and_then(|q| q.plan_type.as_deref()));
+                    let plan_label = format_plan_display_name(plan_raw);
+                    let custom_lbl = acc
+                        .label
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned();
+
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary.opacity(if checked { 0.4 } else { 0.2 }))
+                        .border_1()
+                        .border_color(if checked {
+                            cx.theme().primary.opacity(0.5)
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(
+                            Checkbox::new(SharedString::from(format!(
+                                "official-exp-chk-{}",
+                                acc.id
+                            )))
+                            .checked(checked)
+                            .on_change(move |_, _, cx| {
+                                let id = id_chk.clone();
+                                st_chk.update(cx, |s, cx| {
+                                    if !s.official_export_selected_ids.remove(&id) {
+                                        s.official_export_selected_ids.insert(id);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("official-exp-row-{}", acc.id)))
+                                .h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    let id = id_row.clone();
+                                    st_row.update(cx, |s, cx| {
+                                        if !s.official_export_selected_ids.remove(&id) {
+                                            s.official_export_selected_ids.insert(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(acc.email.clone()),
+                                )
+                                .when(!plan_label.is_empty(), |r| {
+                                    r.child(AppBadge::secondary(plan_label))
+                                })
+                                .when_some(custom_lbl, |r, lbl| r.child(AppBadge::outline(lbl)))
+                                .when(acc.is_active, |r| r.child(AppBadge::good(t("当前生效")))),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let content = div()
+                .v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(AppBadge::info(tf(
+                            "已选 {0} / {1} 个账号",
+                            &[&selected_count.to_string(), &total_count.to_string()],
+                        )))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    AppButton::new("official-exp-sel-all")
+                                        .outline()
+                                        .small()
+                                        .label(t("全选"))
+                                        .on_click(move |_, _, cx| {
+                                            let ids = all_ids.clone();
+                                            st_sel_all.update(cx, |s, cx| {
+                                                s.official_export_selected_ids =
+                                                    ids.into_iter().collect();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    AppButton::new("official-exp-sel-inv")
+                                        .outline()
+                                        .small()
+                                        .label(t("反选"))
+                                        .on_click(move |_, _, cx| {
+                                            let ids = all_ids_inv.clone();
+                                            st_sel_inv.update(cx, |s, cx| {
+                                                let next = ids
+                                                    .into_iter()
+                                                    .filter(|id| {
+                                                        !s.official_export_selected_ids.contains(id)
+                                                    })
+                                                    .collect();
+                                                s.official_export_selected_ids = next;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    AppButton::new("official-exp-sel-none")
+                                        .outline()
+                                        .small()
+                                        .label(t("清空"))
+                                        .on_click(move |_, _, cx| {
+                                            st_sel_none.update(cx, |s, cx| {
+                                                s.official_export_selected_ids.clear();
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .max_h(px(320.))
+                        .overflow_y_scrollbar()
+                        .gap_2()
+                        .children(rows),
+                )
+                .into_any_element();
+
+            return Some(views::modal_content_overlay(
+                cx,
+                "modal-export-official-accounts",
+                t("导出 Codex 官方账号"),
+                Some(SharedString::from(t(
+                    "勾选需要导出的账号，可保存为本地 JSON 文件或复制到剪贴板。导出文件包含敏感令牌，请妥善保管。",
+                ))),
+                px(620.),
+                move |_, cx| {
+                    st_dismiss.update(cx, |s, cx| {
+                        s.official_export_modal_open = false;
+                        cx.notify();
+                    });
+                },
+                content,
+                vec![
+                    AppButton::new("official-exp-cancel")
+                        .outline()
+                        .small()
+                        .label(t("取消"))
+                        .on_click(move |_, _, cx| {
+                            st_cancel.update(cx, |s, cx| {
+                                s.official_export_modal_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    AppButton::new("official-exp-copy")
+                        .secondary()
+                        .small()
+                        .disabled(selected_count == 0 || saving)
+                        .icon(IconName::Copy)
+                        .label(t("复制 JSON"))
+                        .on_click(move |_, _, cx| {
+                            st_copy
+                                .update(cx, |s, cx| s.copy_selected_official_accounts(cx));
+                        })
+                        .into_any_element(),
+                    AppButton::new("official-exp-file")
+                        .primary()
+                        .small()
+                        .disabled(selected_count == 0 || saving)
+                        .icon(IconName::Download)
+                        .label(if saving {
+                            t("正在导出…")
+                        } else {
+                            t("导出到文件")
+                        })
+                        .on_click(move |_, _, cx| {
+                            st_file.update(cx, |s, cx| {
+                                s.export_selected_official_accounts_to_file(cx)
+                            });
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // 14. Antigravity 账号多选导出弹窗（支持保存文件与复制 JSON）
+        if data.ag_export_modal_open {
+            let accounts = data
+                .ag_snapshot
+                .as_ref()
+                .map(|s| s.accounts.clone())
+                .unwrap_or_default();
+            let selected_ids = data.ag_export_selected_ids.clone();
+            let saving = data.ag_export_saving;
+            let total_count = accounts.len();
+            let selected_count = accounts
+                .iter()
+                .filter(|a| selected_ids.contains(&a.id))
+                .count();
+            let all_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+            let all_ids_inv = all_ids.clone();
+
+            let st_sel_all = self.store.clone();
+            let st_sel_inv = self.store.clone();
+            let st_sel_none = self.store.clone();
+            let st_dismiss = self.store.clone();
+            let st_cancel = self.store.clone();
+            let st_copy = self.store.clone();
+            let st_file = self.store.clone();
+
+            let rows: Vec<AnyElement> = accounts
+                .iter()
+                .map(|acc| {
+                    let checked = selected_ids.contains(&acc.id);
+                    let id_chk = acc.id.clone();
+                    let id_row = acc.id.clone();
+                    let st_chk = self.store.clone();
+                    let st_row = self.store.clone();
+                    let tier_badge = match acc.subscription_tier.as_str() {
+                        "ULTRA" => AppBadge::good("Google AI Ultra"),
+                        "PRO" => AppBadge::good("Google AI Pro"),
+                        "ENTERPRISE" => AppBadge::good("GCP Enterprise"),
+                        _ => AppBadge::new("Free"),
+                    };
+                    let custom_lbl = acc
+                        .label
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned();
+
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary.opacity(if checked { 0.4 } else { 0.2 }))
+                        .border_1()
+                        .border_color(if checked {
+                            cx.theme().primary.opacity(0.5)
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(
+                            Checkbox::new(SharedString::from(format!("ag-exp-chk-{}", acc.id)))
+                                .checked(checked)
+                                .on_change(move |_, _, cx| {
+                                    let id = id_chk.clone();
+                                    st_chk.update(cx, |s, cx| {
+                                        if !s.ag_export_selected_ids.remove(&id) {
+                                            s.ag_export_selected_ids.insert(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ag-exp-row-{}", acc.id)))
+                                .h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    let id = id_row.clone();
+                                    st_row.update(cx, |s, cx| {
+                                        if !s.ag_export_selected_ids.remove(&id) {
+                                            s.ag_export_selected_ids.insert(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(acc.email.clone()),
+                                )
+                                .child(tier_badge)
+                                .when_some(custom_lbl, |r, lbl| r.child(AppBadge::outline(lbl)))
+                                .when(acc.is_active, |r| r.child(AppBadge::good(t("当前生效"))))
+                                .when(acc.disabled, |r| r.child(AppBadge::bad(t("令牌已失效")))),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let content = div()
+                .v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(AppBadge::info(tf(
+                            "已选 {0} / {1} 个账号",
+                            &[&selected_count.to_string(), &total_count.to_string()],
+                        )))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    AppButton::new("ag-exp-sel-all")
+                                        .outline()
+                                        .small()
+                                        .label(t("全选"))
+                                        .on_click(move |_, _, cx| {
+                                            let ids = all_ids.clone();
+                                            st_sel_all.update(cx, |s, cx| {
+                                                s.ag_export_selected_ids =
+                                                    ids.into_iter().collect();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    AppButton::new("ag-exp-sel-inv")
+                                        .outline()
+                                        .small()
+                                        .label(t("反选"))
+                                        .on_click(move |_, _, cx| {
+                                            let ids = all_ids_inv.clone();
+                                            st_sel_inv.update(cx, |s, cx| {
+                                                let next = ids
+                                                    .into_iter()
+                                                    .filter(|id| {
+                                                        !s.ag_export_selected_ids.contains(id)
+                                                    })
+                                                    .collect();
+                                                s.ag_export_selected_ids = next;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    AppButton::new("ag-exp-sel-none")
+                                        .outline()
+                                        .small()
+                                        .label(t("清空"))
+                                        .on_click(move |_, _, cx| {
+                                            st_sel_none.update(cx, |s, cx| {
+                                                s.ag_export_selected_ids.clear();
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .max_h(px(320.))
+                        .overflow_y_scrollbar()
+                        .gap_2()
+                        .children(rows),
+                )
+                .into_any_element();
+
+            return Some(views::modal_content_overlay(
+                cx,
+                "modal-export-ag-accounts",
+                t("导出 Antigravity 账号"),
+                Some(SharedString::from(t(
+                    "勾选需要导出的账号，可保存为本地 JSON 文件或复制到剪贴板。导出文件包含敏感令牌，请妥善保管。",
+                ))),
+                px(620.),
+                move |_, cx| {
+                    st_dismiss.update(cx, |s, cx| {
+                        s.ag_export_modal_open = false;
+                        cx.notify();
+                    });
+                },
+                content,
+                vec![
+                    AppButton::new("ag-exp-cancel")
+                        .outline()
+                        .small()
+                        .label(t("取消"))
+                        .on_click(move |_, _, cx| {
+                            st_cancel.update(cx, |s, cx| {
+                                s.ag_export_modal_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    AppButton::new("ag-exp-copy")
+                        .secondary()
+                        .small()
+                        .disabled(selected_count == 0 || saving)
+                        .icon(IconName::Copy)
+                        .label(t("复制 JSON"))
+                        .on_click(move |_, _, cx| {
+                            st_copy
+                                .update(cx, |s, cx| s.copy_selected_antigravity_accounts(cx));
+                        })
+                        .into_any_element(),
+                    AppButton::new("ag-exp-file")
+                        .primary()
+                        .small()
+                        .disabled(selected_count == 0 || saving)
+                        .icon(IconName::Download)
+                        .label(if saving {
+                            t("正在导出…")
+                        } else {
+                            t("导出到文件")
+                        })
+                        .on_click(move |_, _, cx| {
+                            st_file.update(cx, |s, cx| {
+                                s.export_selected_antigravity_accounts_to_file(cx)
+                            });
                         })
                         .into_any_element(),
                 ],

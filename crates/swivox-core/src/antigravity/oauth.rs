@@ -944,6 +944,14 @@ pub fn cancel_pending_oauth_session() {
 
 /// 启动本地双栈回环 OAuth 监听并生成 Google 授权链接。
 pub async fn start_oauth_login(client_key: Option<&str>) -> anyhow::Result<AntigravityOAuthStartResponse> {
+    start_oauth_login_with_hint(client_key, None).await
+}
+
+/// 启动本地双栈回环 OAuth 监听并生成 Google 授权链接（支持在重新授权时携带 `login_hint` 预选邮箱）。
+pub async fn start_oauth_login_with_hint(
+    client_key: Option<&str>,
+    login_hint: Option<&str>,
+) -> anyhow::Result<AntigravityOAuthStartResponse> {
     cancel_pending_oauth_session();
 
     let (normalized_key, client_id, _) = client_credentials_for(client_key)?;
@@ -974,18 +982,22 @@ pub async fn start_oauth_login(client_key: Option<&str>) -> anyhow::Result<Antig
     let mut auth_url = Url::parse(GOOGLE_AUTH_URL)?;
     // 参数集合与官方 golang.org/x/oauth2 AuthCodeURL（含 PKCE）一致：
     // access_type / client_id / code_challenge / code_challenge_method / prompt / redirect_uri /
-    // response_type / scope / state，不多不少。
-    auth_url
-        .query_pairs_mut()
-        .append_pair("access_type", "offline")
-        .append_pair("client_id", &client_id)
-        .append_pair("code_challenge", &code_challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("prompt", "consent")
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("response_type", "code")
-        .append_pair("scope", &oauth_scopes_for_client(normalized_key).join(" "))
-        .append_pair("state", &state);
+    // response_type / scope / state；重新授权时额外携带标准 OIDC `login_hint`。
+    {
+        let mut qp = auth_url.query_pairs_mut();
+        qp.append_pair("access_type", "offline")
+            .append_pair("client_id", &client_id)
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("prompt", "consent")
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("scope", &oauth_scopes_for_client(normalized_key).join(" "))
+            .append_pair("state", &state);
+        if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("login_hint", hint);
+        }
+    }
 
     let (code_tx, code_rx) = oneshot::channel::<Result<String, String>>();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();

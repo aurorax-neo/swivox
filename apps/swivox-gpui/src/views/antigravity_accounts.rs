@@ -23,7 +23,6 @@ pub struct AntigravityAccountsView {
     import_textarea: Entity<TextareaState>,
     edit_label_input: Entity<InputState>,
     edit_proxy_input: Entity<InputState>,
-    edit_proxy_mode: String,
 }
 
 impl AntigravityAccountsView {
@@ -65,8 +64,11 @@ impl AntigravityAccountsView {
             import_textarea,
             edit_label_input,
             edit_proxy_input,
-            edit_proxy_mode: "inherit".to_string(),
         }
+    }
+
+    pub fn edit_inputs(&self) -> (Entity<InputState>, Entity<InputState>) {
+        (self.edit_label_input.clone(), self.edit_proxy_input.clone())
     }
 
     fn metric_card(cx: &App, label: String, value: String) -> Div {
@@ -229,7 +231,7 @@ impl AntigravityAccountsView {
         let switching = data.ag_switching_id.as_deref() == Some(acc.id.as_str());
         let refreshing = data.ag_refreshing_id.as_deref() == Some(acc.id.as_str());
         let is_editing = data.ag_editing_id.as_deref() == Some(acc.id.as_str());
-        let proxy_nodes = data.network_proxy_snapshot.config.nodes.clone();
+        let oauth_waiting = data.ag_oauth_waiting;
 
         let initial = acc
             .email
@@ -248,9 +250,11 @@ impl AntigravityAccountsView {
 
         let store_switch = self.store.clone();
         let store_refresh = self.store.clone();
+        let store_reauth = self.store.clone();
         let store_edit = self.store.clone();
         let store_del = self.store.clone();
         let acc_for_confirm = acc.clone();
+        let acc_for_reauth = acc.clone();
         let id_refresh = acc.id.clone();
         let id_edit = acc.id.clone();
         let id_del = acc.id.clone();
@@ -415,27 +419,39 @@ impl AntigravityAccountsView {
                                 }),
                             )
                             .child(
+                                AppButton::new(SharedString::from(format!("ag-reauth-{}", acc.id)))
+                                    .outline()
+                                    .small_icon()
+                                    .disabled(oauth_waiting)
+                                    .icon(IconName::KeyRound)
+                                    .tooltip(t("重新授权"))
+                                    .on_click(move |_, _, cx| {
+                                        let target = acc_for_reauth.clone();
+                                        store_reauth.update(cx, |s, cx| {
+                                            s.start_antigravity_reauth(target, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
                                 AppButton::new(SharedString::from(format!("ag-edit-{}", acc.id)))
                                     .outline()
                                     .small_icon()
-                                    .icon(IconName::Settings)
-                                    .tooltip(t("备注与专属代理"))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.edit_proxy_mode = cur_proxy_mode.clone();
+                                    .selected(is_editing)
+                                    .icon(IconName::SquarePen)
+                                    .tooltip(t("编辑账号"))
+                                    .on_click(move |_, window, cx| {
                                         let lbl = cur_label.clone();
                                         let purl = cur_proxy_url.clone();
+                                        let pmode = cur_proxy_mode.clone();
                                         label_inp.update(cx, |inp, cx| inp.set_value(lbl, window, cx));
                                         proxy_inp.update(cx, |inp, cx| inp.set_value(purl, window, cx));
                                         let id = id_edit.clone();
                                         store_edit.update(cx, |s, cx| {
-                                            s.ag_editing_id = if s.ag_editing_id.as_deref() == Some(&id) {
-                                                None
-                                            } else {
-                                                Some(id)
-                                            };
+                                            s.ag_edit_proxy_mode = pmode;
+                                            s.ag_editing_id = Some(id);
                                             cx.notify();
                                         });
-                                    })),
+                                    }),
                             )
                             .child(
                                 AppButton::new(SharedString::from(format!("ag-del-{}", acc.id)))
@@ -472,110 +488,19 @@ impl AntigravityAccountsView {
                     card
                 }
             })
-            .when(is_editing, |card| {
-                let id_save = acc.id.clone();
-                let store_save = self.store.clone();
-                let store_cancel = self.store.clone();
-                let li = self.edit_label_input.clone();
-                let pi = self.edit_proxy_input.clone();
-                let mode_now = self.edit_proxy_mode.clone();
-
-                let mut proxy_choices: Vec<(String, String)> = vec![
-                    ("inherit".to_string(), t("跟随客户端代理")),
-                    ("direct".to_string(), t("强制直连")),
-                ];
-                for n in &proxy_nodes {
-                    proxy_choices.push((format!("node:{}", n.id), n.name.clone()));
-                }
-                proxy_choices.push(("custom".to_string(), t("自定义地址")));
-
-                card.child(
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(cx.theme().secondary.opacity(0.28))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(Input::new(&self.edit_label_input))
-                        .child(
-                            div()
-                                .h_flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .children(proxy_choices.into_iter().map(|(m, lbl)| {
-                                    let active = self.edit_proxy_mode == m;
-                                    let btn = AppButton::new(SharedString::from(format!(
-                                        "ag-pmode-{}-{m}",
-                                        acc.id
-                                    )))
-                                    .small()
-                                    .label(lbl);
-                                    let btn = if active {
-                                        btn.selected(true)
-                                    } else {
-                                        btn.outline()
-                                    };
-                                    btn.on_click(cx.listener(move |v, _, _, cx| {
-                                        v.edit_proxy_mode = m.clone();
-                                        cx.notify();
-                                    }))
-                                })),
-                        )
-                        .when(self.edit_proxy_mode == "custom", |box_el| {
-                            box_el.child(Input::new(&self.edit_proxy_input))
-                        })
-                        .child(
-                            div()
-                                .h_flex()
-                                .w_full()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    AppButton::new("ag-edit-cancel")
-                                        .outline()
-                                        .small()
-                                        .label(t("取消"))
-                                        .on_click(move |_, _, cx| {
-                                            store_cancel.update(cx, |s, cx| {
-                                                s.ag_editing_id = None;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    AppButton::new("ag-edit-save")
-                                        .primary()
-                                        .small()
-                                        .label(t("保存设置"))
-                                        .on_click(move |_, _, cx| {
-                                            let lbl = li.read(cx).value().to_string();
-                                            let purl = pi.read(cx).value().to_string();
-                                            let id = id_save.clone();
-                                            let m = mode_now.clone();
-                                            store_save.update(cx, |s, cx| {
-                                                s.save_antigravity_account_meta(
-                                                    id, lbl, m, purl, cx,
-                                                );
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-            })
     }
 }
 
 impl Render for AntigravityAccountsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (snap, query, oauth_session, import_open, loading) = {
+        let (snap, query, oauth_session, oauth_waiting, oauth_reauth_email, import_open, loading) = {
             let s = self.store.read(cx);
             (
                 s.ag_snapshot.clone(),
                 s.ag_search_query.trim().to_ascii_lowercase(),
                 s.ag_oauth_session.clone(),
+                s.ag_oauth_waiting,
+                s.ag_oauth_reauth_target.as_ref().map(|(_, e)| e.clone()),
                 s.ag_import_open,
                 s.ag_loading,
             )
@@ -665,6 +590,7 @@ impl Render for AntigravityAccountsView {
                                             AppButton::new("ag-oauth-personal")
                                                 .primary()
                                                 .small()
+                                                .disabled(oauth_waiting)
                                                 .icon(IconName::UserPlus)
                                                 .label(t("Google 登录"))
                                                 .tooltip(t("Google OAuth 登录"))
@@ -678,6 +604,7 @@ impl Render for AntigravityAccountsView {
                                             AppButton::new("ag-oauth-gcp")
                                                 .outline()
                                                 .small()
+                                                .disabled(oauth_waiting)
                                                 .icon(IconName::ShieldCheck)
                                                 .label(t("GCP 企业"))
                                                 .tooltip(t("GCP 企业登录"))
@@ -720,12 +647,12 @@ impl Render for AntigravityAccountsView {
                                                 .outline()
                                                 .small()
                                                 .disabled(total == 0)
-                                                .icon(IconName::Copy)
+                                                .icon(IconName::Save)
                                                 .label(t("导出"))
                                                 .tooltip(t("导出 JSON"))
                                                 .on_click(move |_, _, cx| {
                                                     st_exp.update(cx, |s, cx| {
-                                                        s.export_antigravity_accounts(cx)
+                                                        s.open_antigravity_export_modal(cx)
                                                     });
                                                 }),
                                         ),
@@ -786,6 +713,13 @@ impl Render for AntigravityAccountsView {
                             let st_cancel = self.store.clone();
                             let st_submit = self.store.clone();
                             let cb_inp = self.manual_callback_input.clone();
+                            let oauth_heading = match oauth_reauth_email.clone() {
+                                Some(email) => tf(
+                                    "正在为 Antigravity 账号「{0}」重新授权（自动回环捕获，也可手动粘贴回调链接）",
+                                    &[&email],
+                                ),
+                                None => t("正在等待浏览器完成 Google OAuth 授权（自动回环捕获，也可手动粘贴回调链接）"),
+                            };
                             col.child(
                                 div()
                                     .v_flex()
@@ -810,7 +744,7 @@ impl Render for AntigravityAccountsView {
                                                     .min_w(px(220.))
                                                     .text_xs()
                                                     .font_semibold()
-                                                    .child(t("正在等待浏览器完成 Google OAuth 授权（自动回环捕获，也可手动粘贴回调链接）")),
+                                                    .child(oauth_heading),
                                             )
                                             .child(
                                                 div()

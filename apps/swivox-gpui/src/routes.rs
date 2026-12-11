@@ -414,6 +414,11 @@ mod tests {
             vendor: "Community".to_string(),
             version: "1.0.0".to_string(),
             min_host_version: None,
+            max_host_version: None,
+            release_tag: None,
+            released_at: None,
+            changelog_zh: None,
+            changelog_en: None,
             icon: None,
             entrypoint: [("any".to_string(), "bin/cursor".to_string())]
                 .into_iter()

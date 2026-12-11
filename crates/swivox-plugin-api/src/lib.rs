@@ -4,6 +4,7 @@
 //! 本体不捆绑内置任何具体服务商插件二进制。
 
 pub mod rpc_server;
+pub mod semver;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,9 @@ use serde_json::Value;
 
 pub use rpc_server::{
     PluginRuntimeContext, StdioPluginHandler, run_stdio_rpc_main, run_stdio_rpc_with_io,
+};
+pub use semver::{
+    PluginHostCompatibility, PreReleaseId, SemVer, evaluate_host_compatibility, is_semver_newer,
 };
 
 pub const PLUGIN_API_VERSION: u32 = 1;
@@ -214,6 +218,16 @@ pub struct PluginPackageManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
     pub entrypoint: BTreeMap<String, String>,
@@ -233,6 +247,33 @@ pub struct PluginPackageManifest {
     pub features: PluginFeaturesSpec,
 }
 
+impl Default for PluginPackageManifest {
+    fn default() -> Self {
+        Self {
+            api_version: PLUGIN_API_VERSION,
+            id: String::new(),
+            name: String::new(),
+            vendor: String::new(),
+            version: String::new(),
+            min_host_version: None,
+            max_host_version: None,
+            release_tag: None,
+            released_at: None,
+            changelog_zh: None,
+            changelog_en: None,
+            icon: None,
+            entrypoint: BTreeMap::new(),
+            summary_zh: String::new(),
+            summary_en: String::new(),
+            capabilities_zh: Vec::new(),
+            capabilities_en: Vec::new(),
+            supported_platforms: Vec::new(),
+            ui_mode: PluginUiMode::Standard,
+            features: PluginFeaturesSpec::default(),
+        }
+    }
+}
+
 impl PluginPackageManifest {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.api_version != PLUGIN_API_VERSION {
@@ -250,6 +291,40 @@ impl PluginPackageManifest {
         }
         if self.name.trim().is_empty() || self.version.trim().is_empty() {
             bail!("插件清单 `name` 与 `version` 不能为空");
+        }
+        if let Err(err) = SemVer::parse_strict(self.version.trim()) {
+            bail!("插件清单 `version` (`{}`) 不符合 SemVer 2.0 规范: {err}", self.version);
+        }
+        let parsed_min = if let Some(ref min_ver) = self.min_host_version {
+            let trimmed = min_ver.trim().trim_start_matches(['v', 'V']);
+            if !trimmed.is_empty() {
+                Some(SemVer::parse_strict(trimmed).map_err(|err| {
+                    anyhow::anyhow!("插件清单 `minHostVersion` (`{min_ver}`) 非法: {err}")
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let parsed_max = if let Some(ref max_ver) = self.max_host_version {
+            let trimmed = max_ver.trim().trim_start_matches(['v', 'V']);
+            if !trimmed.is_empty() {
+                Some(SemVer::parse_strict(trimmed).map_err(|err| {
+                    anyhow::anyhow!("插件清单 `maxHostVersion` (`{max_ver}`) 非法: {err}")
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(min_s), Some(max_s)) = (&parsed_min, &parsed_max)
+            && min_s > max_s
+        {
+            bail!(
+                "插件清单宿主兼容区间非法: minHostVersion ({min_s}) > maxHostVersion ({max_s})"
+            );
         }
         if self.ui_mode == PluginUiMode::CodexNative && self.id != "codex" {
             bail!("仅官方 `codex` 插件允许声明 `uiMode = \"codex_native\"`");
@@ -339,6 +414,37 @@ pub struct RemotePackageAsset {
     pub size_bytes: Option<u64>,
 }
 
+/// 远程仓库索引（`plugins-index.json`）中的历史兼容版本快照（最多保留最近 3 个历史版本供旧版宿主回退安装）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePluginHistoricalRelease {
+    pub version: String,
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_en: Option<String>,
+    #[serde(default)]
+    pub packages: BTreeMap<String, RemotePackageAsset>,
+}
+
+impl RemotePluginHistoricalRelease {
+    pub fn resolve_package(&self, platform_target: &str) -> Option<&RemotePackageAsset> {
+        self.packages
+            .get(platform_target)
+            .or_else(|| self.packages.get("any"))
+    }
+}
+
 /// 远程仓库索引中的单个插件条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,10 +453,22 @@ pub struct RemotePluginEntry {
     pub name: String,
     pub vendor: String,
     pub version: String,
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
     #[serde(default)]
     pub official: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_en: Option<String>,
     #[serde(default)]
     pub summary_zh: String,
     #[serde(default)]
@@ -363,6 +481,8 @@ pub struct RemotePluginEntry {
     pub supported_platforms: Vec<String>,
     #[serde(default)]
     pub packages: BTreeMap<String, RemotePackageAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_releases: Vec<RemotePluginHistoricalRelease>,
 }
 
 impl RemotePluginEntry {
@@ -1031,6 +1151,165 @@ mod tests {
             &["macOS".to_string()],
             "windows-x64"
         ));
+    }
+
+    #[test]
+    fn semver_ordering_handles_prerelease_numeric_segments_and_ignores_build_metadata() {
+        let ordered = [
+            "0.2.9",
+            "0.3.0-alpha.1",
+            "0.3.0-alpha.2",
+            "0.3.0-alpha.10",
+            "0.3.0-beta.1",
+            "0.3.0-rc.2",
+            "0.3.0-rc.10",
+            "0.3.0",
+            "0.3.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            let lhs = SemVer::parse_strict(pair[0]).unwrap();
+            let rhs = SemVer::parse_strict(pair[1]).unwrap();
+            assert!(lhs < rhs, "expected {} < {}", pair[0], pair[1]);
+            assert!(is_semver_newer(pair[0], pair[1]));
+            assert!(!is_semver_newer(pair[1], pair[0]));
+        }
+
+        // +build metadata must never trigger false update loops
+        assert_eq!(
+            SemVer::parse_strict("0.3.0").unwrap(),
+            SemVer::parse_strict("0.3.0+20261211").unwrap()
+        );
+        assert!(!is_semver_newer("0.3.0", "0.3.0+20261211"));
+        assert!(!is_semver_newer("0.3.0+build1", "0.3.0+build2"));
+
+        // Strict rejects leading 'v' and leading zeros; lenient accepts leading 'v'
+        assert!(SemVer::parse_strict("v0.3.0").is_err());
+        assert!(SemVer::parse_strict("01.3.0").is_err());
+        assert!(SemVer::parse_strict("0.3.0-01").is_err());
+        assert_eq!(
+            SemVer::parse_lenient("v0.3.0"),
+            Some(SemVer::parse_strict("0.3.0").unwrap())
+        );
+    }
+
+    #[test]
+    fn host_compatibility_evaluates_api_min_and_max_bounds() {
+        assert_eq!(
+            evaluate_host_compatibility("0.2.5", 1, 2, Some("0.2.5"), None),
+            PluginHostCompatibility::UnsupportedApiVersion {
+                plugin_api: 2,
+                host_api: 1,
+            }
+        );
+        assert_eq!(
+            evaluate_host_compatibility("0.2.5", 1, 1, Some("0.3.0"), None),
+            PluginHostCompatibility::RequiresHostUpgrade {
+                required_min: "0.3.0".to_string(),
+                current_host: "0.2.5".to_string(),
+            }
+        );
+        assert_eq!(
+            evaluate_host_compatibility("0.4.0", 1, 1, Some("0.2.5"), Some("0.3.9")),
+            PluginHostCompatibility::ExceedsMaxHost {
+                supported_max: "0.3.9".to_string(),
+                current_host: "0.4.0".to_string(),
+            }
+        );
+        assert_eq!(
+            evaluate_host_compatibility("0.2.5", 1, 1, Some("0.2.5"), Some("0.2.5")),
+            PluginHostCompatibility::Compatible
+        );
+        assert!(
+            evaluate_host_compatibility("0.2.5", 1, 1, Some("0.2.5"), None).is_compatible()
+        );
+    }
+
+    #[test]
+    fn manifest_and_remote_entry_roundtrip_version_governance_fields() {
+        let bad_ver: PluginPackageManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "id": "demo",
+                "name": "Demo",
+                "vendor": "Test",
+                "version": "not-semver",
+                "entrypoint": { "any": "bin/demo" }
+            }"#,
+        )
+        .unwrap();
+        assert!(bad_ver.validate().is_err());
+
+        let inverted_bounds: PluginPackageManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 1,
+                "id": "demo",
+                "name": "Demo",
+                "vendor": "Test",
+                "version": "0.3.0",
+                "minHostVersion": "0.4.0",
+                "maxHostVersion": "0.3.0",
+                "entrypoint": { "any": "bin/demo" }
+            }"#,
+        )
+        .unwrap();
+        assert!(inverted_bounds.validate().is_err());
+
+        // Legacy remote entry without apiVersion / previousReleases must deserialize cleanly
+        let legacy_entry: RemotePluginEntry = serde_json::from_str(
+            r#"{
+                "id": "gemini",
+                "name": "Gemini",
+                "vendor": "Google",
+                "version": "0.3.0",
+                "official": true,
+                "minHostVersion": "0.2.5",
+                "packages": {
+                    "macos-arm64": { "url": "https://example.com/swivox-plugin-gemini-v0.3.0-macos-arm64.zip" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_entry.api_version, 1);
+        assert!(legacy_entry.previous_releases.is_empty());
+
+        let rich_entry: RemotePluginEntry = serde_json::from_str(
+            r#"{
+                "id": "gemini",
+                "name": "Gemini",
+                "vendor": "Google",
+                "version": "0.4.0",
+                "apiVersion": 1,
+                "official": true,
+                "minHostVersion": "0.3.0",
+                "maxHostVersion": "0.9.9",
+                "releaseTag": "plugin-gemini-v0.4.0",
+                "releasedAt": "2026-12-11T15:00:00Z",
+                "changelogZh": "新增特性",
+                "changelogEn": "New features",
+                "packages": {
+                    "macos-arm64": { "url": "https://example.com/swivox-plugin-gemini-v0.4.0-macos-arm64.zip" }
+                },
+                "previousReleases": [
+                    {
+                        "version": "0.3.0",
+                        "apiVersion": 1,
+                        "minHostVersion": "0.2.5",
+                        "releaseTag": "plugin-gemini-v0.3.0",
+                        "packages": {
+                            "macos-arm64": { "url": "https://example.com/swivox-plugin-gemini-v0.3.0-macos-arm64.zip" }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(rich_entry.previous_releases.len(), 1);
+        assert!(
+            rich_entry.previous_releases[0]
+                .resolve_package("macos-arm64")
+                .is_some()
+        );
     }
 
     #[tokio::test]

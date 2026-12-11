@@ -43,8 +43,15 @@ pub fn gemini_skills_manager() -> SkillsManager {
         );
     }
 
-    let plugin_ws = swivox_core::paths::default_plugin_workspace_dir("gemini");
-    let dot_gemini = swivox_core::paths::default_user_dot_gemini_dir();
+    let plugin_ws = crate::accounts::current_runtime_data_dir().unwrap_or_else(|| {
+        let data_dir = swivox_core::paths::default_plugin_data_dir("gemini");
+        if data_dir.join("skills-state.json").is_file() {
+            data_dir
+        } else {
+            swivox_core::paths::default_plugin_workspace_dir("gemini")
+        }
+    });
+    let dot_gemini = crate::accounts::effective_dot_gemini_dir();
     SkillsManager::new(
         plugin_ws.join("skills-source"),
         plugin_ws.join("skills-backups"),

@@ -30,9 +30,46 @@ use crate::quota::{
 };
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RUNTIME_GEMINI_DIRS: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
 
 fn state_lock() -> &'static Mutex<()> {
     GEMINI_STATE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn runtime_dirs_slot() -> &'static Mutex<Option<(PathBuf, PathBuf)>> {
+    RUNTIME_GEMINI_DIRS.get_or_init(|| Mutex::new(None))
+}
+
+/// 绑定独立插件子进程的数据目录（`~/.swivox/plugins/data/gemini`）与状态根目录（`~/.swivox`），
+/// 首次访问时自动无损迁移旧版 `~/.swivox/plugins/gemini/accounts.json` 凭据文件。
+pub fn bind_runtime_data_dirs(data_dir: &Path, swivox_dir: &Path) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let target_accounts = data_dir.join("accounts.json");
+    if !target_accounts.is_file() {
+        let legacy_accounts = if !swivox_dir.as_os_str().is_empty() {
+            swivox_dir.join("plugins/gemini/accounts.json")
+        } else {
+            swivox_core::paths::default_gemini_plugin_accounts_path()
+        };
+        if legacy_accounts.is_file()
+            && let Ok(bytes) = std::fs::read(&legacy_accounts)
+        {
+            let _ = swivox_core::settings::atomic_write(&target_accounts, &bytes);
+        }
+    }
+    if let Ok(mut guard) = runtime_dirs_slot().lock() {
+        *guard = Some((data_dir.to_path_buf(), swivox_dir.to_path_buf()));
+    }
+}
+
+pub fn current_runtime_data_dir() -> Option<PathBuf> {
+    runtime_dirs_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(d, _)| d.clone()))
 }
 
 thread_local! {
@@ -53,6 +90,13 @@ pub fn set_dot_gemini_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
 pub fn effective_gemini_accounts_path() -> PathBuf {
     if let Some(p) = TEST_ACCOUNTS_PATH.with(|slot| slot.borrow().clone()) {
         return p;
+    }
+    if let Some(data_dir) = current_runtime_data_dir() {
+        return data_dir.join("accounts.json");
+    }
+    let new_data_path = swivox_core::paths::default_plugin_data_dir("gemini").join("accounts.json");
+    if new_data_path.is_file() {
+        return new_data_path;
     }
     swivox_core::paths::default_gemini_plugin_accounts_path()
 }
@@ -729,9 +773,11 @@ pub fn update_gemini_launch_settings(
     launch_proxy_mode: String,
     launch_proxy_url: String,
 ) -> anyhow::Result<GeminiPluginState> {
-    let mode = match launch_proxy_mode.trim().to_ascii_lowercase().as_str() {
+    let trimmed_mode = launch_proxy_mode.trim();
+    let mode = match trimmed_mode.to_ascii_lowercase().as_str() {
         "custom" => "custom".to_string(),
         "direct" => "direct".to_string(),
+        _ if trimmed_mode.starts_with("node:") => trimmed_mode.to_string(),
         _ => "inherit".to_string(),
     };
     let clean_url = if launch_proxy_url.trim().is_empty() {

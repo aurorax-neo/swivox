@@ -14,21 +14,39 @@ pub mod process;
 pub mod quota;
 pub mod skills;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::bail;
 use async_trait::async_trait;
+use serde_json::{Value, json};
+use swivox_core::mcp_config::{McpKeyValue, McpTransport};
+use swivox_core::skills::SkillRepo;
 use swivox_plugin_api::{
-    HostClientDetection, PluginCacheRootSpec, PluginDescriptor, PluginLamplighterAccount,
-    PluginRuntimeSummary, ProviderPlugin,
+    HealthCardItem, HostClientDetection, LaunchTargetStatus, PluginCacheRootSpec,
+    PluginDescriptor, PluginLamplighterAccount, PluginRuntimeContext, PluginRuntimeSummary,
+    ProviderPlugin, StandardAccountItem, StandardAccountsSnapshot, StandardActionResult,
+    StandardExportResult, StandardLamplighterQuotaGroup, StandardLamplighterWindow,
+    StandardLaunchOutcome, StandardMcpBundledPreset, StandardMcpKeyValue, StandardMcpServerEntry,
+    StandardMcpSnapshot, StandardOAuthStartSession, StandardQuotaGroupBar, StandardQuotaWindowBar,
+    StandardSkillBackupEntry, StandardSkillItem, StandardSkillRepoEntry, StandardSkillsSnapshot,
+    StdioPluginHandler,
 };
 
 use crate::accounts::{
-    effective_dot_gemini_dir, effective_gemini_accounts_path, effective_proxy_for_gemini_account,
+    GeminiAccount, GeminiAccountEditInput, bind_runtime_data_dirs, effective_dot_gemini_dir,
+    effective_gemini_accounts_path, effective_proxy_for_gemini_account,
     ensure_fresh_gemini_account_token, load_gemini_state, update_cached_quota_from_lamplighter,
 };
+use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
-use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota};
+use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
+use crate::skills::GeminiSkillsSnapshot;
+
+pub fn bind_gemini_runtime_context(ctx: &PluginRuntimeContext) {
+    bind_runtime_data_dirs(&ctx.data_dir, &ctx.swivox_dir);
+}
 
 pub struct GeminiProviderPlugin;
 
@@ -84,12 +102,75 @@ impl ProviderPlugin for GeminiProviderPlugin {
             None
         };
 
+        let target_status = LaunchTargetStatus {
+            key: "main".to_string(),
+            label_zh: "Gemini.app".to_string(),
+            label_en: "Gemini.app".to_string(),
+            found: install.found,
+            running: install.running,
+            path: install.bundle_path.clone(),
+            version: install.version.clone(),
+            pid: install.pid,
+            extra_badge: extra_badge.clone(),
+            custom_path_value: state.custom_app_path.clone(),
+        };
+        let health_cards = vec![
+            HealthCardItem {
+                id: "gemini-app".to_string(),
+                title_zh: "Gemini.app 客户端".to_string(),
+                title_en: "Gemini.app Client".to_string(),
+                detail: install
+                    .bundle_path
+                    .clone()
+                    .unwrap_or_else(|| "/Applications/Gemini.app 未安装".to_string()),
+                status: if install.running {
+                    "running".to_string()
+                } else if install.found {
+                    "found".to_string()
+                } else {
+                    "missing".to_string()
+                },
+            },
+            HealthCardItem {
+                id: "gemini-codemode".to_string(),
+                title_zh: "内置 Code Mode (Helpers/agy)".to_string(),
+                title_en: "Bundled Code Mode (Helpers/agy)".to_string(),
+                detail: install
+                    .agy_helper_path
+                    .clone()
+                    .unwrap_or_else(|| "未检测到内置 agy 辅助进程".to_string()),
+                status: if install.code_mode_agy_running {
+                    "running".to_string()
+                } else if install.agy_helper_path.is_some() {
+                    "ready".to_string()
+                } else {
+                    "missing".to_string()
+                },
+            },
+            HealthCardItem {
+                id: "gemini-accounts".to_string(),
+                title_zh: "Gemini 原生 Google 账号池".to_string(),
+                title_en: "Gemini Native Google Accounts".to_string(),
+                detail: format!("已配置 {} 个独立账号", state.accounts.len()),
+                status: if state.accounts.is_empty() {
+                    "warn".to_string()
+                } else {
+                    "ok".to_string()
+                },
+            },
+        ];
+
         HostClientDetection {
             found: install.found,
             running: install.running,
             version: install.version,
             path: install.bundle_path,
             extra_badge,
+            targets: vec![target_status],
+            health_cards,
+            launch_conflict: false,
+            launch_conflict_note_zh: None,
+            launch_conflict_note_en: None,
         }
     }
 
@@ -148,7 +229,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
                 provider: "gemini".to_string(),
                 email: acc.email.clone(),
                 note_name: acc.label.clone().or_else(|| acc.name.clone()),
-                source_kind: "swivox_gemini",
+                source_kind: "swivox_gemini".to_string(),
                 raw_account_id: acc.id.clone(),
                 access_token: acc.token.access_token.clone(),
                 refresh_token: Some(acc.token.refresh_token.clone()),
@@ -215,6 +296,803 @@ impl ProviderPlugin for GeminiProviderPlugin {
             note: "Google Gemini macOS 客户端缓存目录（保留 Application Support 与 WebKit 登录态）"
                 .to_string(),
         }]
+    }
+}
+
+fn gemini_tier_tone(tier: &str) -> &'static str {
+    match tier.trim().to_ascii_uppercase().as_str() {
+        "ULTRA" => "good",
+        "PRO" | "EXPANDED" | "NEON" => "info",
+        "LITE" => "warn",
+        _ => "secondary",
+    }
+}
+
+fn map_gemini_account_to_standard(acc: &GeminiAccount) -> StandardAccountItem {
+    let is_native = acc.is_native_gemini_oauth();
+    let tier_raw = acc
+        .quota
+        .as_ref()
+        .map(|q| q.subscription_tier.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("BASIC");
+    let mut windows = Vec::new();
+    let mut extra_badges = Vec::new();
+    let mut quota_error = None;
+    let mut empty_hint_zh = None;
+    let mut empty_hint_en = None;
+
+    if !is_native {
+        empty_hint_zh = Some("请点击右上角「重新授权」使用 Gemini.app 原生客户端登录后拉取独立额度".to_string());
+        empty_hint_en = Some("Click Re-auth to sign in with native Gemini.app OAuth for independent quota.".to_string());
+    } else if let Some(ref q) = acc.quota {
+        quota_error = q.fetch_error.clone();
+        if let Some(ref w5) = q.five_hour {
+            windows.push(StandardQuotaWindowBar {
+                id: "five-hour".to_string(),
+                short_label: "5H".to_string(),
+                remaining_percent: w5.remaining_percent,
+                reset_at: w5.reset_at,
+                window_active: None,
+            });
+        }
+        if let Some(ref w7) = q.weekly {
+            windows.push(StandardQuotaWindowBar {
+                id: "seven-day".to_string(),
+                short_label: "7D".to_string(),
+                remaining_percent: w7.remaining_percent,
+                reset_at: w7.reset_at,
+                window_active: None,
+            });
+        }
+        if let Some(ref ov) = q.overage_credits {
+            extra_badges.push(format!("AI Credits: {}", ov.credits_remaining));
+        }
+        if windows.is_empty() && quota_error.is_none() {
+            empty_hint_zh = Some("该订阅等级暂无窗口制配额上限或点击刷新拉取最新独立额度".to_string());
+            empty_hint_en = Some("No windowed cap reported for this tier; click Refresh to query latest usage.".to_string());
+        }
+    } else {
+        empty_hint_zh = Some("点击刷新拉取 Gemini.app 独立 5h / 7d 实时额度".to_string());
+        empty_hint_en = Some("Click Refresh to fetch independent Gemini.app 5h / 7d quota.".to_string());
+    }
+
+    let mut extra_meta = Vec::new();
+    extra_meta.push(format!("~/.gemini: {}", effective_dot_gemini_dir().display()));
+
+    StandardAccountItem {
+        id: acc.id.clone(),
+        email: acc.email.clone(),
+        name: acc.name.clone(),
+        label: acc.label.clone(),
+        tier_label: format_gemini_tier_badge(tier_raw).to_string(),
+        tier_tone: gemini_tier_tone(tier_raw).to_string(),
+        needs_reauth: !is_native,
+        reauth_warning_zh: (!is_native).then(|| {
+            "旧版非原生凭据（需重新授权以支持 Gemini 独立额度与一键切号）".to_string()
+        }),
+        reauth_warning_en: (!is_native).then(|| {
+            "Legacy non-native credential (Re-auth required for Gemini independent quota & account switching)".to_string()
+        }),
+        oauth_client_key: acc.token.oauth_client_key.clone(),
+        project_id: acc.token.project_id.clone(),
+        extra_meta,
+        proxy_mode: acc.proxy_mode.clone(),
+        egress_proxy_url: acc.egress_proxy_url.clone(),
+        disabled: acc.disabled,
+        disabled_reason: acc.disabled_reason.clone(),
+        quota_groups: vec![StandardQuotaGroupBar {
+            group_id: "gemini_robin".to_string(),
+            display_name: "Gemini (RobinService)".to_string(),
+            windows,
+            extra_badges,
+            empty_hint_zh,
+            empty_hint_en,
+        }],
+        quota_error,
+    }
+}
+
+pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
+    let state = load_gemini_state();
+    let active_acc = state
+        .active_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+    let eff_proxy = effective_proxy_for_gemini_account(active_acc, &state)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system (direct)".to_string());
+
+    let mut effective_proxy_by_target = BTreeMap::new();
+    effective_proxy_by_target.insert("main".to_string(), eff_proxy);
+
+    let mut custom_paths_by_target = BTreeMap::new();
+    custom_paths_by_target.insert("main".to_string(), state.custom_app_path.clone());
+
+    StandardAccountsSnapshot {
+        active_account_id: state.active_account_id.clone(),
+        accounts: state
+            .accounts
+            .iter()
+            .map(map_gemini_account_to_standard)
+            .collect(),
+        launch_proxy_mode: state.launch_proxy_mode,
+        launch_proxy_url: state.launch_proxy_url,
+        effective_proxy_by_target,
+        custom_paths_by_target,
+        custom_cards: Vec::new(),
+    }
+}
+
+fn map_gemini_quota_to_lamplighter_groups(
+    snap: &GeminiQuotaSnapshot,
+) -> Vec<StandardLamplighterQuotaGroup> {
+    let mut wins = Vec::new();
+    if let Some(ref w5) = snap.five_hour {
+        wins.push(StandardLamplighterWindow {
+            id: "five-hour".to_string(),
+            short_label: "5h".to_string(),
+            display_label: "5 小时".to_string(),
+            is_five_hour: true,
+            remaining_percent: w5.remaining_percent.clamp(0.0, 100.0),
+            reset_at: w5.reset_at,
+            window_active: None,
+        });
+    }
+    if let Some(ref w7) = snap.weekly {
+        wins.push(StandardLamplighterWindow {
+            id: "seven-day".to_string(),
+            short_label: "7d".to_string(),
+            display_label: "7 天".to_string(),
+            is_five_hour: false,
+            remaining_percent: w7.remaining_percent.clamp(0.0, 100.0),
+            reset_at: w7.reset_at,
+            window_active: None,
+        });
+    }
+    vec![StandardLamplighterQuotaGroup {
+        raw_group_key: "gemini:main".to_string(),
+        source_label: "Gemini".to_string(),
+        windows: wins,
+        detected_plan: (!snap.subscription_tier.trim().is_empty())
+            .then(|| snap.subscription_tier.clone()),
+        fetched_at: snap.fetched_at,
+    }]
+}
+
+fn map_gemini_mcp_to_standard(snap: GeminiMcpSnapshot) -> StandardMcpSnapshot {
+    StandardMcpSnapshot {
+        config_path: snap.config_path,
+        servers: snap
+            .servers
+            .into_iter()
+            .map(|s| StandardMcpServerEntry {
+                id: s.id,
+                transport: match s.transport {
+                    McpTransport::Stdio => "stdio".to_string(),
+                    McpTransport::Http => "http".to_string(),
+                },
+                command: s.command,
+                args: s.args,
+                env: s
+                    .env
+                    .into_iter()
+                    .map(|kv| StandardMcpKeyValue {
+                        key: kv.key,
+                        value: kv.value,
+                    })
+                    .collect(),
+                url: s.url,
+                headers: s
+                    .headers
+                    .into_iter()
+                    .map(|kv| StandardMcpKeyValue {
+                        key: kv.key,
+                        value: kv.value,
+                    })
+                    .collect(),
+                cwd: (!s.cwd.trim().is_empty()).then_some(s.cwd),
+                enabled: s.enabled,
+                bundled_helper: s.bundled_helper,
+            })
+            .collect(),
+        presets: snap
+            .bundled_presets
+            .into_iter()
+            .map(|p| StandardMcpBundledPreset {
+                preset_id: p.preset_id,
+                binary_name: p.binary_name,
+                binary_path: p.binary_path,
+                description_zh: p.description_zh,
+                description_en: p.description_en,
+                available: p.available_on_disk,
+                installed: p.installed,
+            })
+            .collect(),
+        raw_json: snap.raw_json,
+    }
+}
+
+fn map_standard_mcp_entry_to_gemini(entry: StandardMcpServerEntry) -> GeminiMcpServerEntry {
+    GeminiMcpServerEntry {
+        id: entry.id,
+        transport: if entry.transport.eq_ignore_ascii_case("http") {
+            McpTransport::Http
+        } else {
+            McpTransport::Stdio
+        },
+        command: entry.command,
+        args: entry.args,
+        env: entry
+            .env
+            .into_iter()
+            .map(|kv| McpKeyValue {
+                key: kv.key,
+                value: kv.value,
+            })
+            .collect(),
+        cwd: entry.cwd.unwrap_or_default(),
+        url: entry.url,
+        headers: entry
+            .headers
+            .into_iter()
+            .map(|kv| McpKeyValue {
+                key: kv.key,
+                value: kv.value,
+            })
+            .collect(),
+        enabled: entry.enabled,
+        bundled_helper: entry.bundled_helper,
+    }
+}
+
+fn map_gemini_skills_to_standard(snap: GeminiSkillsSnapshot) -> StandardSkillsSnapshot {
+    let ssot = crate::skills::gemini_skills_manager()
+        .linked_dir()
+        .display()
+        .to_string();
+    StandardSkillsSnapshot {
+        skills_dir: snap.skills_dir,
+        ssot_dir: ssot,
+        repos: snap
+            .repos
+            .into_iter()
+            .map(|r| StandardSkillRepoEntry {
+                owner: r.owner,
+                name: r.name,
+                branch: r.branch,
+                subdir: r.subdir,
+                enabled: r.enabled,
+            })
+            .collect(),
+        skills: snap
+            .skills
+            .into_iter()
+            .map(|s| StandardSkillItem {
+                id: s.id,
+                name: s.name,
+                description: s.description,
+                installed: s.installed,
+                enabled: s.enabled,
+                bundled: s.bundled,
+                update_available: s.update_available,
+                source_label: s.repo_key.clone(),
+                repo_key: s.repo_key,
+                repo_path: s.repo_path,
+                local_path: None,
+            })
+            .collect(),
+        backups: snap
+            .backups
+            .into_iter()
+            .map(|b| StandardSkillBackupEntry {
+                backup_id: b.id,
+                skill_id: b.skill_id,
+                skill_name: b.name,
+                backed_up_at: b.backed_up_at,
+                created_at_ms: 0,
+                backup_path: String::new(),
+            })
+            .collect(),
+        warnings: snap.warnings,
+    }
+}
+
+pub struct GeminiStdioRpcHandler;
+
+#[async_trait]
+impl StdioPluginHandler for GeminiStdioRpcHandler {
+    async fn handle(
+        &self,
+        method: &str,
+        params: Value,
+        ctx: &PluginRuntimeContext,
+    ) -> anyhow::Result<Value> {
+        bind_gemini_runtime_context(ctx);
+        let provider = GeminiProviderPlugin;
+
+        match method {
+            "host.detect" => Ok(serde_json::to_value(provider.detect_host_installation())?),
+            "host.runtime_summary" => Ok(serde_json::to_value(provider.runtime_summary())?),
+            "host.cache_roots" => Ok(serde_json::to_value(provider.cache_roots())?),
+            "host.launch" => {
+                let restart = params
+                    .get("restartIfRunning")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let out = crate::accounts::launch_active_gemini_client(restart).await?;
+                let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
+                let suffix_zh = if out.account_injected {
+                    "，已注入当前激活账号登录态"
+                } else {
+                    ""
+                };
+                let msg_zh = if out.restarted {
+                    format!("已重启 Gemini.app（代理：{proxy_desc}{suffix_zh}）。")
+                } else {
+                    format!("已启动 Gemini.app（代理：{proxy_desc}{suffix_zh}）。")
+                };
+                let msg_en = if out.restarted {
+                    format!("Restarted Gemini.app (proxy: {proxy_desc}).")
+                } else {
+                    format!("Launched Gemini.app (proxy: {proxy_desc}).")
+                };
+                Ok(serde_json::to_value(StandardLaunchOutcome {
+                    restarted: out.restarted,
+                    proxy_applied: out.proxy_applied,
+                    message_zh: msg_zh,
+                    message_en: msg_en,
+                })?)
+            }
+            "host.stop" => {
+                let custom_path = load_gemini_state().custom_app_path;
+                let cnt = tokio::task::spawn_blocking(move || {
+                    crate::process::stop_gemini_app(Some(&custom_path))
+                })
+                .await??;
+                let (msg_zh, msg_en) = if cnt > 0 {
+                    (
+                        "已停止 Gemini.app 及内置 Code Mode 进程。".to_string(),
+                        "Stopped Gemini.app and bundled Code Mode processes.".to_string(),
+                    )
+                } else {
+                    (
+                        "Gemini.app 当前未运行。".to_string(),
+                        "Gemini.app is not currently running.".to_string(),
+                    )
+                };
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: msg_zh,
+                    message_en: msg_en,
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: Some(provider.detect_host_installation()),
+                })?)
+            }
+            "lifecycle.purge_data" => {
+                let acc_path = effective_gemini_accounts_path();
+                if acc_path.is_file() {
+                    let _ = std::fs::remove_file(&acc_path);
+                }
+                let legacy_acc = if !ctx.swivox_dir.as_os_str().is_empty() {
+                    ctx.swivox_dir.join("plugins/gemini/accounts.json")
+                } else {
+                    swivox_core::paths::default_gemini_plugin_accounts_path()
+                };
+                if legacy_acc.is_file() {
+                    let _ = std::fs::remove_file(&legacy_acc);
+                }
+                if !ctx.data_dir.as_os_str().is_empty() {
+                    let s = ctx.data_dir.join("skills-state.json");
+                    if s.is_file() {
+                        let _ = std::fs::remove_file(&s);
+                    }
+                }
+                Ok(json!({ "purged": true }))
+            }
+            "accounts.snapshot" => Ok(serde_json::to_value(
+                build_standard_gemini_accounts_snapshot(),
+            )?),
+            "accounts.oauth_start" => {
+                let client_key = params.get("clientKey").and_then(Value::as_str);
+                let reauth_id = params.get("reauthAccountId").and_then(Value::as_str);
+                let sess = crate::accounts::start_gemini_oauth(client_key, reauth_id).await?;
+                Ok(serde_json::to_value(StandardOAuthStartSession {
+                    login_id: sess.login_id,
+                    verification_uri: sess.verification_uri,
+                    callback_url: sess.callback_url,
+                    client_key: sess.client_key,
+                })?)
+            }
+            "accounts.oauth_wait" => {
+                let login_id = params
+                    .get("loginId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let target_id = params.get("targetAccountId").and_then(Value::as_str);
+                let target_email = target_id.and_then(|id| {
+                    load_gemini_state()
+                        .accounts
+                        .into_iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.email)
+                });
+                let acc = crate::accounts::complete_gemini_oauth_wait(login_id, target_id).await?;
+                let (msg_zh, msg_en) = match target_email {
+                    Some(exp) if acc.email.eq_ignore_ascii_case(&exp) => (
+                        format!("已重新授权 Gemini 账号：{}，令牌与独立额度已更新。", acc.email),
+                        format!("Re-authorized Gemini account: {}.", acc.email),
+                    ),
+                    Some(exp) => (
+                        format!(
+                            "已完成授权「{}」（与原目标账号「{}」不同，已按实际授权邮箱保存/更新）。",
+                            acc.email, exp
+                        ),
+                        format!("Authorized {} (updated by actual Google email).", acc.email),
+                    ),
+                    None => (
+                        format!("已成功添加 Gemini 账号：{}", acc.email),
+                        format!("Added Gemini account: {}", acc.email),
+                    ),
+                };
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: msg_zh,
+                    message_en: msg_en,
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: Some(provider.detect_host_installation()),
+                })?)
+            }
+            "accounts.oauth_manual" => {
+                let raw_input = params
+                    .get("rawInput")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let target_id = params.get("targetAccountId").and_then(Value::as_str);
+                let acc =
+                    crate::accounts::complete_gemini_oauth_manual(raw_input, target_id).await?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: format!("已验证回调并保存 Gemini 账号：{}", acc.email),
+                    message_en: format!("Verified callback and saved Gemini account: {}", acc.email),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: Some(provider.detect_host_installation()),
+                })?)
+            }
+            "accounts.oauth_cancel" => {
+                crate::accounts::cancel_gemini_oauth();
+                Ok(json!({ "cancelled": true }))
+            }
+            "accounts.import_tokens" => {
+                let raw_text = params
+                    .get("rawText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let list = crate::accounts::import_gemini_tokens_payload(raw_text).await?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: format!("已成功导入 {} 个 Gemini 账号。", list.len()),
+                    message_en: format!("Imported {} Gemini account(s).", list.len()),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: None,
+                })?)
+            }
+            "accounts.export" => {
+                let ids: Option<Vec<String>> = params
+                    .get("accountIds")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                if let Some(fp) = params
+                    .get("filePath")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let count =
+                        crate::accounts::export_gemini_accounts_to_file(ids.as_deref(), Path::new(fp))?;
+                    Ok(serde_json::to_value(StandardExportResult {
+                        json: String::new(),
+                        count,
+                    })?)
+                } else {
+                    let (json_str, count) =
+                        crate::accounts::export_gemini_accounts_json(ids.as_deref())?;
+                    Ok(serde_json::to_value(StandardExportResult {
+                        json: json_str,
+                        count,
+                    })?)
+                }
+            }
+            "accounts.switch" => {
+                let account_id = params
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("restart");
+                let restart_app = mode != "default_only";
+                let outcome =
+                    crate::accounts::switch_gemini_account(account_id, restart_app).await?;
+                let (msg_zh, msg_en) = if outcome.restarted_app {
+                    (
+                        format!(
+                            "已切换 Gemini.app 登录账号至「{}」并按隔离代理完成重启。",
+                            outcome.account.email
+                        ),
+                        format!(
+                            "Switched Gemini.app account to {} and restarted.",
+                            outcome.account.email
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "已将「{}」设为当前默认 Gemini 账号（下次从 Swivox 启动/重启时生效）。",
+                            outcome.account.email
+                        ),
+                        format!(
+                            "Set {} as default Gemini account.",
+                            outcome.account.email
+                        ),
+                    )
+                };
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: msg_zh,
+                    message_en: msg_en,
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: Some(provider.detect_host_installation()),
+                })?)
+            }
+            "accounts.refresh_quota" => {
+                let account_id = params
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                crate::accounts::refresh_gemini_account_quota(account_id).await?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: "已刷新 Gemini 独立实时额度。".to_string(),
+                    message_en: "Refreshed Gemini independent quota.".to_string(),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: None,
+                })?)
+            }
+            "accounts.refresh_all_quotas" => {
+                let results = crate::accounts::refresh_all_gemini_quotas().await;
+                let ok_cnt = results.iter().filter(|(_, r)| r.is_ok()).count();
+                let fail_cnt = results.len().saturating_sub(ok_cnt);
+                let first_err = results.iter().find_map(|(_, r)| r.as_ref().err().cloned());
+                if ok_cnt == 0
+                    && let Some(err) = first_err
+                {
+                    bail!("{err}");
+                }
+                let (msg_zh, msg_en) = match first_err {
+                    None => (
+                        format!("已刷新全部 {ok_cnt} 个 Gemini 账号独立额度。"),
+                        format!("Refreshed all {ok_cnt} Gemini account quotas."),
+                    ),
+                    Some(err) => (
+                        format!(
+                            "Gemini 独立额度刷新完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个（{err}）。"
+                        ),
+                        format!("Quota refresh complete: {ok_cnt} succeeded, {fail_cnt} failed."),
+                    ),
+                };
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: msg_zh,
+                    message_en: msg_en,
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: None,
+                })?)
+            }
+            "accounts.update" => {
+                let input: GeminiAccountEditInput = serde_json::from_value(params)?;
+                crate::accounts::update_gemini_account(input)?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: "已保存 Gemini 账号设置。".to_string(),
+                    message_en: "Saved Gemini account settings.".to_string(),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: None,
+                })?)
+            }
+            "accounts.delete" => {
+                let account_id = params
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                crate::accounts::delete_gemini_account(account_id)?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: "已删除 Gemini 账号。".to_string(),
+                    message_en: "Deleted Gemini account.".to_string(),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: None,
+                })?)
+            }
+            "enhance.save_settings" => {
+                let proxy_mode = params
+                    .get("launchProxyMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inherit")
+                    .to_string();
+                let proxy_url = params
+                    .get("launchProxyUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let custom_app_path = params
+                    .get("customPathsByTarget")
+                    .and_then(|m| m.get("main"))
+                    .and_then(Value::as_str)
+                    .or_else(|| params.get("customAppPath").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_string();
+                crate::accounts::update_gemini_launch_settings(
+                    custom_app_path,
+                    proxy_mode,
+                    proxy_url,
+                )?;
+                Ok(serde_json::to_value(StandardActionResult {
+                    message_zh: "已保存 Gemini.app 启动路径与免 TUN 隔离代理设置。".to_string(),
+                    message_en: "Saved Gemini.app launch path and proxy settings.".to_string(),
+                    accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                    detect: Some(provider.detect_host_installation()),
+                })?)
+            }
+            "mcp.snapshot" => {
+                let custom = load_gemini_state().custom_app_path;
+                let snap = crate::mcp::load_gemini_mcp_snapshot(Some(&custom))?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.upsert" => {
+                let custom = load_gemini_state().custom_app_path;
+                let entry_val = params.get("server").cloned().unwrap_or(params);
+                let std_entry: StandardMcpServerEntry = serde_json::from_value(entry_val)?;
+                let snap = crate::mcp::upsert_gemini_mcp_server(
+                    map_standard_mcp_entry_to_gemini(std_entry),
+                    Some(&custom),
+                )?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.toggle" => {
+                let custom = load_gemini_state().custom_app_path;
+                let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                let enabled = params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap =
+                    crate::mcp::set_gemini_mcp_server_enabled(id, enabled, Some(&custom))?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.delete" => {
+                let custom = load_gemini_state().custom_app_path;
+                let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                let snap = crate::mcp::delete_gemini_mcp_server(id, Some(&custom))?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.install_preset" => {
+                let custom = load_gemini_state().custom_app_path;
+                let preset_id = params
+                    .get("presetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::mcp::install_bundled_mcp_preset(preset_id, Some(&custom))?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.import_json" => {
+                let custom = load_gemini_state().custom_app_path;
+                let raw_json = params
+                    .get("rawJson")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::mcp::import_gemini_mcp_json(raw_json, Some(&custom))?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "skills.snapshot" => {
+                let force_remote = params
+                    .get("forceRemote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let snap = crate::skills::refresh_gemini_skills_snapshot(force_remote).await;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.install" => {
+                let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                let repo_key = params
+                    .get("repoKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let repo_path = params
+                    .get("repoPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::skills::install_gemini_skill(id, repo_key, repo_path).await?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.toggle" => {
+                let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                let enabled = params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap = crate::skills::set_gemini_skill_enabled(id, enabled)?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.uninstall" => {
+                let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+                let snap = crate::skills::uninstall_gemini_skill(id)?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.restore_backup" => {
+                let backup_id = params
+                    .get("backupId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::skills::restore_gemini_skill_backup(backup_id)?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.delete_backup" => {
+                let backup_id = params
+                    .get("backupId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::skills::delete_gemini_skill_backup(backup_id)?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.upsert_repo" => {
+                let repo_val = params.get("repo").cloned().unwrap_or(params);
+                let std_repo: StandardSkillRepoEntry = serde_json::from_value(repo_val)?;
+                let snap = crate::skills::upsert_gemini_skill_repo(SkillRepo {
+                    owner: std_repo.owner,
+                    name: std_repo.name,
+                    branch: if std_repo.branch.trim().is_empty() {
+                        "main".to_string()
+                    } else {
+                        std_repo.branch
+                    },
+                    subdir: std_repo.subdir,
+                    enabled: std_repo.enabled,
+                })?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "skills.delete_repo" => {
+                let repo_key = params
+                    .get("repoKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snap = crate::skills::delete_gemini_skill_repo(repo_key)?;
+                Ok(serde_json::to_value(map_gemini_skills_to_standard(snap))?)
+            }
+            "lamplighter.accounts" => {
+                Ok(serde_json::to_value(provider.collect_lamplighter_accounts())?)
+            }
+            "lamplighter.refresh_token" => {
+                let raw_id = params
+                    .get("rawAccountId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let proxy = params.get("proxyOverride").and_then(Value::as_str);
+                let tok = provider
+                    .refresh_lamplighter_account_token(raw_id, force, proxy)
+                    .await?;
+                Ok(serde_json::to_value(tok)?)
+            }
+            "lamplighter.fetch_quota" => {
+                let raw_id = params
+                    .get("rawAccountId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let token = params
+                    .get("accessToken")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let proxy = params.get("proxyOverride").and_then(Value::as_str);
+                let snap = fetch_native_gemini_quota(token, proxy).await?;
+                update_cached_quota_from_lamplighter(raw_id, snap.clone());
+                Ok(serde_json::to_value(map_gemini_quota_to_lamplighter_groups(
+                    &snap,
+                ))?)
+            }
+            other => bail!("Gemini 插件不支持的 RPC 方法: {other}"),
+        }
     }
 }
 

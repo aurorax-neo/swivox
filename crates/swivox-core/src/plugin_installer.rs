@@ -16,6 +16,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub const OFFICIAL_PLUGIN_REPO: &str = "aurorax-neo/swivox";
+pub const OFFICIAL_PLUGIN_RELEASE_INDEX_URL: &str =
+    "https://github.com/aurorax-neo/swivox/releases/latest/download/plugins-index.json";
 pub const OFFICIAL_PLUGIN_INDEX_RAW_URL: &str =
     "https://raw.githubusercontent.com/aurorax-neo/swivox/main/plugins/index.json";
 pub const OFFICIAL_PLUGIN_INDEX_API_URL: &str =
@@ -288,6 +290,16 @@ async fn fetch_single_catalog_source(src: &PluginSourceConfig) -> anyhow::Result
     }
 
     let client = build_plugin_http_client(20)?;
+    if src.official
+        && std::env::var(PLUGIN_INDEX_ENV_OVERRIDE).is_err()
+        && let Ok(rel_resp) = client.get(OFFICIAL_PLUGIN_RELEASE_INDEX_URL).send().await
+        && rel_resp.status().is_success()
+        && let Ok(text) = rel_resp.text().await
+        && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&text)
+        && !parsed.plugins.is_empty()
+    {
+        return Ok(parsed.plugins);
+    }
     let resp = client.get(&src.index_url).send().await;
     if let Ok(r) = resp
         && r.status().is_success()

@@ -5,11 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "swivox-plugin-codex"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-trait = "0.1"
+directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 swivox-core = { path = "../swivox-core" }
 swivox-plugin-api = { path = "../swivox-plugin-api" }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true

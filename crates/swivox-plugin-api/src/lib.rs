@@ -688,10 +688,15 @@ pub struct StandardSkillItem {
     pub description: String,
     pub installed: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub bundled: bool,
+    #[serde(default)]
+    pub update_available: bool,
     pub repo_key: String,
     pub repo_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
+    #[serde(default)]
     pub source_label: String,
 }
 
@@ -701,7 +706,11 @@ pub struct StandardSkillBackupEntry {
     pub backup_id: String,
     pub skill_id: String,
     pub skill_name: String,
+    #[serde(default)]
+    pub backed_up_at: String,
+    #[serde(default)]
     pub created_at_ms: i64,
+    #[serde(default)]
     pub backup_path: String,
 }
 
@@ -711,13 +720,29 @@ pub struct StandardSkillRepoEntry {
     pub owner: String,
     pub name: String,
     pub branch: String,
+    #[serde(default)]
+    pub subdir: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
 impl StandardSkillRepoEntry {
     pub fn key(&self) -> String {
-        format!("{}/{}", self.owner.trim(), self.name.trim())
+        let base = format!(
+            "{}/{}@{}",
+            self.owner.trim(),
+            self.name.trim(),
+            if self.branch.trim().is_empty() {
+                "main"
+            } else {
+                self.branch.trim()
+            }
+        );
+        if self.subdir.trim().is_empty() {
+            base
+        } else {
+            format!("{base}:{}", self.subdir.trim())
+        }
     }
 }
 

@@ -1,0 +1,64 @@
+{
+  "apiVersion": 1,
+  "id": "codex",
+  "name": "Codex",
+  "vendor": "OpenAI",
+  "version": "0.2.5",
+  "minHostVersion": "0.2.5",
+  "icon": "icon.svg",
+  "entrypoint": {
+    "macos-arm64": "bin/swivox-plugin-codex",
+    "macos-x64": "bin/swivox-plugin-codex",
+    "windows-x64": "bin/swivox-plugin-codex.exe",
+    "any": "bin/swivox-plugin-codex"
+  },
+  "summaryZh": "OpenAI Codex / ChatGPT Desktop 多官方账号与配额、第三方 API 供应商切换、每模型上下文窗口、多开、会话、MCP 与 Skills 管理。",
+  "summaryEn": "OpenAI Codex / ChatGPT Desktop multi-account & quota, API relay profiles, per-model context limits, multi-instance, sessions, MCP & Skills.",
+  "capabilitiesZh": [
+    "多官方账号 OAuth & 配额",
+    "第三方 API 供应商切换",
+    "每模型窗口 & 自动压缩",
+    "协议代理 & 自动接管",
+    "MCP / Skills / 本地会话",
+    "5h 窗口自动点火"
+  ],
+  "capabilitiesEn": [
+    "Multi-Account OAuth & Quota",
+    "3rd-Party API Relay",
+    "Per-Model Context Limits",
+    "Protocol Proxy & Takeover",
+    "MCP / Skills / Sessions",
+    "5h Auto-Ignition"
+  ],
+  "supportedPlatforms": ["macOS", "Windows", "Linux"],
+  "uiMode": "codex_native",
+  "features": {
+    "launchTargets": [
+      {
+        "key": "codex",
+        "labelZh": "Codex",
+        "labelEn": "Codex",
+        "customPathPlaceholder": "/Applications/Codex.app"
+      }
+    ],
+    "proxySlots": [
+      {
+        "slot": "codex_official",
+        "labelZh": "Codex 官方客户端代理",
+        "labelEn": "Codex Official Client Proxy"
+      },
+      {
+        "slot": "codex_ignition",
+        "labelZh": "Codex 点火与额度监控代理",
+        "labelEn": "Codex Ignition & Quota Proxy"
+      }
+    ],
+    "mcp": true,
+    "skills": true,
+    "lamplighter": {
+      "clientId": "codex",
+      "supportsIgnition": true,
+      "quotaGroups": []
+    }
+  }
+}

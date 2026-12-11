@@ -1,14 +1,18 @@
-//! OpenAI Codex / ChatGPT Desktop 服务商插件实现。
+//! OpenAI Codex / ChatGPT Desktop 独立 `--stdio-rpc` 服务商插件实现。
 //!
-//! 负责向宿主提供插件元信息、本机 Codex 安装与运行态探测、生命周期钩子及 `~/.swivox` 本地数据卸载清理。
+//! 负责向宿主提供本机 Codex 安装与运行态探测、缓存清理目录、点灯人凭据摘要及 `~/.swivox` 本地数据卸载清理。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::bail;
 use async_trait::async_trait;
+use serde_json::{Value, json};
 use swivox_core::settings::SettingsStore;
 use swivox_plugin_api::{
-    HostClientDetection, PluginDescriptor, PluginRuntimeSummary, ProviderPlugin,
+    HostClientDetection, LaunchTargetStatus, PluginCacheRootSpec, PluginDescriptor,
+    PluginLamplighterAccount, PluginRuntimeContext, PluginRuntimeSummary, ProviderPlugin,
+    StdioPluginHandler,
 };
 
 pub struct CodexProviderPlugin;
@@ -76,6 +80,91 @@ fn is_codex_process_running() -> bool {
     }
 }
 
+fn collect_codex_cache_roots() -> Vec<PluginCacheRootSpec> {
+    let codex_home = swivox_core::codex_home::default_codex_home_dir();
+    let mut roots = vec![PluginCacheRootSpec {
+        id: "codex-home-cache".to_string(),
+        title: "Codex".to_string(),
+        path: codex_home.join("cache"),
+        cleanable: true,
+        note: "CODEX_HOME 本地缓存目录（保留 auth.json、config.toml、sessions 与 skills）".to_string(),
+    }];
+    if let Some(base) = directories::BaseDirs::new() {
+        #[cfg(target_os = "macos")]
+        {
+            roots.push(PluginCacheRootSpec {
+                id: "codex-macos-caches".to_string(),
+                title: "Codex".to_string(),
+                path: base.home_dir().join("Library/Caches/com.openai.codex"),
+                cleanable: true,
+                note: "macOS Codex 客户端系统缓存目录".to_string(),
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = base;
+        }
+    }
+    roots
+}
+
+fn collect_codex_lamplighter_accounts() -> Vec<PluginLamplighterAccount> {
+    let official_state = swivox_core::official_accounts::load_official_accounts_state();
+    let mut out = Vec::new();
+    for acc in &official_state.accounts {
+        if acc.tokens.access_token.trim().is_empty()
+            && acc
+                .tokens
+                .refresh_token
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            continue;
+        }
+        let proxy_spec = swivox_core::official_accounts::effective_proxy_for_account(Some(acc));
+        out.push(PluginLamplighterAccount {
+            client_id: "codex".to_string(),
+            account_key: format!("swivox_codex:{}", acc.id),
+            provider: "codex".to_string(),
+            email: acc.email.clone(),
+            note_name: acc.label.clone().or_else(|| acc.account_name.clone()),
+            source_kind: "swivox_codex".to_string(),
+            raw_account_id: acc.id.clone(),
+            access_token: acc.tokens.access_token.clone(),
+            refresh_token: acc.tokens.refresh_token.clone(),
+            chatgpt_account_id: acc.account_id.clone(),
+            google_project_id: None,
+            proxy_spec,
+            cached_plan: acc
+                .plan_type
+                .clone()
+                .or_else(|| acc.quota.as_ref().and_then(|q| q.plan_type.clone())),
+        });
+    }
+    out
+}
+
+fn purge_codex_local_data(swivox_dir_hint: Option<&Path>) {
+    let oa_path = swivox_core::paths::default_official_accounts_path();
+    if oa_path.is_file() {
+        let _ = std::fs::remove_file(&oa_path);
+    }
+    if let Some(dir) = swivox_dir_hint.filter(|p| !p.as_os_str().is_empty()) {
+        let hinted = dir.join("official-accounts.json");
+        if hinted.is_file() {
+            let _ = std::fs::remove_file(&hinted);
+        }
+    }
+    let store = SettingsStore::default();
+    if let Ok(mut settings) = store.load() {
+        settings.relay_profiles.clear();
+        settings.active_relay_id.clear();
+        let _ = store.save(&settings);
+    }
+}
+
 #[async_trait]
 impl ProviderPlugin for CodexProviderPlugin {
     fn descriptor(&self) -> PluginDescriptor {
@@ -110,27 +199,44 @@ impl ProviderPlugin for CodexProviderPlugin {
 
     fn detect_host_installation(&self) -> HostClientDetection {
         let settings = SettingsStore::default().load().unwrap_or_default();
-        let configured = Some(settings.codex_app_path.trim())
+        let custom_path_value = settings.codex_app_path.trim().to_string();
+        let configured = Some(custom_path_value.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.exists());
         let detected = configured.or_else(swivox_core::app_paths::find_latest_codex_app_dir_default);
         let running = is_codex_process_running();
-        match detected {
-            Some(path) => HostClientDetection {
-                found: true,
-                running,
-                version: read_macos_plist_version(&path),
-                path: Some(path.display().to_string()),
-                extra_badge: None,
-            },
-            None => HostClientDetection {
-                found: false,
-                running,
-                version: None,
-                path: None,
-                extra_badge: None,
-            },
+        let (found, version, path_str) = match detected {
+            Some(path) => (
+                true,
+                read_macos_plist_version(&path),
+                Some(path.display().to_string()),
+            ),
+            None => (false, None, None),
+        };
+        let target = LaunchTargetStatus {
+            key: "codex".to_string(),
+            label_zh: "Codex".to_string(),
+            label_en: "Codex".to_string(),
+            found,
+            running,
+            path: path_str.clone(),
+            version: version.clone(),
+            pid: None,
+            extra_badge: None,
+            custom_path_value,
+        };
+        HostClientDetection {
+            found,
+            running,
+            version,
+            path: path_str,
+            extra_badge: None,
+            targets: vec![target],
+            health_cards: Vec::new(),
+            launch_conflict: false,
+            launch_conflict_note_zh: None,
+            launch_conflict_note_en: None,
         }
     }
 
@@ -175,17 +281,42 @@ impl ProviderPlugin for CodexProviderPlugin {
         if !purge_user_data {
             return Ok(());
         }
-        // 仅清理 Swivox 自身在 ~/.swivox 下的 Codex 账号与供应商配置，绝不触碰用户真实的 ~/.codex 目录
-        let oa_path = swivox_core::paths::default_official_accounts_path();
-        if oa_path.is_file() {
-            let _ = std::fs::remove_file(&oa_path);
-        }
-        let store = SettingsStore::default();
-        if let Ok(mut settings) = store.load() {
-            settings.relay_profiles.clear();
-            settings.active_relay_id.clear();
-            let _ = store.save(&settings);
-        }
+        purge_codex_local_data(None);
         Ok(())
+    }
+
+    fn collect_lamplighter_accounts(&self) -> Vec<PluginLamplighterAccount> {
+        collect_codex_lamplighter_accounts()
+    }
+
+    fn cache_roots(&self) -> Vec<PluginCacheRootSpec> {
+        collect_codex_cache_roots()
+    }
+}
+
+pub struct CodexStdioRpcHandler;
+
+#[async_trait]
+impl StdioPluginHandler for CodexStdioRpcHandler {
+    async fn handle(
+        &self,
+        method: &str,
+        _params: Value,
+        ctx: &PluginRuntimeContext,
+    ) -> anyhow::Result<Value> {
+        let provider = CodexProviderPlugin;
+        match method {
+            "host.detect" => Ok(serde_json::to_value(provider.detect_host_installation())?),
+            "host.runtime_summary" => Ok(serde_json::to_value(provider.runtime_summary())?),
+            "host.cache_roots" => Ok(serde_json::to_value(provider.cache_roots())?),
+            "lamplighter.accounts" => {
+                Ok(serde_json::to_value(provider.collect_lamplighter_accounts())?)
+            }
+            "lifecycle.purge_data" => {
+                purge_codex_local_data(Some(&ctx.swivox_dir));
+                Ok(json!({ "purged": true }))
+            }
+            other => bail!("Codex 插件不支持的 RPC 方法: {other}"),
+        }
     }
 }

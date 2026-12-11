@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "repository": "aurorax-neo/swivox",
+  "plugins": [
+    {
+      "id": "codex",
+      "name": "Codex",
+      "vendor": "OpenAI",
+      "version": "0.2.5",
+      "official": true,
+      "minHostVersion": "0.2.5",
+      "summaryZh": "OpenAI Codex / ChatGPT Desktop 多官方账号与配额、第三方 API 供应商切换、每模型上下文窗口、多开、会话、MCP 与 Skills 管理。",
+      "summaryEn": "OpenAI Codex / ChatGPT Desktop multi-account & quota, API relay profiles, per-model context limits, multi-instance, sessions, MCP & Skills.",
+      "capabilitiesZh": [
+        "多官方账号 OAuth & 配额",
+        "第三方 API 供应商切换",
+        "每模型窗口 & 自动压缩",
+        "协议代理 & 自动接管",
+        "MCP / Skills / 本地会话",
+        "5h 窗口自动点火"
+      ],
+      "capabilitiesEn": [
+        "Multi-Account OAuth & Quota",
+        "3rd-Party API Relay",
+        "Per-Model Context Limits",
+        "Protocol Proxy & Takeover",
+        "MCP / Skills / Sessions",
+        "5h Auto-Ignition"
+      ],
+      "supportedPlatforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "packages": {
+        "macos-arm64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-macos-arm64.zip"
+        },
+        "macos-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-macos-x64.zip"
+        },
+        "windows-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-windows-x64.zip"
+        }
+      }
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "vendor": "Google DeepMind",
+      "version": "0.2.5",
+      "official": true,
+      "minHostVersion": "0.2.5",
+      "summaryZh": "Google Antigravity 桌面版与 IDE 多账号 OAuth、三端点 5h/7d 配额、state.vscdb + Keyring 热切号、设备指纹隔离与免 TUN 代理启动。",
+      "summaryEn": "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota, state.vscdb + Keyring hot switch, device fingerprint isolation & proxy launch.",
+      "capabilitiesZh": [
+        "Google OAuth PKCE 多账号",
+        "三端点 5h/7d 实时配额",
+        "state.vscdb + Keyring 热切号",
+        "每号独立设备指纹隔离",
+        "桌面版 / IDE 免 TUN 代理启动",
+        "5h 分组自动点火"
+      ],
+      "capabilitiesEn": [
+        "Google OAuth PKCE Accounts",
+        "5h/7d Cloud Code Quota",
+        "state.vscdb + Keyring Switch",
+        "Device Fingerprint Isolation",
+        "Proxy-Free Isolated Launch",
+        "5h Group Auto-Ignition"
+      ],
+      "supportedPlatforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "packages": {
+        "macos-arm64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-macos-arm64.zip"
+        },
+        "macos-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-macos-x64.zip"
+        },
+        "windows-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-windows-x64.zip"
+        }
+      }
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "vendor": "Google",
+      "version": "0.2.5",
+      "official": true,
+      "minHostVersion": "0.2.5",
+      "summaryZh": "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生一键切号、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
+      "summaryEn": "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, native account switching, proxy-free launch, bundled MCP servers & Skills.",
+      "capabilitiesZh": [
+        "Gemini 原生 OAuth PKCE 多账号",
+        "Gemini 独立 5h / 7d 额度监控",
+        "原生 --refresh_token 一键切号",
+        "Gemini.app 免 TUN 代理启动",
+        "5 个内置官方 MCP 一键挂载",
+        "~/.gemini/config/skills 管理"
+      ],
+      "capabilitiesEn": [
+        "Native Gemini OAuth PKCE Accounts",
+        "Independent 5h / 7d Gemini Quota",
+        "Native --refresh_token Switching",
+        "Proxy-Free Isolated Launch",
+        "5 Bundled Official MCP Servers",
+        "~/.gemini/config/skills Manager"
+      ],
+      "supportedPlatforms": [
+        "macOS"
+      ],
+      "packages": {
+        "macos-arm64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-gemini-macos-arm64.zip"
+        },
+        "macos-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-gemini-macos-x64.zip"
+        }
+      }
+    }
+  ]
+}

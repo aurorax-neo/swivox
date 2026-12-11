@@ -1,0 +1,119 @@
+{
+  "apiVersion": 1,
+  "id": "antigravity",
+  "name": "Antigravity",
+  "vendor": "Google DeepMind",
+  "version": "0.2.5",
+  "minHostVersion": "0.2.5",
+  "icon": "icon.svg",
+  "entrypoint": {
+    "macos-arm64": "bin/swivox-plugin-antigravity",
+    "macos-x64": "bin/swivox-plugin-antigravity",
+    "windows-x64": "bin/swivox-plugin-antigravity.exe",
+    "any": "bin/swivox-plugin-antigravity"
+  },
+  "summaryZh": "Google Antigravity 桌面版与 IDE 多账号 OAuth、三端点 5h/7d 配额、state.vscdb + Keyring 热切号、设备指纹隔离与免 TUN 代理启动。",
+  "summaryEn": "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota, state.vscdb + Keyring hot switch, device fingerprint isolation & proxy launch.",
+  "capabilitiesZh": [
+    "Google OAuth PKCE 多账号",
+    "三端点 5h/7d 实时配额",
+    "state.vscdb + Keyring 热切号",
+    "每号独立设备指纹隔离",
+    "桌面版 / IDE 免 TUN 代理启动",
+    "5h 分组自动点火"
+  ],
+  "capabilitiesEn": [
+    "Google OAuth PKCE Accounts",
+    "5h/7d Cloud Code Quota",
+    "state.vscdb + Keyring Switch",
+    "Device Fingerprint Isolation",
+    "Proxy-Free Isolated Launch",
+    "5h Group Auto-Ignition"
+  ],
+  "supportedPlatforms": ["macOS", "Windows", "Linux"],
+  "uiMode": "standard",
+  "features": {
+    "accounts": {
+      "oauth": true,
+      "oauthClients": [
+        {
+          "key": "personal",
+          "labelZh": "Google 个人账号 OAuth",
+          "labelEn": "Google Personal OAuth"
+        },
+        {
+          "key": "gcp",
+          "labelZh": "Google Cloud / Workspace OAuth",
+          "labelEn": "Google Cloud / Workspace OAuth"
+        }
+      ],
+      "tokenImport": true,
+      "localScanImportLabelZh": "扫描本机导入",
+      "localScanImportLabelEn": "Scan Local Accounts",
+      "export": true,
+      "switchModes": [
+        {
+          "key": "hot_switch",
+          "labelZh": "桌面热切",
+          "labelEn": "Desktop Hot Switch",
+          "primary": true
+        },
+        {
+          "key": "ide_restart",
+          "labelZh": "切至 IDE",
+          "labelEn": "Switch IDE",
+          "primary": false
+        },
+        {
+          "key": "write_only",
+          "labelZh": "仅写凭据",
+          "labelEn": "Write Only",
+          "primary": false
+        }
+      ]
+    },
+    "launchTargets": [
+      {
+        "key": "desktop",
+        "labelZh": "Antigravity 桌面版",
+        "labelEn": "Antigravity Desktop",
+        "customPathPlaceholder": "/Applications/Antigravity.app"
+      },
+      {
+        "key": "ide",
+        "labelZh": "Antigravity IDE",
+        "labelEn": "Antigravity IDE",
+        "customPathPlaceholder": "/Applications/Antigravity IDE.app"
+      }
+    ],
+    "proxySlots": [
+      {
+        "slot": "antigravity_oauth",
+        "labelZh": "Antigravity OAuth 登录代理",
+        "labelEn": "Antigravity OAuth Proxy"
+      },
+      {
+        "slot": "antigravity_desktop",
+        "labelZh": "Antigravity 桌面版代理",
+        "labelEn": "Antigravity Desktop Proxy"
+      },
+      {
+        "slot": "antigravity_ide",
+        "labelZh": "Antigravity IDE 代理",
+        "labelEn": "Antigravity IDE Proxy"
+      },
+      {
+        "slot": "antigravity_ignition",
+        "labelZh": "Antigravity 点火与额度监控代理",
+        "labelEn": "Antigravity Ignition & Quota Proxy"
+      }
+    ],
+    "mcp": false,
+    "skills": false,
+    "lamplighter": {
+      "clientId": "antigravity",
+      "supportsIgnition": true,
+      "quotaGroups": ["Gemini", "Claude / GPT"]
+    }
+  }
+}

@@ -76,8 +76,13 @@ jobs:
           }
           if (-not $makensis) { throw "NSIS 安装失败或编译器不可用，停止发布构建。" }
 
-      - name: Build application
-        run: cargo build --release -p swivox-gpui --bin swivox
+      - name: Build application and standalone plugins
+        run: |
+          cargo build --release -p swivox-gpui --bin swivox
+          cargo build --release -p swivox-plugin-codex -p swivox-plugin-antigravity
+
+      - name: Package Windows standalone plugin zips
+        run: node scripts/package-plugins.mjs --platform windows-x64 --bin-dir target/release
       - name: Stage Windows app files
         shell: pwsh
         run: |
@@ -125,6 +130,7 @@ jobs:
           files: |
             dist/windows/*.exe
             dist/windows/*.zip
+            dist/plugins/*.zip
 
   macos-dmg:
     if: github.event_name == 'push' || inputs.platform != 'windows'
@@ -229,6 +235,16 @@ jobs:
             export MACOS_NOTARY_PROFILE="swivox-notary"
           fi
           cargo build --release --target "${{ matrix.target }}" -p swivox-gpui --bins
+          cargo build --release --target "${{ matrix.target }}" -p swivox-plugin-codex -p swivox-plugin-antigravity -p swivox-plugin-gemini
+          for pbin in swivox-plugin-codex swivox-plugin-antigravity swivox-plugin-gemini; do
+            pbin_path="target/${{ matrix.target }}/release/$pbin"
+            if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+              codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$pbin_path"
+            else
+              codesign --force --sign - "$pbin_path"
+            fi
+          done
+          node scripts/package-plugins.mjs --platform "macos-${{ matrix.arch }}" --bin-dir "target/${{ matrix.target }}/release"
           # 若配置了 MACOS_SIGNING_IDENTITY 则走正式签名+公证，未配置则自动回退 ad-hoc 签名。
           BINARY_DIR="target/${{ matrix.target }}/release" bash scripts/installer/macos/package-dmg.sh "$VERSION" "${{ matrix.arch }}"
       - name: Verify macOS bundle structure
@@ -303,6 +319,7 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             dist/macos/*.dmg
+            dist/plugins/*.zip
 
   latest-json:
     name: Upload static latest.json
@@ -313,7 +330,12 @@ jobs:
       - windows-installer
       - macos-dmg
     steps:
-      - name: Generate latest.json
+      - name: Checkout repository manifests for plugins-index.json
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Generate latest.json and plugins-index.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -322,11 +344,12 @@ jobs:
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "$REPO" --json assets,body,tagName,url > release.json
-          # 下载全部附件计算 SHA-256，写入 latest.json 供客户端更新前校验完整性。
+          # 下载全部附件计算 SHA-256，写入 latest.json 与 plugins-index.json 供客户端校验完整性。
           mkdir -p release-assets
           gh release download "$TAG" --repo "$REPO" --dir release-assets --clobber
           node <<'NODE'
           const fs = require("fs");
+          const path = require("path");
           const crypto = require("crypto");
           const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
           const repo = process.env.REPO;
@@ -336,7 +359,15 @@ jobs:
             "Swivox-" + version + "-windows-x64-setup.exe",
             "Swivox-" + version + "-windows-x64.zip",
             "Swivox-" + version + "-macos-arm64.dmg",
-            "Swivox-" + version + "-macos-x64.dmg"
+            "Swivox-" + version + "-macos-x64.dmg",
+            "swivox-plugin-codex-macos-arm64.zip",
+            "swivox-plugin-codex-macos-x64.zip",
+            "swivox-plugin-codex-windows-x64.zip",
+            "swivox-plugin-antigravity-macos-arm64.zip",
+            "swivox-plugin-antigravity-macos-x64.zip",
+            "swivox-plugin-antigravity-windows-x64.zip",
+            "swivox-plugin-gemini-macos-arm64.zip",
+            "swivox-plugin-gemini-macos-x64.zip"
           ];
           for (const name of required) {
             if (!(release.assets || []).some((asset) => asset.name === name && asset.size > 0)) {
@@ -346,30 +377,74 @@ jobs:
           const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
           const assets = (release.assets || [])
             .map((asset) => asset.name)
-            .filter((name) => name !== "latest.json")
+            .filter((name) => name !== "latest.json" && name !== "plugins-index.json")
             .map((name) => {
               const file = `release-assets/${name}`;
-              const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-              return { name, url: `${baseUrl}/${encodeURIComponent(name)}`, sha256 };
+              const buf = fs.readFileSync(file);
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              return { name, sizeBytes: buf.length, url: `${baseUrl}/${encodeURIComponent(name)}`, sha256 };
             });
           const payload = {
             version: `v${version}`,
             // 草稿的 release.url 是临时 untagged 地址，静态元数据必须使用正式 tag 链接。
             url: `https://github.com/${repo}/releases/tag/${tag}`,
             body: release.body || "",
-            assets
+            assets: assets.map(({ name, url, sha256 }) => ({ name, url, sha256 }))
           };
           fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
+
+          const pluginCrates = [
+            { id: "codex", dir: "crates/swivox-plugin-codex", targets: ["macos-arm64", "macos-x64", "windows-x64"] },
+            { id: "antigravity", dir: "crates/swivox-plugin-antigravity", targets: ["macos-arm64", "macos-x64", "windows-x64"] },
+            { id: "gemini", dir: "crates/swivox-plugin-gemini", targets: ["macos-arm64", "macos-x64"] }
+          ];
+          const plugins = pluginCrates.map((spec) => {
+            const manifest = JSON.parse(fs.readFileSync(path.join(spec.dir, "plugin.json"), "utf8"));
+            const packages = {};
+            for (const plat of spec.targets) {
+              const zipName = `swivox-plugin-${spec.id}-${plat}.zip`;
+              const found = assets.find((a) => a.name === zipName);
+              if (found) {
+                packages[plat] = {
+                  url: found.url,
+                  sha256: found.sha256,
+                  sizeBytes: found.sizeBytes
+                };
+              }
+            }
+            return {
+              id: manifest.id,
+              name: manifest.name,
+              vendor: manifest.vendor,
+              version,
+              official: true,
+              minHostVersion: manifest.minHostVersion || version,
+              summaryZh: manifest.summaryZh,
+              summaryEn: manifest.summaryEn,
+              capabilitiesZh: manifest.capabilitiesZh,
+              capabilitiesEn: manifest.capabilitiesEn,
+              supportedPlatforms: manifest.supportedPlatforms,
+              packages
+            };
+          });
+          const pluginsIndex = {
+            schemaVersion: 1,
+            repository: repo,
+            updatedAt: new Date().toISOString(),
+            plugins
+          };
+          fs.writeFileSync("plugins-index.json", `${JSON.stringify(pluginsIndex, null, 2)}\n`);
           NODE
           cat latest.json
+          cat plugins-index.json
 
-      - name: Upload latest.json
+      - name: Upload latest.json and plugins-index.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}
           REPO: ${{ github.repository }}
         shell: bash
-        run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"
+        run: gh release upload "$TAG" latest.json plugins-index.json --clobber --repo "$REPO"
 
       - name: Publish prepared Release
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.draft && inputs.publish)) && needs.windows-installer.result == 'success' && needs.macos-dmg.result == 'success'

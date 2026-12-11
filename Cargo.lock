@@ -7758,10 +7758,13 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
+ "directories",
  "serde",
  "serde_json",
  "swivox-core",
  "swivox-plugin-api",
+ "tempfile",
  "tokio",
 ]
 
@@ -7782,10 +7785,12 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
+ "directories",
  "serde",
  "serde_json",
  "swivox-core",
  "swivox-plugin-api",
+ "tempfile",
  "tokio",
 ]
 

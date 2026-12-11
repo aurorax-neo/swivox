@@ -6,9 +6,13 @@
       "id": "codex",
       "name": "Codex",
       "vendor": "OpenAI",
-      "version": "0.2.5",
+      "version": "0.3.0",
+      "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
+      "releaseTag": "plugin-codex-v0.3.0",
+      "changelogZh": "独立版本体系首发：与 Swivox 主体解耦独立发版，支持冒烟自检与一键回退上一版本。",
+      "changelogEn": "Initial independent plugin release: decoupled from Swivox host versioning with smoke-test auto-rollback.",
       "summaryZh": "OpenAI Codex / ChatGPT Desktop 多官方账号与配额、第三方 API 供应商切换、每模型上下文窗口、多开、会话、MCP 与 Skills 管理。",
       "summaryEn": "OpenAI Codex / ChatGPT Desktop multi-account & quota, API relay profiles, per-model context limits, multi-instance, sessions, MCP & Skills.",
       "capabilitiesZh": [
@@ -34,13 +38,13 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-codex-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-windows-x64.zip"
         }
       }
     },
@@ -48,9 +52,13 @@
       "id": "antigravity",
       "name": "Antigravity",
       "vendor": "Google DeepMind",
-      "version": "0.2.5",
+      "version": "0.3.0",
+      "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
+      "releaseTag": "plugin-antigravity-v0.3.0",
+      "changelogZh": "独立版本体系首发：与 Swivox 主体解耦独立发版，支持冒烟自检与一键回退上一版本。",
+      "changelogEn": "Initial independent plugin release: decoupled from Swivox host versioning with smoke-test auto-rollback.",
       "summaryZh": "Google Antigravity 桌面版与 IDE 多账号 OAuth、三端点 5h/7d 配额、state.vscdb + Keyring 热切号、设备指纹隔离与免 TUN 代理启动。",
       "summaryEn": "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota, state.vscdb + Keyring hot switch, device fingerprint isolation & proxy launch.",
       "capabilitiesZh": [
@@ -76,13 +84,13 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-antigravity-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-windows-x64.zip"
         }
       }
     },
@@ -90,9 +98,13 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.2.5",
+      "version": "0.3.0",
+      "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
+      "releaseTag": "plugin-gemini-v0.3.0",
+      "changelogZh": "独立版本体系首发：与 Swivox 主体解耦独立发版，支持冒烟自检与一键回退上一版本。",
+      "changelogEn": "Initial independent plugin release: decoupled from Swivox host versioning with smoke-test auto-rollback.",
       "summaryZh": "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生一键切号、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
       "summaryEn": "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, native account switching, proxy-free launch, bundled MCP servers & Skills.",
       "capabilitiesZh": [
@@ -116,10 +128,10 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-gemini-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.0/swivox-plugin-gemini-v0.3.0-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/latest/download/swivox-plugin-gemini-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.0/swivox-plugin-gemini-v0.3.0-macos-x64.zip"
         }
       }
     }

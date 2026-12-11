@@ -16,6 +16,8 @@ fn codex_plugin_json_manifest_is_valid_and_declares_codex_native_ui_mode() {
         serde_json::from_str(raw).expect("parse codex plugin.json");
     manifest.validate().expect("validate codex plugin.json");
     assert_eq!(manifest.id, "codex");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.version, "0.3.0");
     assert_eq!(manifest.ui_mode, PluginUiMode::CodexNative);
     let ll = manifest.features.lamplighter.expect("codex lamplighter");
     assert_eq!(ll.client_id, "codex");

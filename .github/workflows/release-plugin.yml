@@ -1,0 +1,269 @@
+name: Release standalone plugin
+
+on:
+  push:
+    tags:
+      - "plugin-*-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "单插件发版标签（例如 plugin-gemini-v0.3.1）"
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify-tag:
+    name: Verify single-plugin tag & SemVer
+    runs-on: ubuntu-latest
+    outputs:
+      plugin_id: ${{ steps.meta.outputs.plugin_id }}
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      crate_name: ${{ steps.meta.outputs.crate_name }}
+      macos_only: ${{ steps.meta.outputs.macos_only }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Validate plugin Cargo.toml and plugin.json against tag
+        id: meta
+        run: |
+          node scripts/plugin-version.mjs verify \
+            --tag "${{ env.RELEASE_TAG }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  macos-plugin:
+    name: Build macOS plugin (${{ matrix.arch }})
+    needs: verify-tag
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Import Developer ID certificate
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERT_P12:-}" ] || [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            echo "note: 未配置 MACOS_CERT_P12 / MACOS_SIGNING_IDENTITY，使用 ad-hoc 签名"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Install Developer ID intermediate certificate
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERT_P12:-}" ] || [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            exit 0
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            -k "$RUNNER_TEMP/signing.keychain-db" -T /usr/bin/codesign
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ needs.verify-tag.outputs.plugin_id }}-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - name: Build, codesign & package standalone plugin
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          CRATE_NAME: ${{ needs.verify-tag.outputs.crate_name }}
+          PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.target }}" -p "$CRATE_NAME"
+          BIN_PATH="target/${{ matrix.target }}/release/$CRATE_NAME"
+          if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$BIN_PATH"
+          else
+            codesign --force --sign - "$BIN_PATH"
+          fi
+          node scripts/package-plugins.mjs \
+            --plugin "$PLUGIN_ID" \
+            --platform "macos-${{ matrix.arch }}" \
+            --bin-dir "target/${{ matrix.target }}/release" \
+            --expect-version "$PLUGIN_VERSION"
+
+      - name: Upload macOS plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zip-macos-${{ matrix.arch }}
+          path: dist/plugins/swivox-plugin-${{ needs.verify-tag.outputs.plugin_id }}-v${{ needs.verify-tag.outputs.version }}-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  windows-plugin:
+    name: Build Windows plugin (x64)
+    needs: verify-tag
+    if: needs.verify-tag.outputs.macos_only != 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ needs.verify-tag.outputs.plugin_id }}-win-x64
+          cache-on-failure: true
+
+      - name: Build & package Windows standalone plugin
+        env:
+          CRATE_NAME: ${{ needs.verify-tag.outputs.crate_name }}
+          PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          cargo build --release -p ${{ env.CRATE_NAME }}
+          node scripts/package-plugins.mjs --plugin ${{ env.PLUGIN_ID }} --platform windows-x64 --bin-dir target/release --expect-version ${{ env.PLUGIN_VERSION }}
+
+      - name: Upload Windows plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zip-windows-x64
+          path: dist/plugins/swivox-plugin-${{ needs.verify-tag.outputs.plugin_id }}-v${{ needs.verify-tag.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  publish-and-update-catalog:
+    name: Publish plugin release & merge plugins-catalog
+    needs:
+      - verify-tag
+      - macos-plugin
+      - windows-plugin
+    if: always() && needs.verify-tag.result == 'success' && needs.macos-plugin.result == 'success' && (needs.windows-plugin.result == 'success' || needs.windows-plugin.result == 'skipped')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-plugins-catalog
+      cancel-in-progress: false
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download built plugin archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update single-plugin GitHub Release (--latest=false)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-tag.outputs.release_tag }}
+          PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          TITLE="Swivox Plugin: ${PLUGIN_ID} v${PLUGIN_VERSION}"
+          NOTES="$(node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync(`crates/swivox-plugin-${process.env.PLUGIN_ID}/plugin.json`, "utf8"));
+            const lines = [`## ${m.name} Plugin v${m.version}`, ""];
+            if (m.minHostVersion) lines.push(`- 要求 Swivox 主体版本: \`>= v${m.minHostVersion}\``);
+            if (m.maxHostVersion) lines.push(`- 最高兼容主体版本: \`<= v${m.maxHostVersion}\``);
+            if (m.changelogZh) { lines.push("", "### 更新内容", m.changelogZh); }
+            if (m.changelogEn) { lines.push("", "### Changelog", m.changelogEn); }
+            process.stdout.write(lines.join("\n") + "\n");
+          ')"
+          printf "%s" "$NOTES" > "$RUNNER_TEMP/plugin-notes.md"
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*.zip --clobber --repo "$REPO"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/plugin-notes.md" --draft=false --latest=false --repo "$REPO"
+          else
+            gh release create "$TAG" release-assets/*.zip \
+              --title "$TITLE" \
+              --notes-file "$RUNNER_TEMP/plugin-notes.md" \
+              --verify-tag \
+              --latest=false \
+              --repo "$REPO"
+          fi
+
+      - name: Incrementally merge into rolling plugins-catalog Release (--latest=false)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-tag.outputs.release_tag }}
+          PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          CATALOG_TAG="plugins-catalog"
+          mkdir -p catalog-work
+          if gh release download "$CATALOG_TAG" --pattern "plugins-index.json" --dir catalog-work --clobber --repo "$REPO" 2>/dev/null; then
+            echo "Fetched existing plugins-index.json from $CATALOG_TAG"
+          else
+            cp plugins/index.json catalog-work/plugins-index.json
+          fi
+
+          node scripts/package-plugins.mjs \
+            --plugin "$PLUGIN_ID" \
+            --expect-version "$PLUGIN_VERSION" \
+            --release-tag "$TAG" \
+            --repo "$REPO" \
+            --merge-index catalog-work/plugins-index.json \
+            --release-assets-dir release-assets \
+            --out-index catalog-work/plugins-index.json
+
+          cat catalog-work/plugins-index.json
+
+          if gh release view "$CATALOG_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$CATALOG_TAG" catalog-work/plugins-index.json --clobber --repo "$REPO"
+            gh release edit "$CATALOG_TAG" --draft=false --latest=false --repo "$REPO"
+          else
+            git tag -f "$CATALOG_TAG" HEAD
+            git push origin "refs/tags/$CATALOG_TAG" --force
+            gh release create "$CATALOG_TAG" catalog-work/plugins-index.json \
+              --title "Swivox Official Plugins Rolling Catalog" \
+              --notes "Rolling aggregated index (plugins-index.json) for independently released Swivox provider plugins." \
+              --latest=false \
+              --repo "$REPO"
+          fi

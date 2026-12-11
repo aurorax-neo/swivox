@@ -17,6 +17,8 @@ fn antigravity_plugin_json_manifest_is_valid_and_declares_dual_targets_and_ignit
         serde_json::from_str(raw).expect("parse antigravity plugin.json");
     manifest.validate().expect("validate antigravity plugin.json");
     assert_eq!(manifest.id, "antigravity");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.version, "0.3.0");
     assert_eq!(manifest.features.launch_targets.len(), 2);
     let ll = manifest.features.lamplighter.expect("lamplighter spec");
     assert_eq!(ll.client_id, "antigravity");

@@ -7750,7 +7750,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-antigravity"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7777,7 +7777,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-codex"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7792,7 +7792,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-gemini"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

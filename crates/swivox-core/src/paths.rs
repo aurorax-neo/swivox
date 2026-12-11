@@ -184,6 +184,23 @@ pub fn default_plugin_installed_dir(plugin_id: &str) -> PathBuf {
     default_plugins_installed_dir().join(folder)
 }
 
+/// 插件升级回退备份根目录（`~/.swivox/plugins/rollback`，每个插件保留最近 1 个上一可用版本）。
+pub fn default_plugins_rollback_dir() -> PathBuf {
+    default_plugins_dir().join("rollback")
+}
+
+/// 指定插件的上一版本回退目录（`~/.swivox/plugins/rollback/<plugin_id>`）。
+pub fn default_plugin_rollback_dir(plugin_id: &str) -> PathBuf {
+    let safe: String = plugin_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let folder = if safe.is_empty() { "unknown" } else { safe.as_str() };
+    default_plugins_rollback_dir().join(folder)
+}
+
 /// 插件持久化用户数据根目录（`~/.swivox/plugins/data`，升级与默认卸载均保留）。
 pub fn default_plugins_data_dir() -> PathBuf {
     default_plugins_dir().join("data")

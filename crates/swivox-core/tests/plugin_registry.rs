@@ -353,3 +353,313 @@ done
     assert!(!data_file.exists());
     });
 }
+
+#[cfg(unix)]
+fn build_mock_rpc_plugin_zip(id: &str, version: &str, min_host: &str, broken: bool) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{
+            "apiVersion": 1,
+            "id": "{id}",
+            "name": "Mock {id}",
+            "vendor": "Swivox",
+            "version": "{version}",
+            "minHostVersion": "{min_host}",
+            "releaseTag": "plugin-{id}-v{version}",
+            "changelogZh": "版本 {version} 更新摘要",
+            "changelogEn": "Version {version} changelog",
+            "entrypoint": {{ "any": "bin/worker.sh" }},
+            "supportedPlatforms": ["macOS", "Linux"],
+            "uiMode": "standard"
+        }}"#
+    );
+    let script = if broken {
+        "#!/bin/sh\necho 'fatal startup crash' >&2\nexit 1\n".to_string()
+    } else {
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$req_id" ] && req_id=1
+  case "$line" in
+    *'"plugin.ping"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"pong":true,"apiVersion":1}}\n' "$req_id"
+      ;;
+    *'"lifecycle.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"shutdown":true}}\n' "$req_id"
+      exit 0
+      ;;
+    *'"host.detect"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"found":true,"running":false}}\n' "$req_id"
+      ;;
+    *'"host.runtime_summary"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountOrProfileCount":0,"homeDir":"/tmp","running":false}}\n' "$req_id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$req_id"
+      ;;
+  esac
+done
+"#
+        .to_string()
+    };
+    build_zip_bytes(&[
+        ("plugin.json", manifest.as_bytes()),
+        ("bin/worker.sh", script.as_bytes()),
+    ])
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_creates_rollback_slot_preserves_disabled_state_and_same_version_keeps_rollback() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_scope, state_dir) = ScopedStateDir::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    rt.block_on(async move {
+        let zip_030 = build_mock_rpc_plugin_zip("mock-ver", "0.3.0", "0.2.0", false);
+        let zip_031 = build_mock_rpc_plugin_zip("mock-ver", "0.3.1", "0.2.0", false);
+        let zip_032 = build_mock_rpc_plugin_zip("mock-ver", "0.3.2", "0.2.0", false);
+
+        install_plugin_from_zip_bytes(&zip_030, None, "official").expect("install 0.3.0");
+        assert_eq!(
+            swivox_core::plugin_installer::rollback_plugin_manifest("mock-ver"),
+            None
+        );
+
+        // Upgrade 0.3.0 -> 0.3.1 creates rollback slot 0.3.0
+        install_plugin_from_zip_bytes(&zip_031, None, "official").expect("upgrade 0.3.1");
+        assert_eq!(
+            swivox_core::plugin_registry::installed_plugin_manifest("mock-ver")
+                .unwrap()
+                .version,
+            "0.3.1"
+        );
+        assert_eq!(
+            swivox_core::plugin_installer::rollback_plugin_manifest("mock-ver")
+                .unwrap()
+                .version,
+            "0.3.0"
+        );
+
+        // Reinstalling identical version 0.3.1 must NOT clobber rollback 0.3.0
+        install_plugin_from_zip_bytes(&zip_031, None, "official").expect("reinstall 0.3.1");
+        assert_eq!(
+            swivox_core::plugin_installer::rollback_plugin_manifest("mock-ver")
+                .unwrap()
+                .version,
+            "0.3.0"
+        );
+
+        // Disable plugin and upgrade 0.3.1 -> 0.3.2: must stay Disabled and update rollback to 0.3.1
+        set_plugin_enabled("mock-ver", false)
+            .await
+            .expect("disable 0.3.1");
+        install_plugin_from_zip_bytes(&zip_032, None, "official")
+            .expect("upgrade disabled to 0.3.2");
+        assert_eq!(plugin_state("mock-ver"), PluginLifecycleState::Disabled);
+        let item = inspect_plugin_catalog()
+            .into_iter()
+            .find(|i| i.id == "mock-ver")
+            .expect("mock-ver catalog item");
+        assert_eq!(item.version, "0.3.2");
+        assert_eq!(item.rollback_version.as_deref(), Some("0.3.1"));
+
+        // Manual rollback restores 0.3.1 and clears rollback slot
+        let restored = swivox_core::plugin_installer::rollback_installed_plugin("mock-ver")
+            .await
+            .expect("manual rollback to 0.3.1");
+        assert_eq!(restored.version, "0.3.1");
+        assert_eq!(
+            swivox_core::plugin_registry::installed_plugin_manifest("mock-ver")
+                .unwrap()
+                .version,
+            "0.3.1"
+        );
+        assert!(!state_dir.join("plugins/rollback/mock-ver").exists());
+
+        // Uninstall also ensures any rollback dir is cleaned
+        install_plugin_from_zip_bytes(&zip_032, None, "official").unwrap();
+        assert!(state_dir.join("plugins/rollback/mock-ver").exists());
+        uninstall_plugin("mock-ver", true).await.unwrap();
+        assert!(!state_dir.join("plugins/rollback/mock-ver").exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_plugin_upgrade_failing_smoke_ping_auto_rolls_back_to_working_version() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_scope, _state_dir) = ScopedStateDir::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    rt.block_on(async move {
+        let zip_030 = build_mock_rpc_plugin_zip("mock-smoke", "0.3.0", "0.2.0", false);
+        let zip_031 = build_mock_rpc_plugin_zip("mock-smoke", "0.3.1", "0.2.0", false);
+        let zip_032_broken = build_mock_rpc_plugin_zip("mock-smoke", "0.3.2", "0.2.0", true);
+
+        install_plugin_from_zip_bytes(&zip_030, None, "official").unwrap();
+        install_plugin_from_zip_bytes(&zip_031, None, "official").unwrap();
+        assert!(is_plugin_enabled("mock-smoke"));
+
+        // Upgrading 0.3.1 -> broken 0.3.2 must fail smoke ping and automatically restore 0.3.1!
+        let err = install_plugin_from_zip_bytes(&zip_032_broken, None, "official")
+            .expect_err("broken 0.3.2 must fail smoke check");
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("0.3.1"),
+            "expected auto-rollback message referencing 0.3.1, got: {err_msg}"
+        );
+        assert_eq!(
+            swivox_core::plugin_registry::installed_plugin_manifest("mock-smoke")
+                .unwrap()
+                .version,
+            "0.3.1"
+        );
+        assert_eq!(plugin_state("mock-smoke"), PluginLifecycleState::Enabled);
+        swivox_core::plugin_runner::stop_plugin_worker("mock-smoke").await;
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn host_compatibility_falls_back_to_previous_releases_and_flags_blocked_upgrades() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_scope, state_dir) = ScopedStateDir::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    struct IndexEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for IndexEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", v),
+                    None => std::env::remove_var("SWIVOX_PLUGIN_INDEX_URL"),
+                }
+            }
+        }
+    }
+
+    let remote_dir = state_dir.join("remote-feed");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let zip_031 = build_mock_rpc_plugin_zip("mock-compat", "0.3.1", "0.2.0", false);
+    let zip_040 = build_mock_rpc_plugin_zip("mock-compat", "0.4.0", "99.0.0", false);
+    let sha_031 = format!("{:x}", Sha256::digest(&zip_031));
+    let sha_040 = format!("{:x}", Sha256::digest(&zip_040));
+    std::fs::write(
+        remote_dir.join("swivox-plugin-mock-compat-v0.3.1-any.zip"),
+        &zip_031,
+    )
+    .unwrap();
+    std::fs::write(
+        remote_dir.join("swivox-plugin-mock-compat-v0.4.0-any.zip"),
+        &zip_040,
+    )
+    .unwrap();
+
+    let index_path = remote_dir.join("index.json");
+    std::fs::write(
+        &index_path,
+        format!(
+            r#"{{
+                "schemaVersion": 1,
+                "repository": "aurorax-neo/swivox",
+                "plugins": [
+                    {{
+                        "id": "mock-compat",
+                        "name": "Mock Compat",
+                        "vendor": "Swivox",
+                        "version": "0.4.0",
+                        "apiVersion": 1,
+                        "official": true,
+                        "minHostVersion": "99.0.0",
+                        "releaseTag": "plugin-mock-compat-v0.4.0",
+                        "changelogZh": "v0.4.0 需新版主体",
+                        "packages": {{
+                            "any": {{
+                                "url": "swivox-plugin-mock-compat-v0.4.0-any.zip",
+                                "sha256": "{sha_040}",
+                                "sizeBytes": {}
+                            }}
+                        }},
+                        "previousReleases": [
+                            {{
+                                "version": "0.3.1",
+                                "apiVersion": 1,
+                                "minHostVersion": "0.2.0",
+                                "releaseTag": "plugin-mock-compat-v0.3.1",
+                                "changelogZh": "v0.3.1 兼容当前主体",
+                                "packages": {{
+                                    "any": {{
+                                        "url": "swivox-plugin-mock-compat-v0.3.1-any.zip",
+                                        "sha256": "{sha_031}",
+                                        "sizeBytes": {}
+                                    }}
+                                }}
+                            }}
+                        ]
+                    }}
+                ]
+            }}"#,
+            zip_040.len(),
+            zip_031.len()
+        ),
+    )
+    .unwrap();
+
+    let prev_idx = std::env::var_os("SWIVOX_PLUGIN_INDEX_URL");
+    unsafe {
+        std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", &index_path);
+    }
+    let _idx_guard = IndexEnvGuard(prev_idx);
+
+    rt.block_on(async move {
+        swivox_core::plugin_installer::refresh_remote_plugin_catalog(true)
+            .await
+            .expect("refresh local index");
+
+        // 1. Before installation: catalog identifies blocked latest 0.4.0 + compatible fallback 0.3.1
+        let item_before = inspect_plugin_catalog()
+            .into_iter()
+            .find(|i| i.id == "mock-compat")
+            .expect("mock-compat in catalog");
+        assert_eq!(item_before.blocked_latest_version.as_deref(), Some("0.4.0"));
+        assert_eq!(
+            item_before.compatible_install_version.as_deref(),
+            Some("0.3.1")
+        );
+        assert!(item_before.download_available);
+
+        // 2. Installing from catalog automatically installs compatible historical fallback 0.3.1!
+        let installed =
+            swivox_core::plugin_installer::install_plugin_from_catalog("mock-compat", None)
+                .await
+                .expect("install compatible fallback 0.3.1");
+        assert_eq!(installed.version, "0.3.1");
+
+        // 3. Once 0.3.1 is installed: update_available is None, blocked_latest_version is Some("0.4.0"),
+        //    and host_compatibility reports RequiresHostUpgrade(99.0.0)
+        let item_after = inspect_plugin_catalog()
+            .into_iter()
+            .find(|i| i.id == "mock-compat")
+            .expect("mock-compat after install");
+        assert_eq!(item_after.version, "0.3.1");
+        assert_eq!(item_after.update_available, None);
+        assert_eq!(item_after.blocked_latest_version.as_deref(), Some("0.4.0"));
+        assert_eq!(
+            item_after.host_compatibility,
+            swivox_plugin_api::PluginHostCompatibility::RequiresHostUpgrade {
+                required_min: "99.0.0".to_string(),
+                current_host: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        );
+        swivox_core::plugin_runner::stop_plugin_worker("mock-compat").await;
+    });
+}

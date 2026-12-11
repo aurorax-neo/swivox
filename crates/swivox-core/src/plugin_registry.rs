@@ -16,13 +16,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use swivox_plugin_api::{
-    HostClientDetection, PluginCacheRootSpec, PluginLamplighterAccount, PluginLifecycleState,
-    PluginPackageManifest, PluginRuntimeSummary, PluginUiMode, current_platform_target,
-    is_valid_plugin_id,
+    HostClientDetection, PLUGIN_API_VERSION, PluginCacheRootSpec, PluginHostCompatibility,
+    PluginLamplighterAccount, PluginLifecycleState, PluginPackageManifest, PluginRuntimeSummary,
+    PluginUiMode, current_platform_target, evaluate_host_compatibility, is_valid_plugin_id,
 };
 
 use crate::plugin_installer::{
-    compare_semver_newer, load_cached_remote_catalog, remove_managed_subdir_safely,
+    HOST_VERSION, compare_semver_newer, load_cached_remote_catalog, remove_managed_subdir_safely,
+    resolve_compatible_remote_release_for_host, rollback_plugin_manifest,
 };
 
 pub const KNOWN_OFFICIAL_PLUGIN_IDS: [&str; 3] = ["codex", "antigravity", "gemini"];
@@ -386,6 +387,12 @@ pub async fn uninstall_plugin(
         remove_managed_subdir_safely(&installed_root, &inst_dir)?;
     }
 
+    let rollback_root = crate::paths::default_plugins_rollback_dir();
+    let rb_dir = crate::paths::default_plugin_rollback_dir(&id);
+    if rb_dir.exists() {
+        let _ = remove_managed_subdir_safely(&rollback_root, &rb_dir);
+    }
+
     if purge_user_data {
         let data_root = crate::paths::default_plugins_data_dir();
         let data_dir = crate::paths::default_plugin_data_dir(&id);
@@ -427,10 +434,28 @@ pub struct PluginCatalogItem {
     pub name: String,
     pub vendor: String,
     pub version: String,
+    pub host_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_available: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_version: Option<String>,
+    pub host_compatibility: PluginHostCompatibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatible_install_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
     pub official: bool,
     pub source_label: String,
     pub state: PluginLifecycleState,
@@ -558,11 +583,72 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 _ => PluginLifecycleState::Enabled,
             };
             let remote_ver = rem_opt.map(|r| r.entry.version.clone());
-            let update_available = remote_ver
-                .as_deref()
-                .filter(|rv| compare_semver_newer(&manifest.version, rv))
-                .map(ToString::to_string);
-            let pkg_asset = rem_opt.and_then(|r| r.entry.resolve_package(platform));
+            let (host_compatibility, resolved_rel) = match rem_opt {
+                Some(r) => {
+                    resolve_compatible_remote_release_for_host(&r.entry, HOST_VERSION, platform)
+                }
+                None => (
+                    evaluate_host_compatibility(
+                        HOST_VERSION,
+                        PLUGIN_API_VERSION,
+                        manifest.api_version,
+                        manifest.min_host_version.as_deref(),
+                        manifest.max_host_version.as_deref(),
+                    ),
+                    None,
+                ),
+            };
+            let update_available = resolved_rel
+                .as_ref()
+                .filter(|rel| {
+                    compare_semver_newer(&manifest.version, &rel.version)
+                        && rel.resolve_package(platform).is_some()
+                })
+                .map(|rel| rel.version.clone());
+            let blocked_latest_version = rem_opt
+                .filter(|r| {
+                    !host_compatibility.is_compatible()
+                        && compare_semver_newer(&manifest.version, &r.entry.version)
+                })
+                .map(|r| r.entry.version.clone());
+            let compatible_install_version = update_available.clone();
+            let rollback_version = rollback_plugin_manifest(&id).map(|m| m.version);
+            let pkg_asset = resolved_rel
+                .as_ref()
+                .and_then(|rel| rel.resolve_package(platform))
+                .or_else(|| rem_opt.and_then(|r| r.entry.resolve_package(platform)));
+
+            // 若有可升级或被主体版本阻断的远程新版，优先展示该新版的更新说明，否则展示当前已装版本的说明
+            let (changelog_zh, changelog_en, release_tag) = if update_available.is_some() {
+                let rel = resolved_rel.as_ref();
+                (
+                    rel.and_then(|r| r.changelog_zh.clone())
+                        .or_else(|| manifest.changelog_zh.clone()),
+                    rel.and_then(|r| r.changelog_en.clone())
+                        .or_else(|| manifest.changelog_en.clone()),
+                    rel.and_then(|r| r.release_tag.clone())
+                        .or_else(|| manifest.release_tag.clone()),
+                )
+            } else if blocked_latest_version.is_some() {
+                (
+                    rem_opt
+                        .and_then(|r| r.entry.changelog_zh.clone())
+                        .or_else(|| manifest.changelog_zh.clone()),
+                    rem_opt
+                        .and_then(|r| r.entry.changelog_en.clone())
+                        .or_else(|| manifest.changelog_en.clone()),
+                    rem_opt
+                        .and_then(|r| r.entry.release_tag.clone())
+                        .or_else(|| manifest.release_tag.clone()),
+                )
+            } else {
+                (
+                    manifest.changelog_zh.clone(),
+                    manifest.changelog_en.clone(),
+                    manifest.release_tag.clone(),
+                )
+            };
+
             // 仅依据受信任安装来源与官方源标记判定 official，禁止信任第三方 index.json 自声明的 entry.official
             let official = match rec_opt.and_then(|r| r.source.as_deref()) {
                 Some(src) => src == "official",
@@ -583,8 +669,18 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 name: manifest.name.clone(),
                 vendor: manifest.vendor.clone(),
                 version: manifest.version.clone(),
+                host_version: HOST_VERSION.to_string(),
                 remote_version: remote_ver,
                 update_available,
+                min_host_version: manifest.min_host_version.clone(),
+                max_host_version: manifest.max_host_version.clone(),
+                host_compatibility,
+                blocked_latest_version,
+                compatible_install_version,
+                rollback_version,
+                changelog_zh,
+                changelog_en,
+                release_tag,
                 official,
                 source_label,
                 state,
@@ -604,14 +700,58 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 runtime,
             });
         } else if let Some(rem) = rem_opt {
-            let pkg_asset = rem.entry.resolve_package(platform);
+            let (host_compatibility, resolved_rel) =
+                resolve_compatible_remote_release_for_host(&rem.entry, HOST_VERSION, platform);
+            let pkg_asset = resolved_rel
+                .as_ref()
+                .and_then(|rel| rel.resolve_package(platform));
+            let blocked_latest_version =
+                (!host_compatibility.is_compatible()).then(|| rem.entry.version.clone());
+            let compatible_install_version = resolved_rel
+                .as_ref()
+                .filter(|rel| rel.resolve_package(platform).is_some())
+                .map(|rel| rel.version.clone());
+            let display_ver = compatible_install_version
+                .clone()
+                .unwrap_or_else(|| rem.entry.version.clone());
+            let min_host_version = resolved_rel
+                .as_ref()
+                .and_then(|r| r.min_host_version.clone())
+                .or_else(|| rem.entry.min_host_version.clone());
+            let max_host_version = resolved_rel
+                .as_ref()
+                .and_then(|r| r.max_host_version.clone())
+                .or_else(|| rem.entry.max_host_version.clone());
+            let changelog_zh = resolved_rel
+                .as_ref()
+                .and_then(|r| r.changelog_zh.clone())
+                .or_else(|| rem.entry.changelog_zh.clone());
+            let changelog_en = resolved_rel
+                .as_ref()
+                .and_then(|r| r.changelog_en.clone())
+                .or_else(|| rem.entry.changelog_en.clone());
+            let release_tag = resolved_rel
+                .as_ref()
+                .and_then(|r| r.release_tag.clone())
+                .or_else(|| rem.entry.release_tag.clone());
+
             out.push(PluginCatalogItem {
                 id: rem.entry.id.clone(),
                 name: rem.entry.name.clone(),
                 vendor: rem.entry.vendor.clone(),
-                version: rem.entry.version.clone(),
+                version: display_ver,
+                host_version: HOST_VERSION.to_string(),
                 remote_version: Some(rem.entry.version.clone()),
                 update_available: None,
+                min_host_version,
+                max_host_version,
+                host_compatibility,
+                blocked_latest_version,
+                compatible_install_version,
+                rollback_version: None,
+                changelog_zh,
+                changelog_en,
+                release_tag,
                 official: rem.official_source,
                 source_label: rem.source_name.clone(),
                 state: PluginLifecycleState::NotInstalled,
@@ -641,9 +781,19 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 id: id.clone(),
                 name: name.to_string(),
                 vendor: vendor.to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                version: HOST_VERSION.to_string(),
+                host_version: HOST_VERSION.to_string(),
                 remote_version: None,
                 update_available: None,
+                min_host_version: Some(HOST_VERSION.to_string()),
+                max_host_version: None,
+                host_compatibility: PluginHostCompatibility::Compatible,
+                blocked_latest_version: None,
+                compatible_install_version: None,
+                rollback_version: None,
+                changelog_zh: None,
+                changelog_en: None,
+                release_tag: None,
                 official: true,
                 source_label: "Swivox Official (aurorax-neo/swivox)".to_string(),
                 state: PluginLifecycleState::NotInstalled,

@@ -1,5 +1,6 @@
 //! 插件仓库目录拉取（`aurorax-neo/swivox` + 自定义第三方源）、SHA-256 校验与安全 `.zip` / 本地目录安装器。
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -7,17 +8,19 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use swivox_plugin_api::{
-    PluginLifecycleState, PluginPackageManifest, RemoteCatalogIndex, RemotePluginEntry,
-    current_platform_target, is_valid_plugin_id,
+    PLUGIN_API_VERSION, PluginHostCompatibility, PluginLifecycleState, PluginPackageManifest,
+    RemoteCatalogIndex, RemotePackageAsset, RemotePluginEntry, SemVer, current_platform_target,
+    evaluate_host_compatibility, is_semver_newer, is_valid_plugin_id,
 };
 use url::Url;
 use uuid::Uuid;
 
 pub const OFFICIAL_PLUGIN_REPO: &str = "aurorax-neo/swivox";
 pub const OFFICIAL_PLUGIN_RELEASE_INDEX_URL: &str =
-    "https://github.com/aurorax-neo/swivox/releases/latest/download/plugins-index.json";
+    "https://github.com/aurorax-neo/swivox/releases/download/plugins-catalog/plugins-index.json";
 pub const OFFICIAL_PLUGIN_INDEX_RAW_URL: &str =
     "https://raw.githubusercontent.com/aurorax-neo/swivox/main/plugins/index.json";
 pub const OFFICIAL_PLUGIN_INDEX_API_URL: &str =
@@ -218,11 +221,11 @@ fn file_url_or_local_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn resolve_relative_package_urls(entry: &mut RemotePluginEntry, base_dir: Option<&Path>) {
-    let Some(base) = base_dir else {
-        return;
-    };
-    for pkg in entry.packages.values_mut() {
+fn resolve_relative_asset_map(
+    packages: &mut BTreeMap<String, RemotePackageAsset>,
+    base: &Path,
+) {
+    for pkg in packages.values_mut() {
         let u = pkg.url.trim();
         if !u.starts_with("http://")
             && !u.starts_with("https://")
@@ -236,6 +239,16 @@ fn resolve_relative_package_urls(entry: &mut RemotePluginEntry, base_dir: Option
                 pkg.url = joined.display().to_string();
             }
         }
+    }
+}
+
+fn resolve_relative_package_urls(entry: &mut RemotePluginEntry, base_dir: Option<&Path>) {
+    let Some(base) = base_dir else {
+        return;
+    };
+    resolve_relative_asset_map(&mut entry.packages, base);
+    for hist in &mut entry.previous_releases {
+        resolve_relative_asset_map(&mut hist.packages, base);
     }
 }
 
@@ -417,27 +430,100 @@ pub async fn refresh_remote_plugin_catalog(
 }
 
 pub fn compare_semver_newer(installed: &str, candidate: &str) -> bool {
-    fn parse_parts(v: &str) -> Vec<u64> {
-        v.trim()
-            .trim_start_matches(['v', 'V'])
-            .split(['.', '-', '+'])
-            .filter_map(|seg| seg.parse::<u64>().ok())
-            .collect()
+    is_semver_newer(installed, candidate)
+}
+
+/// 针对当前宿主版本解析远程条目可安装/可升级的最佳兼容版本（最新版不兼容时自动从 `previous_releases` 回退挑选最高兼容版）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemotePluginRelease {
+    pub version: String,
+    pub api_version: u32,
+    pub min_host_version: Option<String>,
+    pub max_host_version: Option<String>,
+    pub release_tag: Option<String>,
+    pub changelog_zh: Option<String>,
+    pub changelog_en: Option<String>,
+    pub packages: BTreeMap<String, RemotePackageAsset>,
+    pub is_fallback_from_latest: bool,
+}
+
+impl ResolvedRemotePluginRelease {
+    pub fn resolve_package(&self, platform_target: &str) -> Option<&RemotePackageAsset> {
+        self.packages
+            .get(platform_target)
+            .or_else(|| self.packages.get("any"))
     }
-    let a = parse_parts(installed);
-    let b = parse_parts(candidate);
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        if bv > av {
-            return true;
+}
+
+pub fn resolve_compatible_remote_release_for_host(
+    entry: &RemotePluginEntry,
+    host_version: &str,
+    platform_target: &str,
+) -> (PluginHostCompatibility, Option<ResolvedRemotePluginRelease>) {
+    let latest_compat = evaluate_host_compatibility(
+        host_version,
+        PLUGIN_API_VERSION,
+        entry.api_version,
+        entry.min_host_version.as_deref(),
+        entry.max_host_version.as_deref(),
+    );
+    if latest_compat.is_compatible() {
+        return (
+            PluginHostCompatibility::Compatible,
+            Some(ResolvedRemotePluginRelease {
+                version: entry.version.clone(),
+                api_version: entry.api_version,
+                min_host_version: entry.min_host_version.clone(),
+                max_host_version: entry.max_host_version.clone(),
+                release_tag: entry.release_tag.clone(),
+                changelog_zh: entry.changelog_zh.clone(),
+                changelog_en: entry.changelog_en.clone(),
+                packages: entry.packages.clone(),
+                is_fallback_from_latest: false,
+            }),
+        );
+    }
+
+    let mut best_fallback: Option<(SemVer, ResolvedRemotePluginRelease)> = None;
+    for hist in &entry.previous_releases {
+        let hist_compat = evaluate_host_compatibility(
+            host_version,
+            PLUGIN_API_VERSION,
+            hist.api_version,
+            hist.min_host_version.as_deref(),
+            hist.max_host_version.as_deref(),
+        );
+        if !hist_compat.is_compatible() {
+            continue;
         }
-        if bv < av {
-            return false;
+        if !hist.packages.is_empty() && hist.resolve_package(platform_target).is_none() {
+            continue;
+        }
+        let Some(sem) = SemVer::parse_lenient(&hist.version) else {
+            continue;
+        };
+        let should_take = best_fallback
+            .as_ref()
+            .is_none_or(|(best_sem, _)| &sem > best_sem);
+        if should_take {
+            best_fallback = Some((
+                sem,
+                ResolvedRemotePluginRelease {
+                    version: hist.version.clone(),
+                    api_version: hist.api_version,
+                    min_host_version: hist.min_host_version.clone(),
+                    max_host_version: hist.max_host_version.clone(),
+                    release_tag: hist.release_tag.clone(),
+                    changelog_zh: hist.changelog_zh.clone(),
+                    changelog_en: hist.changelog_en.clone(),
+                    packages: hist.packages.clone(),
+                    is_fallback_from_latest: true,
+                },
+            ));
         }
     }
-    false
+
+    (latest_compat, best_fallback.map(|(_, rel)| rel))
 }
 
 /// 严格在受管父目录内部逐文件清理单个子目录（遵循 AGENTS.md 安全规则，绝不越界删除）。
@@ -526,18 +612,58 @@ fn locate_package_root(stage_dir: &Path) -> anyhow::Result<PathBuf> {
     bail!("插件包内未找到有效的 `plugin.json` 清单文件")
 }
 
-const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ROLLBACK_META_FILE: &str = ".swivox-rollback-meta.json";
 
-fn validate_min_host_version(
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RollbackSlotMeta {
+    pub source: Option<String>,
+    pub state: PluginLifecycleState,
+}
+
+fn format_host_incompatibility_error(
     plugin_name: &str,
-    min_host_version: Option<&str>,
-) -> anyhow::Result<()> {
-    if let Some(min_ver) = min_host_version.map(str::trim).filter(|s| !s.is_empty())
-        && compare_semver_newer(HOST_VERSION, min_ver)
-    {
-        bail!(
-            "插件 `{plugin_name}` 要求宿主 Swivox 版本 >= v{min_ver}（当前版本 v{HOST_VERSION}），请先升级 Swivox"
-        );
+    plugin_version: &str,
+    compat: &PluginHostCompatibility,
+) -> anyhow::Error {
+    match compat {
+        PluginHostCompatibility::Compatible => anyhow::anyhow!("插件兼容"),
+        PluginHostCompatibility::RequiresHostUpgrade {
+            required_min,
+            current_host,
+        } => anyhow::anyhow!(
+            "插件 `{plugin_name}` (v{plugin_version}) 要求宿主 Swivox 版本 >= v{required_min}（当前版本 v{current_host}），请先升级 Swivox"
+        ),
+        PluginHostCompatibility::ExceedsMaxHost {
+            supported_max,
+            current_host,
+        } => anyhow::anyhow!(
+            "插件 `{plugin_name}` (v{plugin_version}) 仅支持宿主 Swivox 版本 <= v{supported_max}（当前版本 v{current_host}），请升级该插件"
+        ),
+        PluginHostCompatibility::UnsupportedApiVersion {
+            plugin_api,
+            host_api,
+        } => anyhow::anyhow!(
+            "插件 `{plugin_name}` (v{plugin_version}) 协议 apiVersion={plugin_api} 与当前宿主 v{host_api} 不兼容"
+        ),
+    }
+}
+
+fn validate_manifest_host_compatibility(manifest: &PluginPackageManifest) -> anyhow::Result<()> {
+    let compat = evaluate_host_compatibility(
+        HOST_VERSION,
+        PLUGIN_API_VERSION,
+        manifest.api_version,
+        manifest.min_host_version.as_deref(),
+        manifest.max_host_version.as_deref(),
+    );
+    if !compat.is_compatible() {
+        return Err(format_host_incompatibility_error(
+            &manifest.name,
+            &manifest.version,
+            &compat,
+        ));
     }
     Ok(())
 }
@@ -548,7 +674,7 @@ fn validate_staged_plugin_dir(package_root: &Path) -> anyhow::Result<PluginPacka
     let manifest: PluginPackageManifest =
         serde_json::from_str(&manifest_raw).context("解析插件包内 `plugin.json` 失败")?;
     manifest.validate()?;
-    validate_min_host_version(&manifest.name, manifest.min_host_version.as_deref())?;
+    validate_manifest_host_compatibility(&manifest)?;
 
     let target = current_platform_target();
     let entry_rel = manifest.resolve_entrypoint(target).with_context(|| {
@@ -577,6 +703,7 @@ fn commit_staged_plugin_dir(
     package_root: &Path,
     manifest: &PluginPackageManifest,
     source_label: &str,
+    lifecycle_state: PluginLifecycleState,
 ) -> anyhow::Result<()> {
     let installed_root = crate::paths::default_plugins_installed_dir();
     std::fs::create_dir_all(&installed_root)?;
@@ -586,6 +713,10 @@ fn commit_staged_plugin_dir(
     }
     std::fs::rename(package_root, &dest_dir)
         .or_else(|_| copy_dir_recursive_no_symlinks(package_root, &dest_dir))?;
+    let stray_meta = dest_dir.join(ROLLBACK_META_FILE);
+    if stray_meta.is_file() {
+        let _ = std::fs::remove_file(stray_meta);
+    }
 
     let data_dir = crate::paths::default_plugin_data_dir(&manifest.id);
     std::fs::create_dir_all(&data_dir)?;
@@ -594,7 +725,7 @@ fn commit_staged_plugin_dir(
         &manifest.id,
         &manifest.version,
         source_label,
-        PluginLifecycleState::Enabled,
+        lifecycle_state,
     )?;
     Ok(())
 }
@@ -612,14 +743,204 @@ fn stop_plugin_worker_sync(plugin_id: &str) {
     .join();
 }
 
+fn smoke_ping_plugin_worker_sync(plugin_id: &str) -> anyhow::Result<()> {
+    let id = plugin_id.to_string();
+    let joined = std::thread::spawn(move || -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("创建插件冒烟自检运行时失败")?;
+        rt.block_on(async move {
+            let _: serde_json::Value = crate::plugin_runner::call_plugin_rpc(
+                &id,
+                "plugin.ping",
+                json!({}),
+                Duration::from_secs(5),
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .join();
+
+    match joined {
+        Ok(res) => res,
+        Err(_) => bail!("插件冒烟自检线程异常终止"),
+    }
+}
+
+/// 读取指定插件在 `~/.swivox/plugins/rollback/<id>/plugin.json` 中的可回退版本清单。
+pub fn rollback_plugin_manifest(plugin_id: &str) -> Option<PluginPackageManifest> {
+    let id = crate::plugin_registry::sanitize_plugin_id(plugin_id);
+    if !is_valid_plugin_id(&id) {
+        return None;
+    }
+    let rb_path = crate::paths::default_plugin_rollback_dir(&id).join("plugin.json");
+    let raw = std::fs::read_to_string(rb_path).ok()?;
+    let manifest: PluginPackageManifest = serde_json::from_str(&raw).ok()?;
+    manifest.validate().ok()?;
+    if manifest.id != id {
+        return None;
+    }
+    Some(manifest)
+}
+
+/// 手动回退指定插件至 `~/.swivox/plugins/rollback/<id>/` 中保存的上一可用版本。
+pub async fn rollback_installed_plugin(plugin_id: &str) -> anyhow::Result<PluginPackageManifest> {
+    let id = crate::plugin_registry::sanitize_plugin_id(plugin_id);
+    if !is_valid_plugin_id(&id) {
+        bail!("非法插件 ID: {plugin_id}");
+    }
+    let rb_manifest = rollback_plugin_manifest(&id)
+        .with_context(|| format!("插件 `{id}` 当前没有可回退的本地备份版本"))?;
+    validate_manifest_host_compatibility(&rb_manifest)?;
+
+    let rollback_root = crate::paths::default_plugins_rollback_dir();
+    let rb_dir = crate::paths::default_plugin_rollback_dir(&id);
+    let meta: RollbackSlotMeta = std::fs::read_to_string(rb_dir.join(ROLLBACK_META_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let reg = crate::plugin_registry::load_plugin_registry();
+    let current_rec = reg.plugins.get(&id);
+    let target_state = match current_rec.map(|r| r.state) {
+        Some(PluginLifecycleState::Disabled) => PluginLifecycleState::Disabled,
+        _ => PluginLifecycleState::Enabled,
+    };
+    let target_source = meta
+        .source
+        .or_else(|| current_rec.and_then(|r| r.source.clone()))
+        .unwrap_or_else(|| "official".to_string());
+
+    crate::plugin_runner::stop_plugin_worker(&id).await;
+    crate::plugin_runner::clear_plugin_sync_caches(&id);
+
+    let tmp_root = crate::paths::default_plugins_dir().join("tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    let stage_rb = tmp_root.join(format!("rb-stage-{}", Uuid::new_v4()));
+    copy_dir_recursive_no_symlinks(&rb_dir, &stage_rb)?;
+    let _ = validate_staged_plugin_dir(&stage_rb)?;
+
+    commit_staged_plugin_dir(&stage_rb, &rb_manifest, &target_source, target_state)?;
+    if stage_rb.exists() {
+        let _ = remove_managed_subdir_safely(&tmp_root, &stage_rb);
+    }
+    if rb_dir.exists() {
+        let _ = remove_managed_subdir_safely(&rollback_root, &rb_dir);
+    }
+
+    if target_state == PluginLifecycleState::Enabled {
+        let _: serde_json::Value = crate::plugin_runner::call_plugin_rpc(
+            &id,
+            "plugin.ping",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .with_context(|| format!("回退后的插件 `{}` (v{}) 启动握手失败", rb_manifest.name, rb_manifest.version))?;
+        crate::plugin_runner::sync_single_plugin_caches(&id).await;
+    }
+
+    Ok(rb_manifest)
+}
+
 fn finalize_staged_plugin_dir(
     package_root: &Path,
     source_label: &str,
 ) -> anyhow::Result<PluginPackageManifest> {
     let manifest = validate_staged_plugin_dir(package_root)?;
+    let prev_manifest = crate::plugin_registry::installed_plugin_manifest(&manifest.id);
+    let reg = crate::plugin_registry::load_plugin_registry();
+    let prev_record = reg.plugins.get(&manifest.id).cloned();
+
+    // 已安装且处于 Disabled 的插件升级时保留其 Disabled 状态；首次安装或原本 Enabled 则设为 Enabled
+    let effective_state = if prev_manifest.is_some()
+        && prev_record.as_ref().map(|r| r.state) == Some(PluginLifecycleState::Disabled)
+    {
+        PluginLifecycleState::Disabled
+    } else {
+        PluginLifecycleState::Enabled
+    };
+
+    let is_version_change = prev_manifest.as_ref().is_some_and(|pm| {
+        SemVer::parse_lenient(&pm.version) != SemVer::parse_lenient(&manifest.version)
+    });
+
     // 覆盖目标目录前先停止旧常驻子进程，避免旧 PID 继续驻留或 Windows 文件句柄占用报错
     stop_plugin_worker_sync(&manifest.id);
-    commit_staged_plugin_dir(package_root, &manifest, source_label)?;
+
+    let tmp_root = crate::paths::default_plugins_dir().join("tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    let rollback_root = crate::paths::default_plugins_rollback_dir();
+    std::fs::create_dir_all(&rollback_root)?;
+    let rb_dir = crate::paths::default_plugin_rollback_dir(&manifest.id);
+    let inst_dir = crate::paths::default_plugin_installed_dir(&manifest.id);
+
+    let saved_prior_rb = tmp_root.join(format!("prior-rb-{}", Uuid::new_v4()));
+    let mut had_prior_rb = false;
+
+    if is_version_change && inst_dir.exists() {
+        if rb_dir.exists() {
+            copy_dir_recursive_no_symlinks(&rb_dir, &saved_prior_rb)?;
+            had_prior_rb = true;
+            remove_managed_subdir_safely(&rollback_root, &rb_dir)?;
+        }
+        copy_dir_recursive_no_symlinks(&inst_dir, &rb_dir)?;
+        let meta = RollbackSlotMeta {
+            source: prev_record.as_ref().and_then(|r| r.source.clone()),
+            state: effective_state,
+        };
+        if let Ok(meta_json) = serde_json::to_string_pretty(&meta) {
+            let _ = std::fs::write(rb_dir.join(ROLLBACK_META_FILE), meta_json);
+        }
+    }
+
+    commit_staged_plugin_dir(package_root, &manifest, source_label, effective_state)?;
+
+    // 异版本升级且插件处于开启态时立即执行 5 秒 plugin.ping 冒烟自检，失败自动回滚恢复上一版本
+    if is_version_change
+        && effective_state == PluginLifecycleState::Enabled
+        && let Some(ref prev_m) = prev_manifest
+        && let Err(ping_err) = smoke_ping_plugin_worker_sync(&manifest.id)
+    {
+        stop_plugin_worker_sync(&manifest.id);
+        let prev_source = prev_record
+            .as_ref()
+            .and_then(|r| r.source.clone())
+            .unwrap_or_else(|| source_label.to_string());
+        let restore_stage = tmp_root.join(format!("auto-rb-{}", Uuid::new_v4()));
+        if rb_dir.exists() && copy_dir_recursive_no_symlinks(&rb_dir, &restore_stage).is_ok() {
+            let _ = commit_staged_plugin_dir(
+                &restore_stage,
+                prev_m,
+                &prev_source,
+                effective_state,
+            );
+        }
+        if restore_stage.exists() {
+            let _ = remove_managed_subdir_safely(&tmp_root, &restore_stage);
+        }
+        if rb_dir.exists() {
+            let _ = remove_managed_subdir_safely(&rollback_root, &rb_dir);
+        }
+        if had_prior_rb && saved_prior_rb.exists() {
+            let _ = copy_dir_recursive_no_symlinks(&saved_prior_rb, &rb_dir);
+        }
+        if saved_prior_rb.exists() {
+            let _ = remove_managed_subdir_safely(&tmp_root, &saved_prior_rb);
+        }
+        bail!(
+            "插件 `{}` 升级至 v{} 后启动冒烟自检 (plugin.ping) 失败，已自动回滚恢复至 v{}：{ping_err:#}",
+            manifest.name,
+            manifest.version,
+            prev_m.version
+        );
+    }
+
+    if saved_prior_rb.exists() {
+        let _ = remove_managed_subdir_safely(&tmp_root, &saved_prior_rb);
+    }
     Ok(manifest)
 }
 
@@ -829,12 +1150,32 @@ pub async fn install_plugin_from_catalog(
         }
     };
 
-    validate_min_host_version(&record.entry.name, record.entry.min_host_version.as_deref())?;
     let target = current_platform_target();
-    let pkg = record.entry.resolve_package(target).with_context(|| {
+    let (latest_compat, resolved_opt) =
+        resolve_compatible_remote_release_for_host(&record.entry, HOST_VERSION, target);
+    let Some(resolved) = resolved_opt else {
+        return Err(format_host_incompatibility_error(
+            &record.entry.name,
+            &record.entry.version,
+            &latest_compat,
+        ));
+    };
+
+    if let Some(installed) = crate::plugin_registry::installed_plugin_manifest(plugin_id)
+        && !latest_compat.is_compatible()
+        && !compare_semver_newer(&installed.version, &resolved.version)
+    {
+        return Err(format_host_incompatibility_error(
+            &record.entry.name,
+            &record.entry.version,
+            &latest_compat,
+        ));
+    }
+
+    let pkg = resolved.resolve_package(target).with_context(|| {
         format!(
             "插件 `{}` (v{}) 暂未提供当前平台 `{target}` 的安装包",
-            record.entry.name, record.entry.version
+            record.entry.name, resolved.version
         )
     })?;
     let label = if record.official_source {

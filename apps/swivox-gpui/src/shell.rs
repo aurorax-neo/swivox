@@ -18,8 +18,6 @@ use crate::routes::{
 };
 use crate::store::{AppStore, PendingActionConfirm};
 use crate::views;
-use crate::views::antigravity_accounts::AntigravityAccountsView;
-use crate::views::antigravity_enhance::AntigravityEnhanceView;
 use crate::views::enhance::EnhanceView;
 use crate::views::gemini_accounts::GeminiAccountsView;
 use crate::views::gemini_enhance::GeminiEnhanceView;
@@ -29,6 +27,7 @@ use crate::views::lamplighter::LamplighterView;
 use crate::views::maintenance::MaintenanceView;
 use crate::views::mcp::McpView;
 use crate::views::official_accounts::OfficialAccountsView;
+use crate::views::plugin_center::PluginCenterView;
 use crate::views::plugin_market::PluginMarketView;
 use crate::views::relay::RelayView;
 use crate::views::sessions::SessionsView;
@@ -36,16 +35,11 @@ use crate::views::settings::SettingsView;
 use crate::views::skills::SkillsView;
 use crate::widgets::{AppBadge, AppButton};
 
-const CHATGPT_AGENT_SVG: &[u8] = include_bytes!("../assets/chatgpt.svg");
-const ANTIGRAVITY_AGENT_SVG: &[u8] = include_bytes!("../assets/antigravity.svg");
-const GEMINI_AGENT_SVG: &[u8] = include_bytes!("../assets/gemini.svg");
-
 pub struct ManagerShell {
     store: Entity<AppStore>,
     last_lang: Language,
+    plugin_center_view: Entity<PluginCenterView>,
     official_accounts_view: Entity<OfficialAccountsView>,
-    antigravity_accounts_view: Entity<AntigravityAccountsView>,
-    antigravity_enhance_view: Entity<AntigravityEnhanceView>,
     gemini_accounts_view: Entity<GeminiAccountsView>,
     gemini_enhance_view: Entity<GeminiEnhanceView>,
     gemini_mcp_view: Entity<GeminiMcpView>,
@@ -64,12 +58,9 @@ pub struct ManagerShell {
 impl ManagerShell {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_lang = store.read(cx).prefs.language;
+        let plugin_center_view = cx.new(|cx| PluginCenterView::new(store.clone(), window, cx));
         let official_accounts_view =
             cx.new(|cx| OfficialAccountsView::new(store.clone(), window, cx));
-        let antigravity_accounts_view =
-            cx.new(|cx| AntigravityAccountsView::new(store.clone(), window, cx));
-        let antigravity_enhance_view =
-            cx.new(|cx| AntigravityEnhanceView::new(store.clone(), window, cx));
         let gemini_accounts_view =
             cx.new(|cx| GeminiAccountsView::new(store.clone(), window, cx));
         let gemini_enhance_view =
@@ -89,9 +80,8 @@ impl ManagerShell {
         Self {
             store,
             last_lang: initial_lang,
+            plugin_center_view,
             official_accounts_view,
-            antigravity_accounts_view,
-            antigravity_enhance_view,
             gemini_accounts_view,
             gemini_enhance_view,
             gemini_mcp_view,
@@ -110,12 +100,9 @@ impl ManagerShell {
 
     fn rebuild_localized_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
+        self.plugin_center_view = cx.new(|cx| PluginCenterView::new(store.clone(), window, cx));
         self.official_accounts_view =
             cx.new(|cx| OfficialAccountsView::new(store.clone(), window, cx));
-        self.antigravity_accounts_view =
-            cx.new(|cx| AntigravityAccountsView::new(store.clone(), window, cx));
-        self.antigravity_enhance_view =
-            cx.new(|cx| AntigravityEnhanceView::new(store.clone(), window, cx));
         self.gemini_accounts_view =
             cx.new(|cx| GeminiAccountsView::new(store.clone(), window, cx));
         self.gemini_enhance_view =
@@ -136,10 +123,7 @@ impl ManagerShell {
     fn render_application_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.store.read(cx);
         let active_tool = data.active_tool.clone();
-        let has_active_tool = !active_tool.is_empty();
         let codex_running = data.codex_app_running();
-        let ag_running = data.antigravity_app_running();
-        let gemini_running = data.gemini_app_running();
         let current_route = data.route;
         let show_tool_selection = !current_route.is_global();
         let theme_mode = data.prefs.theme;
@@ -170,9 +154,7 @@ impl ManagerShell {
             .map(|tool| {
                 let id = tool.id.clone();
                 let selected = show_tool_selection && tool.id == active_tool;
-                let running = (tool.id == "codex" && codex_running)
-                    || (tool.id == "antigravity" && ag_running)
-                    || (tool.id == "gemini" && gemini_running);
+                let running = tool.running || (tool.id == "codex" && codex_running);
                 let tip = tool_tooltip(
                     &tool.name,
                     &tool.home_dir,
@@ -182,16 +164,7 @@ impl ManagerShell {
                 );
                 let store = self.store.clone();
                 let switchable = tool.switchable;
-
-                let icon_el = if tool.id == "codex" {
-                    Icon::default().data(CHATGPT_AGENT_SVG)
-                } else if tool.id == "antigravity" {
-                    Icon::default().data(ANTIGRAVITY_AGENT_SVG)
-                } else if tool.id == "gemini" {
-                    Icon::default().data(GEMINI_AGENT_SVG)
-                } else {
-                    Icon::new(IconName::Bot)
-                };
+                let icon_el = views::plugin_svg_icon(&tool.id, tool.icon_svg.as_deref());
 
                 div()
                     .relative()
@@ -225,53 +198,35 @@ impl ManagerShell {
 
         let has_tools = !tool_buttons.is_empty();
 
-        let mut global_nav_buttons: Vec<AnyElement> = Vec::new();
-        if !has_active_tool {
-            let st_lamp = self.store.clone();
-            global_nav_buttons.push(
-                AppButton::new("rail-global-lamplighter-empty")
+        let global_nav_buttons: Vec<AnyElement> = GLOBAL_NAVIGATION_ROUTES
+            .iter()
+            .copied()
+            .map(|route_id| {
+                let selected = current_route == route_id;
+                let store = self.store.clone();
+                AppButton::new(SharedString::from(format!("rail-global-{route_id:?}")))
                     .ghost()
                     .rail_icon()
-                    .selected(current_route == Route::Lamplighter)
-                    .icon(Route::Lamplighter.icon())
-                    .tooltip(Route::Lamplighter.title())
+                    .selected(selected)
+                    .icon(route_id.icon())
+                    .tooltip(route_id.title())
                     .on_click(move |_, _, cx| {
-                        st_lamp.update(cx, |s, cx| {
-                            if s.route == Route::Lamplighter {
-                                s.navigate(Route::PluginCenter, cx);
+                        store.update(cx, |s, cx| {
+                            if s.route == route_id {
+                                if s.active_tool.is_empty() || s.global_origin_was_plugin_center {
+                                    s.navigate(Route::PluginCenter, cx);
+                                } else {
+                                    let back = s.last_workspace_route;
+                                    s.navigate(back, cx);
+                                }
                             } else {
-                                s.navigate(Route::Lamplighter, cx);
+                                s.navigate(route_id, cx);
                             }
                         });
                     })
-                    .into_any_element(),
-            );
-        }
-        global_nav_buttons.extend(GLOBAL_NAVIGATION_ROUTES.iter().copied().map(|route_id| {
-            let selected = current_route == route_id;
-            let store = self.store.clone();
-            AppButton::new(SharedString::from(format!("rail-global-{route_id:?}")))
-                .ghost()
-                .rail_icon()
-                .selected(selected)
-                .icon(route_id.icon())
-                .tooltip(route_id.title())
-                .on_click(move |_, _, cx| {
-                    store.update(cx, |s, cx| {
-                        if s.route == route_id {
-                            if s.active_tool.is_empty() {
-                                s.navigate(Route::PluginCenter, cx);
-                            } else {
-                                let back = s.last_workspace_route;
-                                s.navigate(back, cx);
-                            }
-                        } else {
-                            s.navigate(route_id, cx);
-                        }
-                    });
-                })
-                .into_any_element()
-        }));
+                    .into_any_element()
+            })
+            .collect();
 
         let language_label = if lang == Language::En {
             t("切换到中文")
@@ -483,13 +438,19 @@ impl ManagerShell {
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.store.read(cx);
         let route = data.route;
+        let lang = data.prefs.language;
         let has_active_tool = !data.active_tool.is_empty();
-        let show_codex_controls =
-            data.active_tool == "codex" && !route.is_global() && route != Route::Lamplighter;
-        let show_ag_controls =
-            data.active_tool == "antigravity" && !route.is_global() && route != Route::Lamplighter;
-        let show_gemini_controls =
-            data.active_tool == "gemini" && !route.is_global() && route != Route::Lamplighter;
+        let show_back_to_plugin_center = route.is_global()
+            && route != Route::PluginCenter
+            && (data.global_origin_was_plugin_center || !has_active_tool);
+        let show_back_to_workspace = route.is_global()
+            && has_active_tool
+            && (route == Route::PluginCenter || !data.global_origin_was_plugin_center);
+
+        let show_codex_controls = data.active_tool == "codex" && !route.is_global();
+        let show_std_controls =
+            has_active_tool && data.active_tool != "codex" && !route.is_global();
+
         let codex_status = data
             .overview
             .as_ref()
@@ -497,36 +458,176 @@ impl ManagerShell {
             .unwrap_or("not_checked");
         let codex_running = codex_status == "running";
         let controls_disabled = data.launch_pending || data.overview.is_none();
-        let ag_desktop_running = data
-            .ag_snapshot
+
+        let std_detect = data
+            .std_plugin_snapshot
             .as_ref()
-            .is_some_and(|s| s.desktop_install.running);
-        let ag_ide_running = data
-            .ag_snapshot
-            .as_ref()
-            .is_some_and(|s| s.ide_install.running);
-        let ag_pending = data.ag_launch_pending;
-        let ag_conflict = data.ag_launch_conflict;
-        let gemini_running = data
-            .gemini_snapshot
-            .as_ref()
-            .is_some_and(|s| s.installation.running);
-        let gemini_code_mode_running = data
-            .gemini_snapshot
-            .as_ref()
-            .is_some_and(|s| s.installation.code_mode_agy_running);
-        let gemini_pending = data.gemini_launch_pending;
+            .filter(|s| s.plugin_id == data.active_tool)
+            .map(|s| s.detect.clone());
+        let std_pending = data.std_plugin_launch_pending;
 
         let store_stop = self.store.clone();
         let store_launch = self.store.clone();
-        let store_ag_desk_stop = self.store.clone();
-        let store_ag_desk_launch = self.store.clone();
-        let store_ag_ide_stop = self.store.clone();
-        let store_ag_ide_launch = self.store.clone();
-        let store_ag_clean = self.store.clone();
-        let store_gem_stop = self.store.clone();
-        let store_gem_launch = self.store.clone();
+        let store_back_pc = self.store.clone();
         let store_back_ws = self.store.clone();
+
+        let std_controls_el: Option<AnyElement> = if show_std_controls {
+            std_detect
+                .filter(|d| !d.targets.is_empty())
+                .map(|detect| {
+                    let mut elems: Vec<AnyElement> = Vec::new();
+                    if detect.launch_conflict
+                        && let Some(first_tgt) = detect.targets.first()
+                    {
+                        let tkey = first_tgt.key.clone();
+                        let tlbl = if lang == Language::En && !first_tgt.label_en.is_empty() {
+                            first_tgt.label_en.clone()
+                        } else {
+                            first_tgt.label_zh.clone()
+                        };
+                        let st_clean = self.store.clone();
+                        elems.push(
+                            AppButton::new("topbar-clean-restart-std")
+                                .danger()
+                                .small()
+                                .disabled(std_pending)
+                                .icon(IconName::RotateCcw)
+                                .label(t("清理冲突"))
+                                .on_click(move |_, _, cx| {
+                                    let tk = tkey.clone();
+                                    let tl = tlbl.clone();
+                                    st_clean.update(cx, |s, cx| {
+                                        s.request_action_confirm(
+                                            PendingActionConfirm::RestartStandardPluginTarget {
+                                                target: tk,
+                                                label: tl,
+                                                clean_conflict: true,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .into_any_element(),
+                        );
+                    }
+
+                    for (idx, tgt) in detect.targets.iter().enumerate() {
+                        if idx > 0 {
+                            elems.push(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(18.))
+                                    .mx_0p5()
+                                    .bg(cx.theme().border)
+                                    .into_any_element(),
+                            );
+                        }
+                        let tlbl = if lang == Language::En && !tgt.label_en.is_empty() {
+                            tgt.label_en.clone()
+                        } else {
+                            tgt.label_zh.clone()
+                        };
+                        let st_str = if tgt.running { "running" } else { "stopped" };
+                        let badge = if tgt.running {
+                            AppBadge::good(format!("{tlbl} {}", status_label(st_str)))
+                        } else {
+                            AppBadge::warn(format!("{tlbl} {}", status_label(st_str)))
+                        };
+                        elems.push(badge.into_any_element());
+                        if let Some(ref extra) = tgt.extra_badge
+                            && !extra.is_empty()
+                        {
+                            elems.push(AppBadge::info(extra.clone()).into_any_element());
+                        }
+                        if tgt.running {
+                            let st_stop = self.store.clone();
+                            let tkey = tgt.key.clone();
+                            let tlbl_stop = tlbl.clone();
+                            elems.push(
+                                AppButton::new(SharedString::from(format!(
+                                    "topbar-stop-std-{}",
+                                    tgt.key
+                                )))
+                                .danger()
+                                .small()
+                                .disabled(std_pending)
+                                .icon(IconName::PowerOff)
+                                .label(tf("停止 {0}", &[&tlbl]))
+                                .on_click(move |_, _, cx| {
+                                    let tk = tkey.clone();
+                                    let tl = tlbl_stop.clone();
+                                    st_stop.update(cx, |s, cx| {
+                                        s.request_action_confirm(
+                                            PendingActionConfirm::StopStandardPluginTarget {
+                                                target: tk,
+                                                label: tl,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .into_any_element(),
+                            );
+                        }
+                        let st_launch = self.store.clone();
+                        let tkey = tgt.key.clone();
+                        let tlbl_launch = tlbl.clone();
+                        let is_running = tgt.running;
+                        let launch_btn = AppButton::new(SharedString::from(format!(
+                            "topbar-launch-std-{}",
+                            tgt.key
+                        )))
+                        .small()
+                        .disabled(std_pending)
+                        .icon(IconName::Rocket)
+                        .label(if is_running {
+                            tf("重启 {0}", &[&tlbl])
+                        } else {
+                            tf("启动 {0}", &[&tlbl])
+                        });
+                        let launch_btn = if idx == 0 {
+                            launch_btn.primary()
+                        } else {
+                            launch_btn.secondary()
+                        };
+                        elems.push(
+                            launch_btn
+                                .on_click(move |_, _, cx| {
+                                    let tk = tkey.clone();
+                                    let tl = tlbl_launch.clone();
+                                    st_launch.update(cx, |s, cx| {
+                                        if is_running {
+                                            s.request_action_confirm(
+                                                PendingActionConfirm::RestartStandardPluginTarget {
+                                                    target: tk,
+                                                    label: tl,
+                                                    clean_conflict: false,
+                                                },
+                                                cx,
+                                            );
+                                        } else {
+                                            s.launch_standard_plugin_target_now(
+                                                tk, false, false, cx,
+                                            );
+                                        }
+                                    });
+                                })
+                                .into_any_element(),
+                        );
+                    }
+
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .children(elems)
+                        .into_any_element()
+                })
+        } else {
+            None
+        };
 
         div()
             .h_flex()
@@ -560,7 +661,21 @@ impl ManagerShell {
                             .child(route.subtitle()),
                     ),
             )
-            .when(route.is_global() && has_active_tool, |bar| {
+            .when(show_back_to_plugin_center, |bar| {
+                bar.child(
+                    AppButton::new("topbar-back-plugin-center")
+                        .outline()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .label(t("返回插件中心"))
+                        .on_click(move |_, _, cx| {
+                            store_back_pc.update(cx, |s, cx| {
+                                s.navigate(Route::PluginCenter, cx);
+                            });
+                        }),
+                )
+            })
+            .when(show_back_to_workspace, |bar| {
                 bar.child(
                     AppButton::new("topbar-back-workspace")
                         .outline()
@@ -641,216 +756,7 @@ impl ManagerShell {
                         ),
                 )
             })
-            .when(show_ag_controls, |bar| {
-                let desk_status_str = if ag_desktop_running { "running" } else { "stopped" };
-                let desk_badge = if ag_desktop_running {
-                    AppBadge::good(format!("{} {}", t("桌面版"), status_label(desk_status_str)))
-                } else {
-                    AppBadge::warn(format!("{} {}", t("桌面版"), status_label(desk_status_str)))
-                };
-                let ide_status_str = if ag_ide_running { "running" } else { "stopped" };
-                let ide_badge = if ag_ide_running {
-                    AppBadge::good(format!("IDE {}", status_label(ide_status_str)))
-                } else {
-                    AppBadge::warn(format!("IDE {}", status_label(ide_status_str)))
-                };
-
-                bar.child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .items_center()
-                        .gap_2()
-                        .when(ag_conflict, |row| {
-                            row.child(
-                                AppButton::new("topbar-clean-restart-ag")
-                                    .danger()
-                                    .small()
-                                    .disabled(ag_pending)
-                                    .icon(IconName::RotateCcw)
-                                    .label(t("清理冲突"))
-                                    .on_click(move |_, _, cx| {
-                                        store_ag_clean.update(cx, |s, cx| {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartAntigravity {
-                                                    target: "desktop".to_string(),
-                                                    clean_conflict: true,
-                                                },
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(desk_badge)
-                        .when(ag_desktop_running, |row| {
-                            row.child(
-                                AppButton::new("topbar-stop-ag-desktop")
-                                    .danger()
-                                    .small()
-                                    .disabled(ag_pending)
-                                    .icon(IconName::PowerOff)
-                                    .label(t("停止桌面版"))
-                                    .on_click(move |_, _, cx| {
-                                        store_ag_desk_stop.update(cx, |s, cx| {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::StopAntigravity {
-                                                    target: "desktop".to_string(),
-                                                },
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(
-                            AppButton::new("topbar-launch-ag-desktop")
-                                .primary()
-                                .small()
-                                .disabled(ag_pending)
-                                .icon(IconName::Rocket)
-                                .label(if ag_desktop_running {
-                                    t("重启桌面版")
-                                } else {
-                                    t("启动桌面版")
-                                })
-                                .on_click(move |_, _, cx| {
-                                    store_ag_desk_launch.update(cx, |s, cx| {
-                                        if ag_desktop_running {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartAntigravity {
-                                                    target: "desktop".to_string(),
-                                                    clean_conflict: false,
-                                                },
-                                                cx,
-                                            );
-                                        } else {
-                                            s.launch_antigravity_by_target("desktop", false, cx);
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w(px(1.))
-                                .h(px(18.))
-                                .mx_0p5()
-                                .bg(cx.theme().border),
-                        )
-                        .child(ide_badge)
-                        .when(ag_ide_running, |row| {
-                            row.child(
-                                AppButton::new("topbar-stop-ag-ide")
-                                    .danger()
-                                    .small()
-                                    .disabled(ag_pending)
-                                    .icon(IconName::PowerOff)
-                                    .label(t("停止 IDE"))
-                                    .on_click(move |_, _, cx| {
-                                        store_ag_ide_stop.update(cx, |s, cx| {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::StopAntigravity {
-                                                    target: "ide".to_string(),
-                                                },
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(
-                            AppButton::new("topbar-launch-ag-ide")
-                                .secondary()
-                                .small()
-                                .disabled(ag_pending)
-                                .icon(IconName::Rocket)
-                                .label(if ag_ide_running {
-                                    t("重启 IDE")
-                                } else {
-                                    t("启动 IDE")
-                                })
-                                .on_click(move |_, _, cx| {
-                                    store_ag_ide_launch.update(cx, |s, cx| {
-                                        if ag_ide_running {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartAntigravity {
-                                                    target: "ide".to_string(),
-                                                    clean_conflict: false,
-                                                },
-                                                cx,
-                                            );
-                                        } else {
-                                            s.launch_antigravity_by_target("ide", false, cx);
-                                        }
-                                    });
-                                }),
-                        ),
-                )
-            })
-            .when(show_gemini_controls, |bar| {
-                let gem_status_str = if gemini_running { "running" } else { "stopped" };
-                let gem_badge = if gemini_running {
-                    AppBadge::good(format!("Gemini {}", status_label(gem_status_str)))
-                } else {
-                    AppBadge::warn(format!("Gemini {}", status_label(gem_status_str)))
-                };
-
-                bar.child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .items_center()
-                        .gap_2()
-                        .child(gem_badge)
-                        .when(gemini_code_mode_running, |row| {
-                            row.child(AppBadge::info("Code Mode (agy)"))
-                        })
-                        .when(gemini_running || gemini_code_mode_running, |row| {
-                            row.child(
-                                AppButton::new("topbar-stop-gemini")
-                                    .danger()
-                                    .small()
-                                    .disabled(gemini_pending)
-                                    .icon(IconName::PowerOff)
-                                    .label(t("停止 Gemini"))
-                                    .on_click(move |_, _, cx| {
-                                        store_gem_stop.update(cx, |s, cx| {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::StopGemini,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(
-                            AppButton::new("topbar-launch-gemini")
-                                .primary()
-                                .small()
-                                .disabled(gemini_pending)
-                                .icon(IconName::Rocket)
-                                .label(if gemini_running {
-                                    t("重启 Gemini")
-                                } else {
-                                    t("启动 Gemini")
-                                })
-                                .on_click(move |_, _, cx| {
-                                    store_gem_launch.update(cx, |s, cx| {
-                                        if gemini_running {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartGemini,
-                                                cx,
-                                            );
-                                        } else {
-                                            s.launch_gemini_app_now(false, cx);
-                                        }
-                                    });
-                                }),
-                        ),
-                )
-            })
+            .when_some(std_controls_el, |bar, el| bar.child(el))
     }
 
     fn render_floating_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1222,154 +1128,6 @@ impl ManagerShell {
             ));
         }
 
-        // 5. Antigravity 账号切换 / 重新应用确认弹窗
-        if let Some(target) = data.ag_use_confirm_account.clone() {
-            let email = target.email.clone();
-            let is_reapply = target.is_active;
-            let id_write = target.id.clone();
-            let id_desk_restart = target.id.clone();
-            let id_desk = target.id.clone();
-            let id_ide = target.id.clone();
-            let st_dismiss = self.store.clone();
-            let st_cancel = self.store.clone();
-            let st_write = self.store.clone();
-            let st_desk_restart = self.store.clone();
-            let st_desk = self.store.clone();
-            let st_ide = self.store.clone();
-
-            let title = if is_reapply {
-                t("重新应用 Antigravity 账号")
-            } else {
-                t("切换 Antigravity 账号")
-            };
-            let body = tf(
-                "请选择 Antigravity 账号「{0}」的生效方式（将同步写入独立设备指纹、state.vscdb 与系统钥匙串）：",
-                &[&email],
-            );
-
-            return Some(views::modal_dialog_overlay(
-                cx,
-                "modal-use-ag-account",
-                title,
-                body,
-                false,
-                move |_, cx| {
-                    st_dismiss.update(cx, |s, cx| s.dismiss_all_confirm_modals(cx));
-                },
-                vec![
-                    AppButton::new("ag-confirm-use-cancel")
-                        .outline()
-                        .small()
-                        .label(t("取消"))
-                        .on_click(move |_, _, cx| {
-                            st_cancel.update(cx, |s, cx| {
-                                s.ag_use_confirm_account = None;
-                                cx.notify();
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-confirm-use-write-only")
-                        .secondary()
-                        .small()
-                        .icon(IconName::CircleCheck)
-                        .label(t("仅写入凭据（重启生效）"))
-                        .on_click(move |_, _, cx| {
-                            let id = id_write.clone();
-                            st_write.update(cx, |s, cx| {
-                                s.switch_antigravity_account_with_mode(id, "write_only", cx)
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-confirm-use-ide")
-                        .outline()
-                        .small()
-                        .icon(IconName::Rocket)
-                        .label(t("切换并重启 IDE"))
-                        .on_click(move |_, _, cx| {
-                            let id = id_ide.clone();
-                            st_ide.update(cx, |s, cx| {
-                                s.switch_antigravity_account_with_mode(id, "ide_restart", cx)
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-confirm-use-desktop-restart")
-                        .outline()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .label(t("切换并重启桌面版"))
-                        .on_click(move |_, _, cx| {
-                            let id = id_desk_restart.clone();
-                            st_desk_restart.update(cx, |s, cx| {
-                                s.switch_antigravity_account_with_mode(id, "desktop_restart", cx)
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-confirm-use-desktop")
-                        .primary()
-                        .small()
-                        .icon(IconName::Zap)
-                        .label(t("切换并热重载桌面版"))
-                        .on_click(move |_, _, cx| {
-                            let id = id_desk.clone();
-                            st_desk.update(cx, |s, cx| {
-                                s.switch_antigravity_account_with_mode(id, "desktop_hot", cx)
-                            });
-                        })
-                        .into_any_element(),
-                ],
-            ));
-        }
-
-        // 6. Antigravity 账号删除确认弹窗
-        if let Some(del_id) = data.ag_delete_confirm_id.clone() {
-            let email = data
-                .ag_snapshot
-                .as_ref()
-                .and_then(|s| s.accounts.iter().find(|a| a.id == del_id))
-                .map(|a| a.email.clone())
-                .unwrap_or_else(|| del_id.clone());
-            let st_dismiss = self.store.clone();
-            let st_cancel = self.store.clone();
-            let st_exec = self.store.clone();
-
-            return Some(views::modal_dialog_overlay(
-                cx,
-                "modal-delete-ag-account",
-                t("删除 Antigravity 账号"),
-                tf(
-                    "确定从 Swivox 移除 Antigravity 账号「{0}」吗？",
-                    &[&email],
-                ),
-                true,
-                move |_, cx| {
-                    st_dismiss.update(cx, |s, cx| s.dismiss_all_confirm_modals(cx));
-                },
-                vec![
-                    AppButton::new("ag-del-cancel")
-                        .outline()
-                        .small()
-                        .label(t("取消"))
-                        .on_click(move |_, _, cx| {
-                            st_cancel.update(cx, |s, cx| {
-                                s.ag_delete_confirm_id = None;
-                                cx.notify();
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-del-confirm")
-                        .danger()
-                        .small()
-                        .icon(IconName::Trash)
-                        .label(t("确认删除"))
-                        .on_click(move |_, _, cx| {
-                            let id = del_id.clone();
-                            st_exec.update(cx, |s, cx| s.delete_antigravity_account(id, cx));
-                        })
-                        .into_any_element(),
-                ],
-            ));
-        }
-
         // 7. 设置页恢复默认设置确认弹窗
         if data.reset_confirm_open {
             let st_dismiss = self.store.clone();
@@ -1644,49 +1402,39 @@ impl ManagerShell {
                     t("确认重启"),
                     IconName::Rocket,
                 ),
-                PendingActionConfirm::StopAntigravity { target } => {
-                    if target == "ide" {
-                        (
-                            t("确认停止 Antigravity IDE？"),
-                            t("将关闭当前正在运行的 Antigravity IDE 编辑器进程，请确保未保存的文件已妥善保存。"),
-                            true,
-                            t("确认停止"),
-                            IconName::PowerOff,
-                        )
-                    } else {
-                        (
-                            t("确认停止 Antigravity 桌面版？"),
-                            t("将关闭当前正在运行的 Antigravity 桌面版客户端与后台对话连接。"),
-                            true,
-                            t("确认停止"),
-                            IconName::PowerOff,
-                        )
-                    }
-                }
-                PendingActionConfirm::RestartAntigravity {
-                    target,
+                PendingActionConfirm::StopStandardPluginTarget { label, .. } => (
+                    tf("确认停止 {0}？", &[label]),
+                    tf(
+                        "将关闭当前正在运行的「{0}」客户端及相关后台辅助进程，请确保未保存的内容已妥善保存。",
+                        &[label],
+                    ),
+                    true,
+                    t("确认停止"),
+                    IconName::PowerOff,
+                ),
+                PendingActionConfirm::RestartStandardPluginTarget {
+                    label,
                     clean_conflict,
+                    ..
                 } => {
                     if *clean_conflict {
                         (
-                            t("确认清理冲突并重启 Antigravity？"),
-                            t("将强制结束残留冲突的 Antigravity 进程，并按当前免 TUN 隔离代理与增强配置重新启动。"),
+                            tf("确认清理冲突并重启 {0}？", &[label]),
+                            tf(
+                                "将强制结束残留冲突的「{0}」进程，并按当前免 TUN 隔离代理配置重新启动。",
+                                &[label],
+                            ),
                             true,
                             t("清理并重启"),
                             IconName::RotateCcw,
                         )
-                    } else if target == "ide" {
-                        (
-                            t("确认重启 Antigravity IDE？"),
-                            t("将关闭并按当前 IDE 隔离代理配置重新启动 Antigravity IDE 编辑器。"),
-                            false,
-                            t("确认重启"),
-                            IconName::Rocket,
-                        )
                     } else {
                         (
-                            t("确认重启 Antigravity 桌面版？"),
-                            t("将关闭并按当前桌面版隔离代理配置重新启动 Antigravity 桌面版。"),
+                            tf("确认重启 {0}？", &[label]),
+                            tf(
+                                "将关闭并按当前免 TUN 隔离代理配置重新拉起「{0}」。",
+                                &[label],
+                            ),
                             false,
                             t("确认重启"),
                             IconName::Rocket,
@@ -1811,19 +1559,17 @@ impl ManagerShell {
                     t("备份并移除"),
                     IconName::Trash,
                 ),
-                PendingActionConfirm::RestoreAgFingerprintBaseline => (
-                    t("恢复原始设备指纹基线"),
-                    t("确定将本机 Antigravity 的 storage.json 与 state.vscdb 设备机器码覆写回初始原始基线吗？"),
+                PendingActionConfirm::CustomPluginAction {
+                    title,
+                    body,
+                    confirm_label,
+                    ..
+                } => (
+                    title.clone(),
+                    body.clone(),
                     false,
-                    t("确认恢复"),
-                    IconName::RotateCcw,
-                ),
-                PendingActionConfirm::RegenerateAgFingerprint => (
-                    t("生成随机新设备指纹"),
-                    t("确定生成全新随机机器码（machineId / macMachineId / devDeviceId / sqmId）并覆写当前目标与激活账号绑定指纹吗？"),
-                    false,
-                    t("确认生成"),
-                    IconName::RefreshCw,
+                    confirm_label.clone(),
+                    IconName::Wrench,
                 ),
                 PendingActionConfirm::ResetImageOverlay => (
                     t("恢复默认背景图层"),
@@ -1880,81 +1626,54 @@ impl ManagerShell {
                     t("确认重新授权"),
                     IconName::KeyRound,
                 ),
-                PendingActionConfirm::ReauthAntigravityAccount { account } => (
-                    t("确认重新授权 Antigravity 账号？"),
+                PendingActionConfirm::ReauthStandardPluginAccount { email, .. } => (
+                    t("确认重新授权账号？"),
                     tf(
-                        "将打开浏览器为 Antigravity 账号「{0}」发起 Google OAuth 重新授权并更新本地令牌与配额（原备注、专属代理与隔离指纹保持不变）。",
-                        &[&account.email],
-                    ),
-                    false,
-                    t("确认重新授权"),
-                    IconName::KeyRound,
-                ),
-                PendingActionConfirm::StopGemini => (
-                    t("确认停止 Gemini.app？"),
-                    t("将关闭当前正在运行的 /Applications/Gemini.app 客户端及其 Code Mode (Helpers/agy) 子进程。"),
-                    true,
-                    t("确认停止"),
-                    IconName::PowerOff,
-                ),
-                PendingActionConfirm::RestartGemini => (
-                    t("确认重启 Gemini.app？"),
-                    t("将关闭并按当前免 TUN 隔离代理配置重新拉起 /Applications/Gemini.app。"),
-                    false,
-                    t("确认重启"),
-                    IconName::Rocket,
-                ),
-                PendingActionConfirm::ReauthGeminiAccount { email, .. } => (
-                    t("确认重新授权 Gemini 账号？"),
-                    tf(
-                        "将打开浏览器为 Gemini 账号「{0}」发起 Google OAuth PKCE 重新授权并更新本地令牌与配额（原备注与专属代理保持不变）。",
+                        "将打开浏览器为账号「{0}」发起 OAuth 重新授权并更新本地令牌与配额（原备注与专属代理保持不变）。",
                         &[email],
                     ),
                     false,
                     t("确认重新授权"),
                     IconName::KeyRound,
                 ),
-                PendingActionConfirm::DeleteGeminiMcpEntry { id } => (
+                PendingActionConfirm::DeleteStandardMcpEntry { id } => (
                     t("删除 MCP 服务器"),
-                    tf(
-                        "确定从 ~/.gemini/config/mcp_config.json 移除 MCP 服务器「{0}」吗？",
-                        &[id],
-                    ),
+                    tf("确定移除 MCP 服务器「{0}」吗？", &[id]),
                     true,
                     t("确认删除"),
                     IconName::Trash,
                 ),
-                PendingActionConfirm::UninstallGeminiSkill { name, .. } => (
+                PendingActionConfirm::UninstallStandardSkill { name, .. } => (
                     t("确认卸载 Skill？"),
                     tf(
-                        "确定从 ~/.gemini/config/skills 卸载技能「{0}」吗？卸载前将自动归档至本地备份区。",
+                        "确定卸载本地技能「{0}」吗？卸载前将自动归档至本地备份区。",
                         &[name],
                     ),
                     true,
                     t("确认卸载"),
                     IconName::Trash,
                 ),
-                PendingActionConfirm::DeleteGeminiSkillRepo { key } => (
+                PendingActionConfirm::DeleteStandardSkillRepo { key } => (
                     t("删除 Skill 仓库源"),
-                    tf("确定从 Gemini 技能源列表移除仓库「{0}」吗？", &[key]),
+                    tf("确定从技能源列表移除仓库「{0}」吗？", &[key]),
                     true,
                     t("确认删除"),
                     IconName::Trash,
                 ),
-                PendingActionConfirm::RestoreGeminiSkillBackup { label, .. } => (
+                PendingActionConfirm::RestoreStandardSkillBackup { label, .. } => (
                     t("确认从备份恢复 Skill？"),
                     tf(
-                        "将使用备份「{0}」还原 ~/.gemini/config/skills 目录下的同名技能；若当前存在同名技能将被覆盖。",
+                        "将使用备份「{0}」还原本地同名技能目录；若当前存在同名技能将被覆盖。",
                         &[label],
                     ),
                     false,
                     t("确认恢复"),
                     IconName::RotateCcw,
                 ),
-                PendingActionConfirm::DeleteGeminiSkillBackup { label, .. } => (
+                PendingActionConfirm::DeleteStandardSkillBackup { label, .. } => (
                     t("彻底删除 Skill 备份"),
                     tf(
-                        "确定永久删除 Gemini 技能备份「{0}」吗？删除后将无法再恢复该历史归档。",
+                        "确定永久删除技能备份「{0}」吗？删除后将无法再恢复该历史归档。",
                         &[label],
                     ),
                     true,
@@ -2140,145 +1859,6 @@ impl ManagerShell {
                             let pm = cur_pmode.clone();
                             st_save.update(cx, |s, cx| {
                                 s.save_official_account_meta(target, val, pm, purl, cx);
-                            });
-                        })
-                        .into_any_element(),
-                ],
-            ));
-        }
-
-        // 12. Antigravity 账号编辑弹窗（备注与专属代理）
-        if let Some(edit_id) = data.ag_editing_id.clone()
-            && let Some(acc) = data
-                .ag_snapshot
-                .as_ref()
-                .and_then(|s| s.accounts.iter().find(|a| a.id == edit_id))
-                .cloned()
-        {
-            let (edit_label_input, edit_proxy_input) =
-                self.antigravity_accounts_view.read(cx).edit_inputs();
-            let cur_pmode = data.ag_edit_proxy_mode.clone();
-            let proxy_nodes = data.network_proxy_snapshot.config.nodes.clone();
-            let tier_name = match acc.subscription_tier.as_str() {
-                "ULTRA" => "Google AI Ultra",
-                "PRO" => "Google AI Pro",
-                "ENTERPRISE" => "GCP Enterprise",
-                _ => "Free",
-            };
-            let subtitle = format!("{} · {}", acc.email, tier_name);
-
-            let mut proxy_choices: Vec<(String, String)> = vec![
-                ("inherit".to_string(), t("跟随客户端代理")),
-                ("direct".to_string(), t("强制直连")),
-            ];
-            for n in &proxy_nodes {
-                proxy_choices.push((format!("node:{}", n.id), n.name.clone()));
-            }
-            proxy_choices.push(("custom".to_string(), t("自定义地址")));
-
-            let pmode_btns: Vec<AnyElement> = proxy_choices
-                .into_iter()
-                .map(|(m, lbl)| {
-                    let selected = cur_pmode == m;
-                    let st_pmode = self.store.clone();
-                    let btn = AppButton::new(SharedString::from(format!("ag-modal-pmode-{m}")))
-                        .small()
-                        .label(lbl);
-                    let btn = if selected {
-                        btn.selected(true)
-                    } else {
-                        btn.outline()
-                    };
-                    btn.on_click(move |_, _, cx| {
-                        let next = m.clone();
-                        st_pmode.update(cx, |s, cx| {
-                            s.ag_edit_proxy_mode = next;
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element()
-                })
-                .collect();
-
-            let content = div()
-                .v_flex()
-                .w_full()
-                .gap_3p5()
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t("账号备注")),
-                        )
-                        .child(Input::new(&edit_label_input)),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t("账号专属配额与点火代理（可从设置页代理列表中选取）")),
-                        )
-                        .child(div().h_flex().flex_wrap().gap_1p5().children(pmode_btns))
-                        .when(cur_pmode == "custom", |col| {
-                            col.child(Input::new(&edit_proxy_input))
-                        }),
-                )
-                .into_any_element();
-
-            let st_dismiss = self.store.clone();
-            let st_cancel = self.store.clone();
-            let st_save = self.store.clone();
-            let lbl_inp = edit_label_input.clone();
-            let proxy_inp = edit_proxy_input.clone();
-            let id_save = acc.id.clone();
-
-            return Some(views::modal_content_overlay(
-                cx,
-                "modal-edit-ag-account",
-                t("编辑 Antigravity 账号"),
-                Some(SharedString::from(subtitle)),
-                px(560.),
-                move |_, cx| {
-                    st_dismiss.update(cx, |s, cx| {
-                        s.ag_editing_id = None;
-                        cx.notify();
-                    });
-                },
-                content,
-                vec![
-                    AppButton::new("ag-modal-edit-cancel")
-                        .outline()
-                        .small()
-                        .label(t("取消"))
-                        .on_click(move |_, _, cx| {
-                            st_cancel.update(cx, |s, cx| {
-                                s.ag_editing_id = None;
-                                cx.notify();
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-modal-edit-save")
-                        .primary()
-                        .small()
-                        .icon(IconName::Save)
-                        .label(t("保存设置"))
-                        .on_click(move |_, _, cx| {
-                            let lbl = lbl_inp.read(cx).value().to_string();
-                            let purl = proxy_inp.read(cx).value().to_string();
-                            let id = id_save.clone();
-                            let m = cur_pmode.clone();
-                            st_save.update(cx, |s, cx| {
-                                s.save_antigravity_account_meta(id, lbl, m, purl, cx);
                             });
                         })
                         .into_any_element(),
@@ -2533,267 +2113,15 @@ impl ManagerShell {
             ));
         }
 
-        // 14. Antigravity 账号多选导出弹窗（支持保存文件与复制 JSON）
-        if data.ag_export_modal_open {
-            let accounts = data
-                .ag_snapshot
-                .as_ref()
-                .map(|s| s.accounts.clone())
-                .unwrap_or_default();
-            let selected_ids = data.ag_export_selected_ids.clone();
-            let saving = data.ag_export_saving;
-            let total_count = accounts.len();
-            let selected_count = accounts
-                .iter()
-                .filter(|a| selected_ids.contains(&a.id))
-                .count();
-            let all_ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
-            let all_ids_inv = all_ids.clone();
-
-            let st_sel_all = self.store.clone();
-            let st_sel_inv = self.store.clone();
-            let st_sel_none = self.store.clone();
-            let st_dismiss = self.store.clone();
-            let st_cancel = self.store.clone();
-            let st_copy = self.store.clone();
-            let st_file = self.store.clone();
-
-            let rows: Vec<AnyElement> = accounts
-                .iter()
-                .map(|acc| {
-                    let checked = selected_ids.contains(&acc.id);
-                    let id_chk = acc.id.clone();
-                    let id_row = acc.id.clone();
-                    let st_chk = self.store.clone();
-                    let st_row = self.store.clone();
-                    let tier_badge = match acc.subscription_tier.as_str() {
-                        "ULTRA" => AppBadge::good("Google AI Ultra"),
-                        "PRO" => AppBadge::good("Google AI Pro"),
-                        "ENTERPRISE" => AppBadge::good("GCP Enterprise"),
-                        _ => AppBadge::new("Free"),
-                    };
-                    let custom_lbl = acc
-                        .label
-                        .as_ref()
-                        .filter(|s| !s.trim().is_empty())
-                        .cloned();
-
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(cx.theme().secondary.opacity(if checked { 0.4 } else { 0.2 }))
-                        .border_1()
-                        .border_color(if checked {
-                            cx.theme().primary.opacity(0.5)
-                        } else {
-                            cx.theme().border
-                        })
-                        .child(
-                            Checkbox::new(SharedString::from(format!("ag-exp-chk-{}", acc.id)))
-                                .checked(checked)
-                                .on_change(move |_, _, cx| {
-                                    let id = id_chk.clone();
-                                    st_chk.update(cx, |s, cx| {
-                                        if !s.ag_export_selected_ids.remove(&id) {
-                                            s.ag_export_selected_ids.insert(id);
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("ag-exp-row-{}", acc.id)))
-                                .h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    let id = id_row.clone();
-                                    st_row.update(cx, |s, cx| {
-                                        if !s.ag_export_selected_ids.remove(&id) {
-                                            s.ag_export_selected_ids.insert(id);
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(acc.email.clone()),
-                                )
-                                .child(tier_badge)
-                                .when_some(custom_lbl, |r, lbl| r.child(AppBadge::outline(lbl)))
-                                .when(acc.is_active, |r| r.child(AppBadge::good(t("当前生效"))))
-                                .when(acc.disabled, |r| r.child(AppBadge::bad(t("令牌已失效")))),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-
-            let content = div()
-                .v_flex()
-                .w_full()
-                .gap_3()
-                .child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(AppBadge::info(tf(
-                            "已选 {0} / {1} 个账号",
-                            &[&selected_count.to_string(), &total_count.to_string()],
-                        )))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    AppButton::new("ag-exp-sel-all")
-                                        .outline()
-                                        .small()
-                                        .label(t("全选"))
-                                        .on_click(move |_, _, cx| {
-                                            let ids = all_ids.clone();
-                                            st_sel_all.update(cx, |s, cx| {
-                                                s.ag_export_selected_ids =
-                                                    ids.into_iter().collect();
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    AppButton::new("ag-exp-sel-inv")
-                                        .outline()
-                                        .small()
-                                        .label(t("反选"))
-                                        .on_click(move |_, _, cx| {
-                                            let ids = all_ids_inv.clone();
-                                            st_sel_inv.update(cx, |s, cx| {
-                                                let next = ids
-                                                    .into_iter()
-                                                    .filter(|id| {
-                                                        !s.ag_export_selected_ids.contains(id)
-                                                    })
-                                                    .collect();
-                                                s.ag_export_selected_ids = next;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    AppButton::new("ag-exp-sel-none")
-                                        .outline()
-                                        .small()
-                                        .label(t("清空"))
-                                        .on_click(move |_, _, cx| {
-                                            st_sel_none.update(cx, |s, cx| {
-                                                s.ag_export_selected_ids.clear();
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .max_h(px(320.))
-                        .overflow_y_scrollbar()
-                        .gap_2()
-                        .children(rows),
-                )
-                .into_any_element();
-
-            return Some(views::modal_content_overlay(
-                cx,
-                "modal-export-ag-accounts",
-                t("导出 Antigravity 账号"),
-                Some(SharedString::from(t(
-                    "勾选需要导出的账号，可保存为本地 JSON 文件或复制到剪贴板。导出文件包含敏感令牌，请妥善保管。",
-                ))),
-                px(620.),
-                move |_, cx| {
-                    st_dismiss.update(cx, |s, cx| {
-                        s.ag_export_modal_open = false;
-                        cx.notify();
-                    });
-                },
-                content,
-                vec![
-                    AppButton::new("ag-exp-cancel")
-                        .outline()
-                        .small()
-                        .label(t("取消"))
-                        .on_click(move |_, _, cx| {
-                            st_cancel.update(cx, |s, cx| {
-                                s.ag_export_modal_open = false;
-                                cx.notify();
-                            });
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-exp-copy")
-                        .secondary()
-                        .small()
-                        .disabled(selected_count == 0 || saving)
-                        .icon(IconName::Copy)
-                        .label(t("复制 JSON"))
-                        .on_click(move |_, _, cx| {
-                            st_copy
-                                .update(cx, |s, cx| s.copy_selected_antigravity_accounts(cx));
-                        })
-                        .into_any_element(),
-                    AppButton::new("ag-exp-file")
-                        .primary()
-                        .small()
-                        .disabled(selected_count == 0 || saving)
-                        .icon(IconName::Download)
-                        .label(if saving {
-                            t("正在导出…")
-                        } else {
-                            t("导出到文件")
-                        })
-                        .on_click(move |_, _, cx| {
-                            st_file.update(cx, |s, cx| {
-                                s.export_selected_antigravity_accounts_to_file(cx)
-                            });
-                        })
-                        .into_any_element(),
-                ],
-            ));
-        }
-
         None
     }
 
     fn render_active_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let route = self.store.read(cx).route;
         match route {
-            Route::PluginCenter => {
-                views::plugin_center::render_plugin_center(&self.store, cx).into_any_element()
-            }
+            Route::PluginCenter => self.plugin_center_view.clone().into_any_element(),
             Route::Overview => views::overview::render_overview(&self.store, cx).into_any_element(),
             Route::OfficialAccounts => self.official_accounts_view.clone().into_any_element(),
-            Route::AntigravityAccounts => {
-                self.antigravity_accounts_view.clone().into_any_element()
-            }
-            Route::AntigravityEnhance => {
-                self.antigravity_enhance_view.clone().into_any_element()
-            }
             Route::GeminiAccounts => self.gemini_accounts_view.clone().into_any_element(),
             Route::GeminiEnhance => self.gemini_enhance_view.clone().into_any_element(),
             Route::GeminiMcp => self.gemini_mcp_view.clone().into_any_element(),

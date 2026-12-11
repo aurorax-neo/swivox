@@ -496,18 +496,26 @@ pub struct StartupPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolEntry {
-    /// 工具的稳定标识，如 `codex` / `grok`。
+    /// 已安装并开启的服务商插件稳定标识（官方或第三方）。
     pub id: String,
     pub name: String,
-    /// 该工具的配置根目录，UI 上作为副标题展示。
+    /// 该客户端的配置根目录，UI 上作为副标题展示。
     pub home_dir: String,
-    /// 供应商 profile 的写盘能力是否已接好；未接好的工具在 UI 上显示为不可切。
+    /// 是否可进入工作区切换聚焦。
     pub switchable: bool,
     pub active: bool,
-    /// 该工具当前选中的供应商名，没配置时为 None。
+    /// 当前激活的账号或供应商名称。
     pub active_relay_name: Option<String>,
-    /// 该工具名下已保存的供应商数量。
+    /// 已保存的账号/供应商数量。
     pub relay_count: usize,
+    /// 插件工作区 UI 模式（`standard` 或 `codex_native`）。
+    pub ui_mode: swivox_plugin_api::PluginUiMode,
+    /// 插件包内自带的 `icon.svg` 内容（支持第三方插件自定义应用栏图标）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
+    /// 客户端是否正在运行。
+    #[serde(default)]
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -517,57 +525,70 @@ pub struct ToolsPayload {
     pub active_tool: String,
 }
 
-/// 列出所有已注册的工具及其当前状态，供顶栏切换条渲染。
+/// 列出所有已下载安装且处于 `Enabled` 状态的服务商插件（含官方与第三方），供左侧应用栏渲染。
 ///
-/// 注意：这里只读，不写盘。切换「当前聚焦的工具」由 save_settings 负责，
-/// 因为那只是 UI 状态，不该触发任何配置文件写入。
+/// 注意：这里只读，不写盘。切换「当前聚焦的工具」由 save_settings 负责。
 pub fn list_tools() -> CommandResult<ToolsPayload> {
-    crate::ensure_builtin_plugins_registered();
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let ag_state = swivox_core::antigravity::load_antigravity_state();
-    let gemini_state = swivox_plugin_gemini::accounts::load_gemini_state();
+    let catalog = swivox_core::plugin_registry::inspect_plugin_catalog();
 
-    let mut tools: Vec<ToolEntry> = swivox_core::tools::tool_specs()
+    let mut tools: Vec<ToolEntry> = catalog
         .into_iter()
-        .filter(|spec| swivox_core::plugin_registry::is_plugin_enabled(spec.id.as_str()))
-        .map(|spec| {
-            let (active_relay_name, relay_count) = match spec.id {
-                swivox_core::tools::ToolId::Antigravity => {
-                    let active_email = ag_state
-                        .active_account_id
-                        .as_deref()
-                        .and_then(|aid| ag_state.accounts.iter().find(|a| a.id == aid))
-                        .or_else(|| ag_state.accounts.first())
-                        .map(|a| a.email.clone());
-                    (active_email, ag_state.accounts.len())
-                }
-                swivox_core::tools::ToolId::Gemini => {
-                    let active_email = gemini_state
-                        .active_account_id
-                        .as_deref()
-                        .and_then(|aid| gemini_state.accounts.iter().find(|a| a.id == aid))
-                        .or_else(|| gemini_state.accounts.first())
-                        .map(|a| a.email.clone());
-                    (active_email, gemini_state.accounts.len())
-                }
-                swivox_core::tools::ToolId::Codex | swivox_core::tools::ToolId::Unknown(_) => {
-                    let config = settings.tool_config(&spec.id);
-                    let active_name = config
-                        .relay_profiles
-                        .iter()
-                        .find(|profile| profile.id == config.active_relay_id)
-                        .map(|profile| profile.name.clone());
-                    (active_name, config.relay_profiles.len())
-                }
+        .filter(|item| item.state == swivox_plugin_api::PluginLifecycleState::Enabled)
+        .map(|item| {
+            let (active_relay_name, relay_count, home_dir) = if item.id == "codex" {
+                let config = settings.tool_config(&swivox_core::tools::ToolId::Codex);
+                let official = swivox_core::official_accounts::load_official_accounts_state();
+                let active_name = config
+                    .relay_profiles
+                    .iter()
+                    .find(|profile| profile.id == config.active_relay_id)
+                    .map(|profile| profile.name.clone())
+                    .or_else(|| item.runtime.active_label.clone())
+                    .or_else(|| {
+                        official
+                            .active_account_id
+                            .as_deref()
+                            .and_then(|aid| official.accounts.iter().find(|a| a.id == aid))
+                            .map(|a| a.email.clone())
+                    });
+                let total = if item.runtime.account_or_profile_count > 0 {
+                    item.runtime.account_or_profile_count
+                } else {
+                    config.relay_profiles.len() + official.accounts.len()
+                };
+                let dir = if item.runtime.home_dir.trim().is_empty() {
+                    swivox_core::codex_home::default_codex_home_dir()
+                        .display()
+                        .to_string()
+                } else {
+                    item.runtime.home_dir.clone()
+                };
+                (active_name, total, dir)
+            } else {
+                (
+                    item.runtime.active_label.clone(),
+                    item.runtime.account_or_profile_count,
+                    item.runtime.home_dir.clone(),
+                )
             };
+            let ui_mode = item
+                .manifest
+                .as_ref()
+                .map(|m| m.ui_mode)
+                .unwrap_or(swivox_plugin_api::PluginUiMode::Standard);
+            let running = item.host_client.running || item.runtime.running;
             ToolEntry {
-                id: spec.id.as_str().to_string(),
-                name: spec.name,
-                home_dir: spec.home_dir,
-                switchable: spec.switchable,
+                id: item.id,
+                name: item.name,
+                home_dir,
+                switchable: true,
                 active: false,
                 active_relay_name,
                 relay_count,
+                ui_mode,
+                icon_svg: item.icon_svg,
+                running,
             }
         })
         .collect();
@@ -8261,6 +8282,11 @@ enabled = true
     fn list_tools_reports_codex_with_its_provider_state() {
         let _guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
+        let prev_state_dir = std::env::var_os("SWIVOX_STATE_DIR");
+        // SAFETY: serialized under `lock_codex_home_for_test()`.
+        unsafe {
+            std::env::set_var("SWIVOX_STATE_DIR", temp.path());
+        }
         let settings_path = temp.path().join("settings.json");
         let previous = swivox_core::paths::set_settings_path_for_tests(Some(settings_path));
 
@@ -8276,8 +8302,30 @@ enabled = true
         };
         SettingsStore::default().save(&settings).unwrap();
 
+        // 1. 纯净壳层未安装任何插件包时，列表必须为空（零内置打包）
+        let empty_res = list_tools();
+        assert_eq!(empty_res.status, "ok");
+        assert_eq!(empty_res.payload.active_tool, "");
+        assert!(empty_res.payload.tools.is_empty());
+
+        // 2. 安装独立 codex 插件包清单后，工具栏与供应商状态正常挂载
+        let codex_inst_dir = temp.path().join("plugins/installed/codex");
+        std::fs::create_dir_all(&codex_inst_dir).unwrap();
+        std::fs::write(
+            codex_inst_dir.join("plugin.json"),
+            include_str!("../../../crates/swivox-plugin-codex/plugin.json"),
+        )
+        .unwrap();
+
         let result = list_tools();
         swivox_core::paths::set_settings_path_for_tests(previous);
+        // SAFETY: serialized under `lock_codex_home_for_test()`.
+        unsafe {
+            match prev_state_dir {
+                Some(v) => std::env::set_var("SWIVOX_STATE_DIR", v),
+                None => std::env::remove_var("SWIVOX_STATE_DIR"),
+            }
+        }
 
         assert_eq!(result.status, "ok");
         assert_eq!(result.payload.active_tool, "codex");
@@ -8290,6 +8338,7 @@ enabled = true
             .expect("codex 必须在工具列表里");
         assert!(codex.switchable);
         assert!(codex.active);
+        assert_eq!(codex.ui_mode, swivox_plugin_api::PluginUiMode::CodexNative);
         assert_eq!(codex.active_relay_name.as_deref(), Some("供应商 A"));
         assert_eq!(codex.relay_count, 1);
     }

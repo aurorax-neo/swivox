@@ -1,6 +1,8 @@
+use gpui_kit::assets::IconName;
 use swivox_backend::i18n::{t, tf};
 use swivox_core::manager_navigation::ManagerNavigationIntent;
-use gpui_kit::assets::IconName;
+use swivox_core::plugin_registry::installed_plugin_manifest;
+use swivox_plugin_api::{PluginPackageManifest, PluginUiMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -10,11 +12,13 @@ pub enum Route {
     Relay,
     MultiLaunch,
     RelayEnvironment,
-    AntigravityAccounts,
-    AntigravityEnhance,
+    /// 通用标准服务商插件（`uiMode == "standard"`：Antigravity / Gemini / 第三方插件）账号与配额页
     GeminiAccounts,
+    /// 通用标准服务商插件启动路径、免 TUN 隔离代理与自定义扩展卡片（如设备指纹）页
     GeminiEnhance,
+    /// 通用标准服务商插件 MCP 服务器页
     GeminiMcp,
+    /// 通用标准服务商插件 Skills 技能页
     GeminiSkills,
     Lamplighter,
     Sessions,
@@ -46,12 +50,10 @@ pub const ALL_ROUTES: &[RouteSpec] = &[
     RouteSpec { id: Route::OfficialAccounts, tool: Some("codex") },
     RouteSpec { id: Route::Relay, tool: Some("codex") },
     RouteSpec { id: Route::MultiLaunch, tool: Some("codex") },
-    RouteSpec { id: Route::AntigravityAccounts, tool: Some("antigravity") },
-    RouteSpec { id: Route::AntigravityEnhance, tool: Some("antigravity") },
-    RouteSpec { id: Route::GeminiAccounts, tool: Some("gemini") },
-    RouteSpec { id: Route::GeminiEnhance, tool: Some("gemini") },
-    RouteSpec { id: Route::GeminiMcp, tool: Some("gemini") },
-    RouteSpec { id: Route::GeminiSkills, tool: Some("gemini") },
+    RouteSpec { id: Route::GeminiAccounts, tool: None },
+    RouteSpec { id: Route::GeminiEnhance, tool: None },
+    RouteSpec { id: Route::GeminiMcp, tool: None },
+    RouteSpec { id: Route::GeminiSkills, tool: None },
     RouteSpec { id: Route::Lamplighter, tool: None },
     RouteSpec { id: Route::Sessions, tool: Some("codex") },
     RouteSpec { id: Route::Context, tool: Some("codex") },
@@ -67,6 +69,7 @@ pub const ALL_ROUTES: &[RouteSpec] = &[
 ];
 
 pub const GLOBAL_NAVIGATION_ROUTES: &[Route] = &[
+    Route::Lamplighter,
     Route::AgentCache,
     Route::About,
     Route::Settings,
@@ -86,11 +89,8 @@ pub const NAVIGATION_SECTIONS: &[NavSection] = &[
             Route::OfficialAccounts,
             Route::Relay,
             Route::MultiLaunch,
-            Route::AntigravityAccounts,
-            Route::AntigravityEnhance,
             Route::GeminiAccounts,
             Route::GeminiEnhance,
-            Route::Lamplighter,
         ],
         placement: SectionPlacement::Top,
     },
@@ -129,11 +129,82 @@ impl Route {
             .and_then(|spec| spec.tool)
     }
 
-    pub fn visible_for_tool(self, active_tool: &str) -> bool {
-        match self.required_tool() {
-            Some(tool) => tool == active_tool,
-            None => true,
+    /// 依据已安装插件的 `PluginPackageManifest` 动态判定当前工作区子路由可见性（支持官方与任意第三方插件）。
+    pub fn visible_for_manifest(
+        self,
+        active_tool: &str,
+        manifest: Option<&PluginPackageManifest>,
+    ) -> bool {
+        if self.is_global() || self == Route::Overview {
+            return true;
         }
+        let is_codex_native = manifest
+            .map(|m| m.ui_mode == PluginUiMode::CodexNative)
+            .unwrap_or(active_tool == "codex");
+
+        match self {
+            Route::OfficialAccounts
+            | Route::Relay
+            | Route::MultiLaunch
+            | Route::RelayEnvironment
+            | Route::Sessions
+            | Route::Context
+            | Route::Skills
+            | Route::UserScripts
+            | Route::Enhance
+            | Route::PluginMarket
+            | Route::Maintenance => is_codex_native,
+
+            Route::GeminiAccounts => {
+                if is_codex_native || active_tool.is_empty() {
+                    return false;
+                }
+                match manifest {
+                    Some(m) => m.features.accounts.is_some(),
+                    None => true,
+                }
+            }
+            Route::GeminiEnhance => {
+                if is_codex_native || active_tool.is_empty() {
+                    return false;
+                }
+                match manifest {
+                    Some(m) => {
+                        !m.features.launch_targets.is_empty() || !m.features.proxy_slots.is_empty()
+                    }
+                    None => true,
+                }
+            }
+            Route::GeminiMcp => {
+                if is_codex_native || active_tool.is_empty() {
+                    return false;
+                }
+                match manifest {
+                    Some(m) => m.features.mcp,
+                    None => active_tool == "gemini",
+                }
+            }
+            Route::GeminiSkills => {
+                if is_codex_native || active_tool.is_empty() {
+                    return false;
+                }
+                match manifest {
+                    Some(m) => m.features.skills,
+                    None => active_tool == "gemini",
+                }
+            }
+            Route::PluginCenter
+            | Route::Overview
+            | Route::Lamplighter
+            | Route::AgentCache
+            | Route::About
+            | Route::Settings => true,
+        }
+    }
+
+    pub fn visible_for_tool(self, active_tool: &str) -> bool {
+        let manifest = installed_plugin_manifest(active_tool);
+        self.visible_for_manifest(active_tool, manifest.as_ref())
     }
 
     pub fn icon(self) -> IconName {
@@ -144,8 +215,6 @@ impl Route {
             Route::Relay => IconName::KeyRound,
             Route::MultiLaunch => IconName::Layers,
             Route::RelayEnvironment => IconName::ShieldCheck,
-            Route::AntigravityAccounts => IconName::Users,
-            Route::AntigravityEnhance => IconName::Hammer,
             Route::GeminiAccounts => IconName::Users,
             Route::GeminiEnhance => IconName::Hammer,
             Route::GeminiMcp => IconName::Network,
@@ -166,18 +235,16 @@ impl Route {
 
     pub fn title(self) -> String {
         match self {
-            Route::PluginCenter => t("服务商插件中心"),
+            Route::PluginCenter => t("插件中心"),
             Route::Overview => t("概览"),
             Route::OfficialAccounts => t("官方账号"),
             Route::Relay => t("供应商配置"),
             Route::MultiLaunch => t("Codex多开"),
             Route::RelayEnvironment => t("中转站环境配置检测"),
-            Route::AntigravityAccounts => t("Antigravity 账号"),
-            Route::AntigravityEnhance => t("Antigravity 增强"),
-            Route::GeminiAccounts => t("Gemini 账号与配额"),
+            Route::GeminiAccounts => t("账号与配额"),
             Route::GeminiEnhance => t("启动与免 TUN 代理"),
-            Route::GeminiMcp => t("Gemini MCP 服务器"),
-            Route::GeminiSkills => t("Gemini Skills 技能"),
+            Route::GeminiMcp => t("MCP 服务器"),
+            Route::GeminiSkills => t("Skills 技能"),
             Route::Lamplighter => t("点灯人监控"),
             Route::Sessions => t("会话管理"),
             Route::Context => "MCP".to_string(),
@@ -195,7 +262,7 @@ impl Route {
     pub fn subtitle(self) -> String {
         match self {
             Route::PluginCenter => {
-                t("按需安装、卸载、开启或关闭各 AI 客户端服务商插件；Swivox 宿主仅作为轻量统一壳层运行")
+                t("从官方仓库按需下载升级服务商插件，或安装第三方插件包与自定义插件源；Swivox 本体仅作为轻量宿主壳层运行")
             }
             Route::Overview => t("检查问题、启动与快速修复"),
             Route::Relay => t("管理 API 供应商、协议、Key 与配置文件"),
@@ -204,24 +271,16 @@ impl Route {
             }
             Route::MultiLaunch => t("为不同供应商启动相互隔离的 Codex 实例"),
             Route::RelayEnvironment => t("排查可能干扰中转站配置的本机环境"),
-            Route::AntigravityAccounts => {
-                t("管理 Google / Antigravity 多账号 OAuth、5H 与周配额、无感热切号及专属代理")
-            }
-            Route::AntigravityEnhance => t("免 TUN 代理启动与设备指纹保护"),
             Route::GeminiAccounts => {
-                t("Google /Applications/Gemini.app 多账号 OAuth、5h/7d 配额、Code Mode (~/.gemini) 凭据同步与多选导出")
+                t("管理当前服务商插件的多账号 OAuth 授权、实时窗口配额、一键切号与多选导出")
             }
             Route::GeminiEnhance => {
-                t("管理 /Applications/Gemini.app 路径、Code Mode (Helpers/agy) 运行态与免 TUN 进程级代理注入")
+                t("管理客户端安装路径、免 TUN 进程级隔离代理及插件专属安全增强")
             }
-            Route::GeminiMcp => {
-                t("管理 ~/.gemini/config/mcp_config.json 与 5 个 Gemini.app 内置官方 MCP Server 一键挂载")
-            }
-            Route::GeminiSkills => {
-                t("管理 ~/.gemini/config/skills 技能仓库安装、软链启停与本地备份恢复")
-            }
+            Route::GeminiMcp => t("可视化管理当前客户端的 MCP Server 配置与内置预设一键挂载"),
+            Route::GeminiSkills => t("管理当前客户端的 Skills 技能仓库安装、启停与本地备份恢复"),
             Route::Lamplighter => {
-                t("监控已开启插件客户端（Codex / Antigravity / Gemini）账号的 5 小时与 7 天额度、窗口重置自动点火与推送")
+                t("全局监控所有已开启服务商插件（官方与第三方）账号的 5 小时与 7 天额度、窗口重置自动点火与推送")
             }
             Route::Sessions => t("查看、删除和修复 Codex 本地会话"),
             Route::Context => t("独立管理 MCP 服务器与插件"),
@@ -229,7 +288,9 @@ impl Route {
             Route::Enhance => t("管理常用功能、语音输入与下一步建议。"),
             Route::UserScripts => t("内置和用户自定义拓展清单"),
             Route::PluginMarket => t("检索插件，按需下载并安装到 Codex"),
-            Route::AgentCache => t("扫描已安装服务商插件与 Swivox 的已知缓存目录，由你选择清理项目。"),
+            Route::AgentCache => {
+                t("扫描已安装服务商插件与 Swivox 的已知缓存目录，由你选择清理项目。")
+            }
             Route::Maintenance => t("快捷方式修复、官方客户端接管与应用路径"),
             Route::About => t("版本信息、项目链接、GitHub Release 更新、日志与诊断"),
             Route::Settings => t("界面主题、语言偏好、开机自启与托盘、代理节点列表"),
@@ -255,9 +316,11 @@ pub fn status_tone(status: &str) -> StatusTone {
             | "connected"
             | "ready"
             | "compatible"
+            | "good"
+            | "info"
     ) {
         StatusTone::Good
-    } else if matches!(status, "failed" | "missing") {
+    } else if matches!(status, "failed" | "missing" | "bad") {
         StatusTone::Bad
     } else {
         StatusTone::Warn
@@ -305,14 +368,23 @@ pub fn destination_from_navigation_intent(intent: &ManagerNavigationIntent) -> R
     Route::Settings
 }
 
-pub fn tool_tooltip(name: &str, home_dir: &str, switchable: bool, relay_count: usize, running: bool) -> String {
+pub fn tool_tooltip(
+    name: &str,
+    home_dir: &str,
+    switchable: bool,
+    relay_count: usize,
+    running: bool,
+) -> String {
     let dir = if home_dir.is_empty() {
         t("未配置目录")
     } else {
         home_dir.to_string()
     };
     let base = if switchable {
-        tf("{0}｜{1}｜{2} 个账号/配置", &[name, &dir, &relay_count.to_string()])
+        tf(
+            "{0}｜{1}｜{2} 个账号/配置",
+            &[name, &dir, &relay_count.to_string()],
+        )
     } else {
         tf("{0}｜{1}｜供应商配置尚未接入", &[name, &dir])
     };
@@ -327,35 +399,69 @@ pub fn tool_tooltip(name: &str, home_dir: &str, switchable: bool, relay_count: u
 mod tests {
     use super::*;
     use swivox_backend::i18n::{Language, set_language};
+    use swivox_plugin_api::{PluginAccountsFeatureSpec, PluginFeaturesSpec, PluginLaunchTargetSpec};
 
     #[test]
-    fn route_visibility_filters_codex_and_gemini_routes_per_tool() {
-        assert_eq!(ALL_ROUTES.len(), 23);
+    fn route_visibility_filters_codex_and_standard_plugin_manifests_dynamically() {
+        assert_eq!(ALL_ROUTES.len(), 21);
         assert!(Route::PluginCenter.is_global());
-        assert!(Route::Overview.visible_for_tool("gemini"));
-        assert!(Route::Lamplighter.visible_for_tool("gemini"));
-        assert!(Route::GeminiAccounts.visible_for_tool("gemini"));
-        assert!(Route::GeminiMcp.visible_for_tool("gemini"));
-        assert!(Route::GeminiSkills.visible_for_tool("gemini"));
-        assert!(!Route::GeminiAccounts.visible_for_tool("codex"));
-        assert!(Route::AntigravityAccounts.visible_for_tool("antigravity"));
-        assert!(!Route::AntigravityAccounts.visible_for_tool("gemini"));
-        assert!(Route::AgentCache.visible_for_tool("gemini"));
-        assert!(Route::About.visible_for_tool("gemini"));
-        assert!(Route::Settings.visible_for_tool("gemini"));
-        assert!(!Route::Relay.visible_for_tool("gemini"));
-        assert!(Route::Relay.visible_for_tool("codex"));
+        assert!(Route::Lamplighter.is_global());
+
+        let third_party_manifest = PluginPackageManifest {
+            api_version: 1,
+            id: "cursor-3p".to_string(),
+            name: "Cursor".to_string(),
+            vendor: "Community".to_string(),
+            version: "1.0.0".to_string(),
+            min_host_version: None,
+            icon: None,
+            entrypoint: [("any".to_string(), "bin/cursor".to_string())]
+                .into_iter()
+                .collect(),
+            summary_zh: String::new(),
+            summary_en: String::new(),
+            capabilities_zh: Vec::new(),
+            capabilities_en: Vec::new(),
+            supported_platforms: vec!["macOS".to_string()],
+            ui_mode: PluginUiMode::Standard,
+            features: PluginFeaturesSpec {
+                accounts: Some(PluginAccountsFeatureSpec::default()),
+                launch_targets: vec![PluginLaunchTargetSpec {
+                    key: "main".to_string(),
+                    label_zh: "Cursor".to_string(),
+                    label_en: "Cursor".to_string(),
+                    custom_path_placeholder: String::new(),
+                }],
+                proxy_slots: Vec::new(),
+                mcp: true,
+                skills: false,
+                lamplighter: None,
+            },
+        };
+
+        assert!(Route::Overview.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(Route::GeminiAccounts.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(Route::GeminiEnhance.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(Route::GeminiMcp.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(!Route::GeminiSkills.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(!Route::Relay.visible_for_manifest("cursor-3p", Some(&third_party_manifest)));
+        assert!(Route::Relay.visible_for_manifest("codex", None));
+        assert!(!Route::GeminiAccounts.visible_for_manifest("codex", None));
     }
+
+    static LANG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn route_titles_and_status_labels_translate_cleanly_in_english() {
+        let _guard = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_language(Language::En);
         assert_eq!(Route::Overview.title(), "Overview");
-        assert_eq!(Route::PluginCenter.title(), "Provider Plugin Center");
+        assert_eq!(Route::PluginCenter.title(), "Plugin Center");
         assert_eq!(status_label("running"), "Running");
         assert_eq!(status_label("stopped"), "Not running");
         set_language(Language::Zh);
         assert_eq!(Route::Overview.title(), "概览");
+        assert_eq!(Route::PluginCenter.title(), "插件中心");
         assert_eq!(status_label("running"), "运行中");
         assert_eq!(status_tone("ready"), StatusTone::Good);
         assert_eq!(status_tone("compatible"), StatusTone::Good);
@@ -381,5 +487,41 @@ mod tests {
             section: Some("stepwise".to_string()),
         };
         assert_eq!(destination_from_navigation_intent(&stepwise), Route::Enhance);
+    }
+
+    #[test]
+    fn plugin_center_title_lamplighter_global_route_and_host_decoupling_invariants() {
+        let _guard = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_language(Language::Zh);
+        assert_eq!(Route::PluginCenter.title(), "插件中心");
+        assert!(Route::Lamplighter.is_global());
+        assert!(GLOBAL_NAVIGATION_ROUTES.contains(&Route::Lamplighter));
+        for section in NAVIGATION_SECTIONS {
+            assert!(
+                !section.routes.contains(&Route::Lamplighter),
+                "Route::Lamplighter must not be inside workspace section {}",
+                section.label_zh
+            );
+        }
+        set_language(Language::En);
+        assert_eq!(Route::PluginCenter.title(), "Plugin Center");
+        set_language(Language::Zh);
+
+        let gpui_manifest = include_str!("../Cargo.toml");
+        let backend_manifest = include_str!("../../../crates/swivox-backend/Cargo.toml");
+        for forbidden in [
+            "swivox-plugin-codex",
+            "swivox-plugin-antigravity",
+            "swivox-plugin-gemini",
+        ] {
+            assert!(
+                !gpui_manifest.contains(forbidden),
+                "swivox-gpui Cargo.toml must not bundle {forbidden}"
+            );
+            assert!(
+                !backend_manifest.contains(forbidden),
+                "swivox-backend Cargo.toml must not bundle {forbidden}"
+            );
+        }
     }
 }

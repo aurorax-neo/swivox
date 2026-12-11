@@ -1,22 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use swivox_backend::antigravity_commands;
 use swivox_backend::auto_takeover::AutoTakeoverPayload;
-use swivox_backend::gemini_commands::{self, GeminiSnapshot};
+use swivox_backend::gemini_commands::{self, StandardPluginWorkspaceSnapshot};
 use swivox_backend::lamplighter_commands;
 use swivox_backend::plugin_commands;
-use swivox_core::antigravity::{
-    AntigravityAccountView, AntigravityOAuthStartResponse, AntigravitySnapshot,
-};
 use swivox_core::lamplighter::{LamplighterConfig, LamplighterSnapshot};
 use swivox_core::network_proxies::{ClientProxyAssignments, NetworkProxySnapshot};
+use swivox_core::plugin_installer::PluginSourceConfig;
 use swivox_core::plugin_registry::PluginCatalogItem;
-use swivox_plugin_gemini::{
-    accounts::{GeminiAccount, GeminiAccountEditInput},
-    mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot},
-    skills::GeminiSkillsSnapshot,
+use swivox_plugin_api::{
+    StandardMcpServerEntry, StandardMcpSnapshot, StandardOAuthStartSession, StandardSkillRepoEntry,
+    StandardSkillsSnapshot,
 };
 use swivox_backend::commands::{
     self, BindRelayOfficialAccountRequest, CcsProvidersPayload, CodexMultiInstance,
@@ -96,15 +93,34 @@ pub struct RelayEditorSeed {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingThirdPartyPluginTrust {
+    Catalog {
+        plugin_id: String,
+        name: String,
+        vendor: String,
+        source_label: String,
+    },
+    Url {
+        url: String,
+        sha256: Option<String>,
+    },
+    LocalPath {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum PendingActionConfirm {
     // 1. 客户端进程停止 / 重启 / 接管
     StopCodex,
     RestartCodex,
-    StopAntigravity {
+    StopStandardPluginTarget {
         target: String,
+        label: String,
     },
-    RestartAntigravity {
+    RestartStandardPluginTarget {
         target: String,
+        label: String,
         clean_conflict: bool,
     },
     StopMultiInstance {
@@ -151,12 +167,16 @@ pub enum PendingActionConfirm {
     },
     ClearAppLogs,
 
-    // 3. 系统环境 / 设备指纹 / 索引与配置批量重写 / 手动点火
+    // 3. 系统环境 / 插件自定义动作 / 索引与配置批量重写 / 手动点火
     RemoveAllEnvConflicts {
         summary: String,
     },
-    RestoreAgFingerprintBaseline,
-    RegenerateAgFingerprint,
+    CustomPluginAction {
+        action_id: String,
+        title: String,
+        body: String,
+        confirm_label: String,
+    },
     ResetImageOverlay,
     RepairSessionIndex,
     ApplyStaleSessionCleanup {
@@ -169,46 +189,31 @@ pub enum PendingActionConfirm {
         effective_proxy: String,
     },
     ReauthOfficialAccount {
-        account: OfficialAccountView,
+        account: Box<OfficialAccountView>,
     },
-    ReauthAntigravityAccount {
-        account: AntigravityAccountView,
-    },
-    StopGemini,
-    RestartGemini,
-    ReauthGeminiAccount {
+    ReauthStandardPluginAccount {
         account_id: String,
         email: String,
         client_key: String,
     },
-    DeleteGeminiMcpEntry {
+    DeleteStandardMcpEntry {
         id: String,
     },
-    UninstallGeminiSkill {
+    UninstallStandardSkill {
         id: String,
         name: String,
     },
-    DeleteGeminiSkillRepo {
+    DeleteStandardSkillRepo {
         key: String,
     },
-    RestoreGeminiSkillBackup {
+    RestoreStandardSkillBackup {
         backup_id: String,
         label: String,
     },
-    DeleteGeminiSkillBackup {
+    DeleteStandardSkillBackup {
         backup_id: String,
         label: String,
     },
-}
-
-#[derive(Debug, Clone)]
-pub struct AntigravityEnhanceSettingsInput {
-    pub preferred_target: String,
-    pub custom_desktop_path: String,
-    pub custom_ide_path: String,
-    pub launch_proxy_mode: String,
-    pub launch_proxy_url: String,
-    pub cdp_port: u16,
 }
 
 pub struct AppStore {
@@ -216,6 +221,7 @@ pub struct AppStore {
     pub prefs: UiPreferences,
     pub route: Route,
     pub last_workspace_route: Route,
+    pub global_origin_was_plugin_center: bool,
     pub active_tool: String,
     pub tool_entries: Vec<ToolEntry>,
     pub overview: Option<OverviewPayload>,
@@ -343,62 +349,46 @@ pub struct AppStore {
     pub pending_action_confirm: Option<PendingActionConfirm>,
     pub network_proxy_snapshot: NetworkProxySnapshot,
 
-    // Antigravity 原生管理状态
-    pub ag_snapshot: Option<AntigravitySnapshot>,
-    pub ag_loading: bool,
-    pub ag_launch_pending: bool,
-    pub ag_launch_conflict: bool,
-    pub ag_search_query: String,
-    pub ag_oauth_session: Option<AntigravityOAuthStartResponse>,
-    pub ag_oauth_waiting: bool,
-    pub ag_oauth_reauth_target: Option<(String, String)>,
-    pub ag_import_open: bool,
-    pub ag_export_modal_open: bool,
-    pub ag_export_selected_ids: HashSet<String>,
-    pub ag_export_saving: bool,
-    pub ag_switching_id: Option<String>,
-    pub ag_refreshing_id: Option<String>,
-    pub ag_editing_id: Option<String>,
-    pub ag_edit_proxy_mode: String,
-    pub ag_use_confirm_account: Option<AntigravityAccountView>,
-    pub ag_delete_confirm_id: Option<String>,
-
-    // 服务商插件中心状态
+    // 插件中心状态
     pub provider_plugins: Vec<PluginCatalogItem>,
+    pub plugin_sources: Vec<PluginSourceConfig>,
+    pub plugin_catalog_refreshing: bool,
+    pub plugin_3p_modal_open: bool,
+    pub plugin_3p_modal_tab: &'static str,
+    pub pending_3p_plugin_trust: Option<PendingThirdPartyPluginTrust>,
     pub plugin_uninstall_confirm: Option<(String, String)>,
     pub plugin_uninstall_purge_data: bool,
 
-    // Gemini.app 服务商插件状态
-    pub gemini_snapshot: Option<GeminiSnapshot>,
-    pub gemini_loading: bool,
-    pub gemini_launch_pending: bool,
-    pub gemini_search_query: String,
-    pub gemini_oauth_session: Option<AntigravityOAuthStartResponse>,
-    pub gemini_oauth_waiting: bool,
-    pub gemini_oauth_reauth_target: Option<(String, String)>,
-    pub gemini_import_open: bool,
-    pub gemini_export_modal_open: bool,
-    pub gemini_export_selected_ids: HashSet<String>,
-    pub gemini_export_saving: bool,
-    pub gemini_switching_id: Option<String>,
-    pub gemini_refreshing_id: Option<String>,
-    pub gemini_editing_id: Option<String>,
-    pub gemini_edit_proxy_mode: String,
-    pub gemini_edit_disabled: bool,
-    pub gemini_use_confirm_account: Option<GeminiAccount>,
-    pub gemini_delete_confirm_id: Option<String>,
-    pub gemini_mcp_snapshot: Option<GeminiMcpSnapshot>,
-    pub gemini_mcp_search_query: String,
-    pub gemini_mcp_editor_open: bool,
-    pub gemini_mcp_editor_seed: Option<(u64, GeminiMcpServerEntry, bool)>,
-    pub gemini_mcp_editor_seq: u64,
-    pub gemini_mcp_import_open: bool,
-    pub gemini_skills_snapshot: Option<GeminiSkillsSnapshot>,
-    pub gemini_skills_loading: bool,
-    pub gemini_skills_busy_id: Option<String>,
-    pub gemini_skills_search_query: String,
-    pub gemini_skills_filter_tab: &'static str,
-    pub gemini_skills_repos_open: bool,
+    // 通用标准服务商插件工作区状态（Antigravity / Gemini / 第三方插件）
+    pub std_plugin_snapshot: Option<StandardPluginWorkspaceSnapshot>,
+    pub std_accounts_loading: bool,
+    pub std_plugin_launch_pending: bool,
+    pub std_accounts_search_query: String,
+    pub std_oauth_session: Option<StandardOAuthStartSession>,
+    pub std_oauth_waiting: bool,
+    pub std_oauth_reauth_target: Option<(String, String)>,
+    pub std_import_open: bool,
+    pub std_export_modal_open: bool,
+    pub std_export_selected_ids: HashSet<String>,
+    pub std_export_saving: bool,
+    pub std_switching_id: Option<String>,
+    pub std_refreshing_id: Option<String>,
+    pub std_editing_id: Option<String>,
+    pub std_edit_proxy_mode: String,
+    pub std_edit_disabled: bool,
+    pub std_delete_confirm_id: Option<String>,
+    pub std_mcp_snapshot: Option<StandardMcpSnapshot>,
+    pub std_mcp_search_query: String,
+    pub std_mcp_editor_open: bool,
+    pub std_mcp_editor_seed: Option<(u64, StandardMcpServerEntry, bool)>,
+    pub std_mcp_editor_seq: u64,
+    pub std_mcp_import_open: bool,
+    pub std_skills_snapshot: Option<StandardSkillsSnapshot>,
+    pub std_skills_loading: bool,
+    pub std_skills_busy_id: Option<String>,
+    pub std_skills_search_query: String,
+    pub std_skills_filter_tab: &'static str,
+    pub std_skills_repos_open: bool,
 
     // Lamplighter（点灯人）状态
     pub lamplighter_snapshot: Option<LamplighterSnapshot>,
@@ -415,6 +405,7 @@ impl AppStore {
     pub fn new(tokio_handle: tokio::runtime::Handle, prefs: UiPreferences) -> Self {
         let plugins_res = plugin_commands::list_provider_plugins();
         let provider_plugins = plugins_res.payload.plugins;
+        let plugin_sources = plugins_res.payload.sources;
         let tools_res = plugins_res.payload.tools_payload;
         let active_tool = tools_res.active_tool;
         let tool_entries = tools_res.tools;
@@ -449,6 +440,7 @@ impl AppStore {
             prefs,
             route: initial_route,
             last_workspace_route: Route::Overview,
+            global_origin_was_plugin_center: initial_route == Route::PluginCenter,
             active_tool: active_tool.clone(),
             tool_entries,
             overview: None,
@@ -571,60 +563,44 @@ impl AppStore {
             pending_action_confirm: None,
             network_proxy_snapshot: commands::load_network_proxies().payload,
 
-            ag_snapshot: Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot),
-            ag_loading: false,
-            ag_launch_pending: false,
-            ag_launch_conflict: false,
-            ag_search_query: String::new(),
-            ag_oauth_session: None,
-            ag_oauth_waiting: false,
-            ag_oauth_reauth_target: None,
-            ag_import_open: false,
-            ag_export_modal_open: false,
-            ag_export_selected_ids: HashSet::new(),
-            ag_export_saving: false,
-            ag_switching_id: None,
-            ag_refreshing_id: None,
-            ag_editing_id: None,
-            ag_edit_proxy_mode: "inherit".to_string(),
-            ag_use_confirm_account: None,
-            ag_delete_confirm_id: None,
-
             provider_plugins,
+            plugin_sources,
+            plugin_catalog_refreshing: false,
+            plugin_3p_modal_open: false,
+            plugin_3p_modal_tab: "package",
+            pending_3p_plugin_trust: None,
             plugin_uninstall_confirm: None,
             plugin_uninstall_purge_data: false,
 
-            gemini_snapshot: swivox_core::plugin_registry::is_plugin_enabled("gemini")
-                .then(|| gemini_commands::load_gemini_snapshot().payload.snapshot),
-            gemini_loading: false,
-            gemini_launch_pending: false,
-            gemini_search_query: String::new(),
-            gemini_oauth_session: None,
-            gemini_oauth_waiting: false,
-            gemini_oauth_reauth_target: None,
-            gemini_import_open: false,
-            gemini_export_modal_open: false,
-            gemini_export_selected_ids: HashSet::new(),
-            gemini_export_saving: false,
-            gemini_switching_id: None,
-            gemini_refreshing_id: None,
-            gemini_editing_id: None,
-            gemini_edit_proxy_mode: "inherit".to_string(),
-            gemini_edit_disabled: false,
-            gemini_use_confirm_account: None,
-            gemini_delete_confirm_id: None,
-            gemini_mcp_snapshot: None,
-            gemini_mcp_search_query: String::new(),
-            gemini_mcp_editor_open: false,
-            gemini_mcp_editor_seed: None,
-            gemini_mcp_editor_seq: 0,
-            gemini_mcp_import_open: false,
-            gemini_skills_snapshot: None,
-            gemini_skills_loading: false,
-            gemini_skills_busy_id: None,
-            gemini_skills_search_query: String::new(),
-            gemini_skills_filter_tab: "all",
-            gemini_skills_repos_open: false,
+            std_plugin_snapshot: None,
+            std_accounts_loading: false,
+            std_plugin_launch_pending: false,
+            std_accounts_search_query: String::new(),
+            std_oauth_session: None,
+            std_oauth_waiting: false,
+            std_oauth_reauth_target: None,
+            std_import_open: false,
+            std_export_modal_open: false,
+            std_export_selected_ids: HashSet::new(),
+            std_export_saving: false,
+            std_switching_id: None,
+            std_refreshing_id: None,
+            std_editing_id: None,
+            std_edit_proxy_mode: "inherit".to_string(),
+            std_edit_disabled: false,
+            std_delete_confirm_id: None,
+            std_mcp_snapshot: None,
+            std_mcp_search_query: String::new(),
+            std_mcp_editor_open: false,
+            std_mcp_editor_seed: None,
+            std_mcp_editor_seq: 0,
+            std_mcp_import_open: false,
+            std_skills_snapshot: None,
+            std_skills_loading: false,
+            std_skills_busy_id: None,
+            std_skills_search_query: String::new(),
+            std_skills_filter_tab: "all",
+            std_skills_repos_open: false,
 
             lamplighter_snapshot: Some(
                 lamplighter_commands::load_lamplighter_client_snapshot(
@@ -642,18 +618,6 @@ impl AppStore {
             lamplighter_hide_emails: false,
             lamplighter_client_override: None,
         }
-    }
-
-    pub fn gemini_app_running(&self) -> bool {
-        self.gemini_snapshot
-            .as_ref()
-            .is_some_and(|s| s.installation.running || s.installation.code_mode_agy_running)
-    }
-
-    pub fn antigravity_app_running(&self) -> bool {
-        self.ag_snapshot.as_ref().is_some_and(|s| {
-            s.desktop_install.running || s.ide_install.running
-        })
     }
 
     pub fn codex_app_running(&self) -> bool {
@@ -726,16 +690,13 @@ impl AppStore {
 
     pub fn initialize(&mut self, cx: &mut Context<Self>) {
         self.consume_pending_navigation(cx);
+        self.refresh_provider_plugins_remote(false, cx);
         if swivox_core::plugin_registry::is_plugin_enabled("codex") {
             self.refresh_overview(false, cx);
             self.refresh_relay_environment(false, cx);
         }
-        if swivox_core::plugin_registry::is_plugin_enabled("antigravity") {
-            self.ag_snapshot =
-                Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
-        }
-        if swivox_core::plugin_registry::is_plugin_enabled("gemini") {
-            self.gemini_snapshot = Some(gemini_commands::load_gemini_snapshot().payload.snapshot);
+        if !self.active_tool.is_empty() && self.active_tool != "codex" {
+            self.refresh_standard_plugin_workspace(cx);
         }
     }
 
@@ -752,13 +713,65 @@ impl AppStore {
         }
     }
 
+    fn reset_standard_plugin_transient_state(&mut self, cancel_prev_plugin: Option<String>) {
+        if (self.std_oauth_waiting || self.std_oauth_session.is_some())
+            && let Some(prev_pid) = cancel_prev_plugin.filter(|id| !id.is_empty() && id != "codex")
+        {
+            self.tokio_handle.spawn(async move {
+                gemini_commands::cancel_standard_plugin_oauth(prev_pid).await;
+            });
+        }
+        self.std_plugin_snapshot = None;
+        self.std_accounts_loading = false;
+        self.std_plugin_launch_pending = false;
+        self.std_accounts_search_query.clear();
+        self.std_oauth_session = None;
+        self.std_oauth_waiting = false;
+        self.std_oauth_reauth_target = None;
+        self.std_import_open = false;
+        self.std_export_modal_open = false;
+        self.std_export_selected_ids.clear();
+        self.std_export_saving = false;
+        self.std_switching_id = None;
+        self.std_refreshing_id = None;
+        self.std_editing_id = None;
+        self.std_delete_confirm_id = None;
+        self.std_mcp_snapshot = None;
+        self.std_mcp_search_query.clear();
+        self.std_mcp_editor_open = false;
+        self.std_mcp_import_open = false;
+        self.std_skills_snapshot = None;
+        self.std_skills_loading = false;
+        self.std_skills_busy_id = None;
+        self.std_skills_search_query.clear();
+        self.std_skills_repos_open = false;
+    }
+
     pub fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
-        if let Some(req_tool) = next.required_tool()
-            && self.active_tool != req_tool {
+        if let Some(req_tool) = next.required_tool() {
+            if !swivox_core::plugin_registry::is_plugin_enabled(req_tool) {
+                self.global_origin_was_plugin_center = true;
+                self.route = Route::PluginCenter;
+                self.refresh_provider_plugins_local(cx);
+                self.set_notice(
+                    t("插件中心"),
+                    t("请先在「插件中心」下载安装并开启对应服务商插件。"),
+                    "paused",
+                    cx,
+                );
+                return;
+            }
+            if self.active_tool != req_tool {
+                let prev = self.active_tool.clone();
+                self.reset_standard_plugin_transient_state(Some(prev));
                 self.active_tool = req_tool.to_string();
                 cx.notify();
             }
-        if !next.is_global() {
+        }
+        if next == Route::PluginCenter {
+            self.global_origin_was_plugin_center = true;
+        } else if !next.is_global() {
+            self.global_origin_was_plugin_center = false;
             self.last_workspace_route = next;
         }
         if self.route != next {
@@ -769,33 +782,32 @@ impl AppStore {
         match next {
             Route::PluginCenter => {
                 self.refresh_provider_plugins_local(cx);
+                self.refresh_provider_plugins_remote(false, cx);
             }
             Route::Overview => {
-                if self.active_tool == "antigravity" {
-                    self.refresh_antigravity_local(cx);
-                } else if self.active_tool == "gemini" {
-                    self.refresh_gemini_local(cx);
-                } else if self.active_tool == "codex" {
+                if self.active_tool == "codex" {
                     self.refresh_overview(false, cx);
+                } else if !self.active_tool.is_empty() {
+                    self.refresh_standard_plugin_workspace(cx);
                 } else {
                     self.refresh_provider_plugins_local(cx);
                 }
             }
             Route::RelayEnvironment => self.refresh_relay_environment(false, cx),
-            Route::AntigravityAccounts | Route::AntigravityEnhance => {
-                self.network_proxy_snapshot = commands::load_network_proxies().payload;
-                self.refresh_antigravity_local(cx);
-            }
             Route::GeminiAccounts | Route::GeminiEnhance => {
                 self.network_proxy_snapshot = commands::load_network_proxies().payload;
-                self.refresh_gemini_local(cx);
+                self.refresh_standard_plugin_workspace(cx);
             }
             Route::GeminiMcp => {
-                self.refresh_gemini_mcp_local(cx);
+                self.refresh_standard_mcp(cx);
             }
             Route::GeminiSkills => {
-                if self.gemini_skills_snapshot.is_none() {
-                    self.refresh_gemini_skills(false, cx);
+                let snap_matches = self
+                    .std_plugin_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.plugin_id == self.active_tool);
+                if self.std_skills_snapshot.is_none() || !snap_matches {
+                    self.refresh_standard_skills(false, cx);
                 }
             }
             Route::Lamplighter => {
@@ -846,19 +858,23 @@ impl AppStore {
     }
 
     pub fn active_lamplighter_client_id(&self) -> String {
+        let supported = swivox_core::lamplighter::active_isolated_client_ids();
         if let Some(ref ov) = self.lamplighter_client_override
-            && self.tool_entries.iter().any(|t| &t.id == ov)
+            && (supported.iter().any(|id| id == ov)
+                || self.tool_entries.iter().any(|t| &t.id == ov))
         {
             return ov.clone();
         }
-        if matches!(self.active_tool.as_str(), "codex" | "antigravity" | "gemini")
-            && self.tool_entries.iter().any(|t| t.id == self.active_tool)
+        if !self.active_tool.is_empty()
+            && (supported.iter().any(|id| id == &self.active_tool)
+                || self.tool_entries.iter().any(|t| t.id == self.active_tool))
         {
             return self.active_tool.clone();
         }
-        self.tool_entries
+        supported
             .first()
-            .map(|t| t.id.clone())
+            .cloned()
+            .or_else(|| self.tool_entries.first().map(|t| t.id.clone()))
             .unwrap_or_default()
     }
 
@@ -874,17 +890,15 @@ impl AppStore {
         self.official_export_modal_open = false;
         self.use_confirm_relay_id = None;
         self.delete_confirm_relay_id = None;
-        self.ag_use_confirm_account = None;
-        self.ag_delete_confirm_id = None;
-        self.ag_editing_id = None;
-        self.ag_export_modal_open = false;
-        self.gemini_use_confirm_account = None;
-        self.gemini_delete_confirm_id = None;
-        self.gemini_editing_id = None;
-        self.gemini_export_modal_open = false;
-        self.gemini_mcp_editor_open = false;
-        self.gemini_mcp_import_open = false;
-        self.gemini_skills_repos_open = false;
+        self.std_delete_confirm_id = None;
+        self.std_editing_id = None;
+        self.std_export_modal_open = false;
+        self.std_import_open = false;
+        self.std_mcp_editor_open = false;
+        self.std_mcp_import_open = false;
+        self.std_skills_repos_open = false;
+        self.plugin_3p_modal_open = false;
+        self.pending_3p_plugin_trust = None;
         self.plugin_uninstall_confirm = None;
         self.reset_confirm_open = false;
         self.session_delete_confirm = None;
@@ -908,13 +922,14 @@ impl AppStore {
         match action {
             PendingActionConfirm::StopCodex => self.stop_codex(cx),
             PendingActionConfirm::RestartCodex => self.restart_codex(cx),
-            PendingActionConfirm::StopAntigravity { target } => {
-                self.stop_antigravity_by_target(&target, cx)
+            PendingActionConfirm::StopStandardPluginTarget { target, .. } => {
+                self.stop_standard_plugin_target_now(target, cx)
             }
-            PendingActionConfirm::RestartAntigravity {
+            PendingActionConfirm::RestartStandardPluginTarget {
                 target,
-                clean_conflict: _,
-            } => self.launch_antigravity_by_target(&target, true, cx),
+                clean_conflict,
+                ..
+            } => self.launch_standard_plugin_target_now(target, true, clean_conflict, cx),
             PendingActionConfirm::StopMultiInstance { instance_id, .. } => {
                 self.stop_multi_instance(instance_id, cx)
             }
@@ -944,11 +959,8 @@ impl AppStore {
             PendingActionConfirm::RemoveAllEnvConflicts { .. } => {
                 self.remove_all_env_conflicts(cx)
             }
-            PendingActionConfirm::RestoreAgFingerprintBaseline => {
-                self.restore_antigravity_fingerprint_baseline(cx)
-            }
-            PendingActionConfirm::RegenerateAgFingerprint => {
-                self.regenerate_antigravity_fingerprint(None, cx)
+            PendingActionConfirm::CustomPluginAction { action_id, .. } => {
+                self.invoke_standard_plugin_custom_action(action_id, None, cx)
             }
             PendingActionConfirm::ResetImageOverlay => self.reset_image_overlay(cx),
             PendingActionConfirm::RepairSessionIndex => self.run_repair_session_index(cx),
@@ -960,32 +972,27 @@ impl AppStore {
                 self.manual_ignite_lamplighter_group(group_key, cx)
             }
             PendingActionConfirm::ReauthOfficialAccount { account } => {
-                self.start_official_reauth(account, cx)
+                self.start_official_reauth(*account, cx)
             }
-            PendingActionConfirm::ReauthAntigravityAccount { account } => {
-                self.start_antigravity_reauth(account, cx)
-            }
-            PendingActionConfirm::StopGemini => self.stop_gemini_app_now(cx),
-            PendingActionConfirm::RestartGemini => self.launch_gemini_app_now(true, cx),
-            PendingActionConfirm::ReauthGeminiAccount {
+            PendingActionConfirm::ReauthStandardPluginAccount {
                 account_id,
                 email,
                 client_key,
-            } => self.start_gemini_reauth(account_id, email, client_key, cx),
-            PendingActionConfirm::DeleteGeminiMcpEntry { id } => {
-                self.delete_gemini_mcp_entry(id, cx)
+            } => self.start_standard_plugin_reauth(account_id, email, client_key, cx),
+            PendingActionConfirm::DeleteStandardMcpEntry { id } => {
+                self.delete_standard_mcp_entry(id, cx)
             }
-            PendingActionConfirm::UninstallGeminiSkill { id, .. } => {
-                self.uninstall_gemini_skill_by_id(id, cx)
+            PendingActionConfirm::UninstallStandardSkill { id, .. } => {
+                self.uninstall_standard_skill_by_id(id, cx)
             }
-            PendingActionConfirm::DeleteGeminiSkillRepo { key } => {
-                self.delete_gemini_skill_repo_by_key(key, cx)
+            PendingActionConfirm::DeleteStandardSkillRepo { key } => {
+                self.delete_standard_skill_repo_by_key(key, cx)
             }
-            PendingActionConfirm::RestoreGeminiSkillBackup { backup_id, .. } => {
-                self.restore_gemini_skill_from_backup(backup_id, cx)
+            PendingActionConfirm::RestoreStandardSkillBackup { backup_id, .. } => {
+                self.restore_standard_skill_from_backup(backup_id, cx)
             }
-            PendingActionConfirm::DeleteGeminiSkillBackup { backup_id, .. } => {
-                self.delete_gemini_skill_backup_by_id(backup_id, cx)
+            PendingActionConfirm::DeleteStandardSkillBackup { backup_id, .. } => {
+                self.delete_standard_skill_backup_by_id(backup_id, cx)
             }
         }
     }
@@ -1012,7 +1019,10 @@ impl AppStore {
         if !entry.switchable {
             return;
         }
+        let prev_tool = self.active_tool.clone();
+        self.reset_standard_plugin_transient_state(Some(prev_tool));
         self.active_tool = tool_id.clone();
+        self.global_origin_was_plugin_center = false;
         if let Ok(parsed) =
             serde_json::from_value::<ToolId>(serde_json::Value::String(tool_id.clone()))
         {
@@ -1026,11 +1036,13 @@ impl AppStore {
         let tools_res = commands::list_tools();
         self.tool_entries = tools_res.payload.tools;
         self.reload_lamplighter_local(cx);
-        if self.route.is_global() || !self.route.visible_for_tool(&self.active_tool) {
-            self.navigate(Route::Overview, cx);
-        } else {
-            cx.notify();
-        }
+        let target_route =
+            if self.route.is_global() || !self.route.visible_for_tool(&self.active_tool) {
+                Route::Overview
+            } else {
+                self.route
+            };
+        self.navigate(target_route, cx);
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -1080,27 +1092,23 @@ impl AppStore {
     pub fn refresh_current(&mut self, cx: &mut Context<Self>) {
         match self.route {
             Route::PluginCenter => {
-                self.refresh_provider_plugins_local(cx);
-                self.set_notice(t("服务商插件中心"), t("已刷新服务商插件状态。"), "ok", cx);
+                self.refresh_provider_plugins_remote(true, cx);
             }
             Route::Overview => {
-                if self.active_tool == "antigravity" {
-                    self.refresh_antigravity_local(cx);
-                    self.set_notice(t("健康检查"), t("已刷新 Antigravity 状态。"), "ok", cx);
-                } else if self.active_tool == "gemini" {
-                    self.refresh_gemini_local(cx);
-                    self.set_notice(t("健康检查"), t("已刷新 Gemini 状态。"), "ok", cx);
-                } else {
+                if self.active_tool == "codex" {
                     self.refresh_overview(true, cx);
+                } else if !self.active_tool.is_empty() {
+                    self.refresh_standard_plugin_workspace(cx);
+                    self.set_notice(t("健康检查"), t("已刷新当前插件工作区状态。"), "ok", cx);
+                } else {
+                    self.refresh_provider_plugins_remote(true, cx);
                 }
             }
             Route::RelayEnvironment => self.refresh_relay_environment(true, cx),
-            Route::AntigravityAccounts => self.refresh_all_antigravity_quotas(cx),
-            Route::AntigravityEnhance => self.refresh_antigravity_local(cx),
-            Route::GeminiAccounts => self.refresh_all_gemini_quotas(cx),
-            Route::GeminiEnhance => self.refresh_gemini_local(cx),
-            Route::GeminiMcp => self.refresh_gemini_mcp_local(cx),
-            Route::GeminiSkills => self.refresh_gemini_skills(true, cx),
+            Route::GeminiAccounts => self.refresh_all_standard_plugin_quotas(cx),
+            Route::GeminiEnhance => self.refresh_standard_plugin_workspace(cx),
+            Route::GeminiMcp => self.refresh_standard_mcp(cx),
+            Route::GeminiSkills => self.refresh_standard_skills(true, cx),
             Route::Lamplighter => self.refresh_lamplighter_remote(cx),
             Route::OfficialAccounts => self.refresh_official_accounts(true, cx),
             Route::Relay => self.refresh_relay_page(true, cx),
@@ -3341,7 +3349,9 @@ impl AppStore {
         let msg = res.message.clone();
         self.network_proxy_snapshot = res.payload;
         self.official_snapshot = Some(commands::load_official_accounts().payload);
-        self.ag_snapshot = Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
+        if !self.active_tool.is_empty() && self.active_tool != "codex" {
+            self.refresh_standard_plugin_workspace(cx);
+        }
         self.reload_lamplighter_local(cx);
         self.set_notice(t("代理节点列表"), msg, &status, cx);
     }
@@ -3352,12 +3362,23 @@ impl AppStore {
         let msg = res.message.clone();
         self.network_proxy_snapshot = res.payload;
         self.official_snapshot = Some(commands::load_official_accounts().payload);
-        self.ag_snapshot = Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
+        if !self.active_tool.is_empty() && self.active_tool != "codex" {
+            self.refresh_standard_plugin_workspace(cx);
+        }
         self.reload_lamplighter_local(cx);
         self.set_notice(t("代理节点列表"), msg, &status, cx);
     }
 
     pub fn update_self_or_client_proxy_assignment(
+        &mut self,
+        slot: &str,
+        selection: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_self_or_client_proxy_assignment_by_key(slot, selection, cx);
+    }
+
+    pub fn update_self_or_client_proxy_assignment_by_key(
         &mut self,
         slot: &str,
         selection: String,
@@ -3378,19 +3399,22 @@ impl AppStore {
                 clients.antigravity_ide = selection;
                 swivox_core::antigravity::clear_legacy_launch_proxy_override();
             }
-            "antigravity_ignition" => clients.antigravity_ignition = selection,
+            "antigravity_ignition" | "antigravity_oauth" => {
+                clients.antigravity_ignition = selection
+            }
             "gemini_app" => clients.gemini_app = selection,
             "gemini_ignition" => clients.gemini_ignition = selection,
-            _ => {}
+            other => {
+                clients.extra_clients.insert(other.to_string(), selection);
+            }
         }
         let res = commands::save_network_proxy_assignments(app_self, clients);
         let status = res.status.clone();
         let msg = res.message.clone();
         self.network_proxy_snapshot = res.payload;
         self.official_snapshot = Some(commands::load_official_accounts().payload);
-        self.ag_snapshot = Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
-        if swivox_core::plugin_registry::is_plugin_enabled("gemini") {
-            self.gemini_snapshot = Some(gemini_commands::load_gemini_snapshot().payload.snapshot);
+        if !self.active_tool.is_empty() && self.active_tool != "codex" {
+            self.refresh_standard_plugin_workspace(cx);
         }
         self.reload_lamplighter_local(cx);
         self.set_notice(t("客户端代理隔离"), msg, &status, cx);
@@ -3429,543 +3453,6 @@ impl AppStore {
             self.user_scripts_inventory = parse_user_script_inventory(&res.payload.user_scripts);
         }
         self.set_notice(t("重置设置"), res.message, &res.status, cx);
-    }
-
-    // =========================================================================
-    // Antigravity 操作集
-    // =========================================================================
-
-    pub fn refresh_antigravity_local(&mut self, cx: &mut Context<Self>) {
-        self.ag_snapshot = Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        cx.notify();
-    }
-
-    pub fn launch_antigravity_by_target(
-        &mut self,
-        target_kind: &str,
-        force_clean: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ag_launch_pending {
-            return;
-        }
-        let target = target_kind.to_string();
-        let is_ide = target == "ide";
-        self.ag_launch_pending = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move {
-                antigravity_commands::launch_antigravity_target(target, force_clean).await
-            },
-            move |store, res, cx| {
-                store.ag_launch_pending = false;
-                store.ag_launch_conflict = res.status == "conflict";
-                store.ag_snapshot = Some(res.payload.snapshot);
-                let tone_status = if res.status == "conflict" {
-                    "paused"
-                } else {
-                    &res.status
-                };
-                let title = if is_ide {
-                    t("启动 Antigravity IDE")
-                } else {
-                    t("启动 Antigravity 桌面版")
-                };
-                store.set_notice(title, res.message, tone_status, cx);
-            },
-        );
-    }
-
-    pub fn stop_antigravity_by_target(&mut self, target_kind: &str, cx: &mut Context<Self>) {
-        if self.ag_launch_pending {
-            return;
-        }
-        let target = target_kind.to_string();
-        let is_ide = target == "ide";
-        self.ag_launch_pending = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::stop_antigravity_target(target).await },
-            move |store, res, cx| {
-                store.ag_launch_pending = false;
-                store.ag_launch_conflict = false;
-                store.ag_snapshot = Some(res.payload.snapshot);
-                let title = if is_ide {
-                    t("停止 Antigravity IDE")
-                } else {
-                    t("停止 Antigravity 桌面版")
-                };
-                store.set_notice(title, res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn start_antigravity_oauth(&mut self, client_key: &'static str, cx: &mut Context<Self>) {
-        if self.ag_oauth_waiting {
-            return;
-        }
-        let key_str = client_key.to_string();
-        self.ag_oauth_reauth_target = None;
-        self.ag_oauth_waiting = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::start_antigravity_oauth(Some(key_str), None).await },
-            |store, start_res, cx| {
-                if start_res.status != "ok" || start_res.payload.session.is_none() {
-                    store.ag_oauth_waiting = false;
-                    store.set_notice(t("Antigravity 登录"), start_res.message, "failed", cx);
-                    return;
-                }
-                let session = start_res.payload.session.unwrap();
-                let auth_url = session.verification_uri.clone();
-                let login_id = session.login_id.clone();
-                store.ag_oauth_session = Some(session);
-                let _ = commands::open_external_url(auth_url);
-                cx.notify();
-
-                store.spawn_tokio(
-                    cx,
-                    async move {
-                        antigravity_commands::complete_antigravity_oauth(login_id, None).await
-                    },
-                    |store, done_res, cx| {
-                        store.ag_oauth_waiting = false;
-                        if done_res.status == "ok" {
-                            store.ag_oauth_session = None;
-                            store.ag_oauth_reauth_target = None;
-                            store.ag_snapshot = Some(done_res.payload.snapshot);
-                            store.tool_entries = commands::list_tools().payload.tools;
-                            store.reload_lamplighter_local(cx);
-                            store.set_notice(t("Antigravity 账号"), done_res.message, "ok", cx);
-                        } else {
-                            cx.notify();
-                        }
-                    },
-                );
-            },
-        );
-    }
-
-    pub fn start_antigravity_reauth(
-        &mut self,
-        account: AntigravityAccountView,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ag_oauth_waiting {
-            return;
-        }
-        let target_id = account.id.clone();
-        let target_email = account.email.clone();
-        let client_key = if account.oauth_client_key.eq_ignore_ascii_case("gcp") {
-            "gcp".to_string()
-        } else {
-            "personal".to_string()
-        };
-        let hint_email = target_email.clone();
-        self.ag_oauth_reauth_target = Some((target_id.clone(), target_email));
-        self.ag_oauth_waiting = true;
-        cx.notify();
-
-        self.spawn_tokio(
-            cx,
-            async move {
-                antigravity_commands::start_antigravity_oauth(Some(client_key), Some(hint_email))
-                    .await
-            },
-            move |store, start_res, cx| {
-                if start_res.status != "ok" || start_res.payload.session.is_none() {
-                    store.ag_oauth_waiting = false;
-                    store.ag_oauth_reauth_target = None;
-                    store.set_notice(t("重新授权"), start_res.message, "failed", cx);
-                    return;
-                }
-                let session = start_res.payload.session.unwrap();
-                let auth_url = session.verification_uri.clone();
-                let login_id = session.login_id.clone();
-                store.ag_oauth_session = Some(session);
-                let _ = commands::open_external_url(auth_url);
-                cx.notify();
-
-                let tid_for_done = target_id.clone();
-                store.spawn_tokio(
-                    cx,
-                    async move {
-                        antigravity_commands::complete_antigravity_oauth(
-                            login_id,
-                            Some(tid_for_done),
-                        )
-                        .await
-                    },
-                    |store, done_res, cx| {
-                        store.ag_oauth_waiting = false;
-                        if done_res.status == "ok" {
-                            store.ag_oauth_session = None;
-                            store.ag_oauth_reauth_target = None;
-                            store.ag_snapshot = Some(done_res.payload.snapshot);
-                            store.tool_entries = commands::list_tools().payload.tools;
-                            store.reload_lamplighter_local(cx);
-                            store.set_notice(t("重新授权"), done_res.message, "ok", cx);
-                        } else {
-                            cx.notify();
-                        }
-                    },
-                );
-            },
-        );
-    }
-
-    pub fn cancel_antigravity_oauth(&mut self, cx: &mut Context<Self>) {
-        antigravity_commands::cancel_antigravity_oauth();
-        self.ag_oauth_session = None;
-        self.ag_oauth_waiting = false;
-        self.ag_oauth_reauth_target = None;
-        cx.notify();
-    }
-
-    pub fn submit_antigravity_manual_callback(&mut self, raw: String, cx: &mut Context<Self>) {
-        if raw.trim().is_empty() {
-            self.set_notice(
-                t("手动回调验证"),
-                t("请粘贴回调链接或授权码。"),
-                "failed",
-                cx,
-            );
-            return;
-        }
-        let target_id = self.ag_oauth_reauth_target.as_ref().map(|(id, _)| id.clone());
-        self.ag_oauth_waiting = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move {
-                antigravity_commands::submit_antigravity_manual_callback(raw, target_id).await
-            },
-            |store, res, cx| {
-                store.ag_oauth_waiting = false;
-                if res.status == "ok" {
-                    store.ag_oauth_session = None;
-                    store.ag_oauth_reauth_target = None;
-                    store.ag_snapshot = Some(res.payload.snapshot);
-                    store.tool_entries = commands::list_tools().payload.tools;
-                    store.reload_lamplighter_local(cx);
-                    store.set_notice(t("Antigravity 账号"), res.message, "ok", cx);
-                } else {
-                    store.set_notice(t("手动回调验证"), res.message, "failed", cx);
-                }
-            },
-        );
-    }
-
-    pub fn import_local_antigravity_accounts(&mut self, cx: &mut Context<Self>) {
-        if self.ag_loading {
-            return;
-        }
-        self.ag_loading = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::import_local_antigravity_accounts().await },
-            |store, res, cx| {
-                store.ag_loading = false;
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.set_notice(t("扫描本机账号"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn import_antigravity_tokens_text(&mut self, raw_text: String, cx: &mut Context<Self>) {
-        if self.ag_loading {
-            return;
-        }
-        self.ag_loading = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::import_antigravity_accounts_text(raw_text).await },
-            |store, res, cx| {
-                store.ag_loading = false;
-                if res.status == "ok" {
-                    store.ag_import_open = false;
-                }
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.set_notice(t("导入 Antigravity 账号"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn open_antigravity_export_modal(&mut self, cx: &mut Context<Self>) {
-        let all_ids: HashSet<String> = self
-            .ag_snapshot
-            .as_ref()
-            .map(|s| s.accounts.iter().map(|a| a.id.clone()).collect())
-            .unwrap_or_default();
-        if all_ids.is_empty() {
-            self.set_notice(
-                t("导出 Antigravity 账号"),
-                t("暂无可导出的 Antigravity 账号。"),
-                "failed",
-                cx,
-            );
-            return;
-        }
-        self.ag_export_selected_ids = all_ids;
-        self.ag_export_modal_open = true;
-        self.ag_export_saving = false;
-        cx.notify();
-    }
-
-    fn selected_antigravity_ids_in_order(&self) -> Vec<String> {
-        self.ag_snapshot
-            .as_ref()
-            .map(|s| {
-                s.accounts
-                    .iter()
-                    .filter(|a| self.ag_export_selected_ids.contains(&a.id))
-                    .map(|a| a.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn copy_selected_antigravity_accounts(&mut self, cx: &mut Context<Self>) {
-        let ids = self.selected_antigravity_ids_in_order();
-        if ids.is_empty() {
-            self.set_notice(
-                t("导出 Antigravity 账号"),
-                t("请至少选择一个要导出的账号。"),
-                "failed",
-                cx,
-            );
-            return;
-        }
-        let count = ids.len();
-        let res = antigravity_commands::export_antigravity_accounts(Some(ids));
-        if res.status == "ok" {
-            self.ag_export_modal_open = false;
-            cx.write_to_clipboard(ClipboardItem::new_string(res.payload.json));
-            self.set_notice(
-                t("导出 Antigravity 账号"),
-                swivox_backend::i18n::tf(
-                    "已复制 {0} 个 Antigravity 账号 JSON 到剪贴板。",
-                    &[&count.to_string()],
-                ),
-                "ok",
-                cx,
-            );
-        } else {
-            self.set_notice(t("导出 Antigravity 账号"), res.message, "failed", cx);
-        }
-    }
-
-    pub fn export_selected_antigravity_accounts_to_file(&mut self, cx: &mut Context<Self>) {
-        if self.ag_export_saving {
-            return;
-        }
-        let ids = self.selected_antigravity_ids_in_order();
-        if ids.is_empty() {
-            self.set_notice(
-                t("导出 Antigravity 账号"),
-                t("请至少选择一个要导出的账号。"),
-                "failed",
-                cx,
-            );
-            return;
-        }
-        let count = ids.len();
-        let res = antigravity_commands::export_antigravity_accounts(Some(ids));
-        if res.status != "ok" {
-            self.set_notice(t("导出 Antigravity 账号"), res.message, "failed", cx);
-            return;
-        }
-        let json_payload = res.payload.json;
-        let default_name = format!(
-            "swivox-antigravity-accounts-{}.json",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        );
-        self.ag_export_saving = true;
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let dialog_res = rfd::AsyncFileDialog::new()
-                .set_title(t("导出 Antigravity 账号"))
-                .set_file_name(default_name)
-                .add_filter("JSON", &["json"])
-                .save_file()
-                .await;
-            let _ = weak.update(cx, |store, cx| {
-                store.ag_export_saving = false;
-                if let Some(handle) = dialog_res {
-                    let path = handle.path().to_path_buf();
-                    match swivox_core::settings::atomic_write(&path, json_payload.as_bytes()) {
-                        Ok(()) => {
-                            store.ag_export_modal_open = false;
-                            let path_str = path.to_string_lossy().to_string();
-                            store.set_notice(
-                                t("导出 Antigravity 账号"),
-                                swivox_backend::i18n::tf(
-                                    "已将 {0} 个 Antigravity 账号导出到文件：{1}",
-                                    &[&count.to_string(), &path_str],
-                                ),
-                                "ok",
-                                cx,
-                            );
-                        }
-                        Err(err) => {
-                            store.set_notice(
-                                t("导出 Antigravity 账号"),
-                                format!("{}：{err}", t("写入导出文件失败")),
-                                "failed",
-                                cx,
-                            );
-                        }
-                    }
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn switch_antigravity_account_with_mode(
-        &mut self,
-        account_id: String,
-        switch_mode: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.ag_use_confirm_account = None;
-        if self.ag_switching_id.is_some() {
-            return;
-        }
-        let mode_str = switch_mode.to_string();
-        self.ag_switching_id = Some(account_id.clone());
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move {
-                antigravity_commands::switch_antigravity_account_with_mode(account_id, mode_str)
-                    .await
-            },
-            |store, res, cx| {
-                store.ag_switching_id = None;
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.reload_lamplighter_local(cx);
-                store.set_notice(t("切换 Antigravity 账号"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn refresh_single_antigravity_quota(&mut self, account_id: String, cx: &mut Context<Self>) {
-        if self.ag_refreshing_id.is_some() {
-            return;
-        }
-        self.ag_refreshing_id = Some(account_id.clone());
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::refresh_antigravity_account_quota(account_id).await },
-            |store, res, cx| {
-                store.ag_refreshing_id = None;
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.set_notice(t("刷新配额"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn refresh_all_antigravity_quotas(&mut self, cx: &mut Context<Self>) {
-        if self.ag_loading {
-            return;
-        }
-        self.ag_loading = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { antigravity_commands::refresh_all_antigravity_quotas().await },
-            |store, res, cx| {
-                store.ag_loading = false;
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.set_notice(t("刷新配额"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn save_antigravity_account_meta(
-        &mut self,
-        account_id: String,
-        label: String,
-        proxy_mode: String,
-        proxy_url: String,
-        cx: &mut Context<Self>,
-    ) {
-        let res = antigravity_commands::update_antigravity_account_meta(
-            account_id,
-            Some(label),
-            Some(proxy_mode),
-            Some(proxy_url),
-        );
-        self.ag_editing_id = None;
-        self.ag_snapshot = Some(res.payload.snapshot);
-        if res.status == "ok" {
-            self.reload_lamplighter_local(cx);
-        }
-        self.set_notice(t("账号设置"), res.message, &res.status, cx);
-    }
-
-    pub fn delete_antigravity_account(&mut self, account_id: String, cx: &mut Context<Self>) {
-        self.ag_delete_confirm_id = None;
-        let res = antigravity_commands::delete_antigravity_account(account_id);
-        self.ag_snapshot = Some(res.payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        self.set_notice(t("删除账号"), res.message, &res.status, cx);
-    }
-
-    pub fn save_antigravity_enhance(
-        &mut self,
-        input: AntigravityEnhanceSettingsInput,
-        cx: &mut Context<Self>,
-    ) {
-        self.spawn_tokio(
-            cx,
-            async move {
-                antigravity_commands::save_antigravity_enhance_settings(
-                    input.preferred_target,
-                    input.custom_desktop_path,
-                    input.custom_ide_path,
-                    input.launch_proxy_mode,
-                    input.launch_proxy_url,
-                    input.cdp_port,
-                )
-                .await
-            },
-            |store, res, cx| {
-                store.ag_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.set_notice(t("Antigravity 增强"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn regenerate_antigravity_fingerprint(
-        &mut self,
-        account_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let res = antigravity_commands::regenerate_antigravity_device_fingerprint(account_id);
-        self.ag_snapshot = Some(res.payload.snapshot);
-        self.set_notice(t("设备指纹"), res.message, &res.status, cx);
-    }
-
-    pub fn restore_antigravity_fingerprint_baseline(&mut self, cx: &mut Context<Self>) {
-        let res = antigravity_commands::restore_antigravity_device_baseline();
-        self.ag_snapshot = Some(res.payload.snapshot);
-        self.set_notice(t("设备指纹"), res.message, &res.status, cx);
     }
 
     // =========================================================================
@@ -4059,7 +3546,7 @@ impl AppStore {
     }
 
     // =========================================================================
-    // 服务商插件中心（Plugin Center）操作集
+    // 插件中心（Plugin Center）操作集
     // =========================================================================
 
     fn apply_plugin_catalog_update(
@@ -4068,7 +3555,9 @@ impl AppStore {
         preferred_tool: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let prev_tool = self.active_tool.clone();
         self.provider_plugins = payload.plugins;
+        self.plugin_sources = payload.sources;
         self.tool_entries = payload.tools_payload.tools;
         if let Some(pref) = preferred_tool
             && self.tool_entries.iter().any(|t| t.id == pref)
@@ -4080,21 +3569,22 @@ impl AppStore {
         for entry in &mut self.tool_entries {
             entry.active = entry.id == self.active_tool;
         }
-        if self.active_tool == "gemini" && self.gemini_snapshot.is_none() {
-            self.gemini_snapshot = Some(gemini_commands::load_gemini_snapshot().payload.snapshot);
-        }
-        if self.active_tool == "antigravity" && self.ag_snapshot.is_none() {
-            self.ag_snapshot =
-                Some(antigravity_commands::load_antigravity_snapshot().payload.snapshot);
+        if self.active_tool != prev_tool {
+            self.reset_standard_plugin_transient_state(Some(prev_tool));
         }
         if self.active_tool == "codex" && self.overview.is_none() {
             self.refresh_overview(false, cx);
+        } else if !self.active_tool.is_empty()
+            && self.active_tool != "codex"
+            && self.std_plugin_snapshot.is_none()
+        {
+            self.refresh_standard_plugin_workspace(cx);
         }
         self.cache_report = None;
         self.reload_lamplighter_local(cx);
-        if self.active_tool.is_empty() && !self.route.is_global() && self.route != Route::Lamplighter
-        {
+        if self.active_tool.is_empty() && !self.route.is_global() {
             self.route = Route::PluginCenter;
+            self.global_origin_was_plugin_center = true;
         } else if !self.route.is_global() && !self.route.visible_for_tool(&self.active_tool) {
             self.route = Route::Overview;
         }
@@ -4106,13 +3596,190 @@ impl AppStore {
         self.apply_plugin_catalog_update(res.payload, None, cx);
     }
 
-    pub fn install_provider_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        let handle = self.tokio_handle.clone();
-        let res = plugin_commands::install_provider_plugin(&plugin_id, Some(&handle));
-        let status = res.status.clone();
-        let msg = res.message.clone();
-        self.apply_plugin_catalog_update(res.payload, Some(&plugin_id), cx);
-        self.set_notice(t("服务商插件中心"), msg, &status, cx);
+    pub fn refresh_provider_plugins_remote(
+        &mut self,
+        fetch_remote_index: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_catalog_refreshing {
+            return;
+        }
+        self.plugin_catalog_refreshing = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::refresh_provider_plugins_catalog(fetch_remote_index).await },
+            move |store, res, cx| {
+                store.plugin_catalog_refreshing = false;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                store.apply_plugin_catalog_update(res.payload, None, cx);
+                if fetch_remote_index {
+                    store.set_notice(t("插件中心"), msg, &status, cx);
+                }
+            },
+        );
+    }
+
+    pub fn install_catalog_provider_plugin(
+        &mut self,
+        plugin_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_installing_id.is_some() {
+            return;
+        }
+        let pref_id = plugin_id.clone();
+        self.plugin_installing_id = Some(plugin_id.clone());
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::install_catalog_provider_plugin(plugin_id).await },
+            move |store, res, cx| {
+                store.plugin_installing_id = None;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                let pref = (status == "ok").then_some(pref_id.as_str());
+                store.apply_plugin_catalog_update(res.payload, pref, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
+    }
+
+    pub fn confirm_third_party_plugin_install(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_3p_plugin_trust.take() else {
+            return;
+        };
+        cx.notify();
+        match pending {
+            PendingThirdPartyPluginTrust::Catalog { plugin_id, .. } => {
+                self.install_catalog_provider_plugin(plugin_id, cx);
+            }
+            PendingThirdPartyPluginTrust::Url { url, sha256 } => {
+                if self.plugin_installing_id.is_some() {
+                    return;
+                }
+                self.plugin_installing_id = Some("3p-url".to_string());
+                cx.notify();
+                self.spawn_tokio(
+                    cx,
+                    async move { plugin_commands::install_third_party_plugin_url(url, sha256).await },
+                    |store, res, cx| {
+                        store.plugin_installing_id = None;
+                        let status = res.status.clone();
+                        let msg = res.message.clone();
+                        if status == "ok" {
+                            store.plugin_3p_modal_open = false;
+                        }
+                        store.apply_plugin_catalog_update(res.payload, None, cx);
+                        store.set_notice(t("插件中心"), msg, &status, cx);
+                    },
+                );
+            }
+            PendingThirdPartyPluginTrust::LocalPath { path } => {
+                if self.plugin_installing_id.is_some() {
+                    return;
+                }
+                self.plugin_installing_id = Some("3p-local".to_string());
+                cx.notify();
+                self.spawn_tokio(
+                    cx,
+                    async move { plugin_commands::install_third_party_plugin_path(&path).await },
+                    |store, res, cx| {
+                        store.plugin_installing_id = None;
+                        let status = res.status.clone();
+                        let msg = res.message.clone();
+                        if status == "ok" {
+                            store.plugin_3p_modal_open = false;
+                        }
+                        store.apply_plugin_catalog_update(res.payload, None, cx);
+                        store.set_notice(t("插件中心"), msg, &status, cx);
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn pick_and_install_local_plugin_zip(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title(t("选择本地 .zip 插件包"))
+                .add_filter("ZIP", &["zip"])
+                .pick_file()
+                .await;
+            let Some(handle) = picked else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let _ = weak.update(cx, |store, cx| {
+                store.pending_3p_plugin_trust =
+                    Some(PendingThirdPartyPluginTrust::LocalPath { path });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_and_install_local_plugin_folder(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title(t("选择包含 plugin.json 的插件目录"))
+                .pick_folder()
+                .await;
+            let Some(handle) = picked else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let _ = weak.update(cx, |store, cx| {
+                store.pending_3p_plugin_trust =
+                    Some(PendingThirdPartyPluginTrust::LocalPath { path });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_custom_plugin_source(
+        &mut self,
+        name: String,
+        index_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_catalog_refreshing {
+            return;
+        }
+        self.plugin_catalog_refreshing = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::add_custom_plugin_source(name, index_url).await },
+            |store, res, cx| {
+                store.plugin_catalog_refreshing = false;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                store.apply_plugin_catalog_update(res.payload, None, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
+    }
+
+    pub fn remove_custom_plugin_source(&mut self, source_id: String, cx: &mut Context<Self>) {
+        if self.plugin_catalog_refreshing {
+            return;
+        }
+        self.plugin_catalog_refreshing = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::delete_custom_plugin_source(source_id).await },
+            |store, res, cx| {
+                store.plugin_catalog_refreshing = false;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                store.apply_plugin_catalog_update(res.payload, None, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
     }
 
     pub fn toggle_provider_plugin(
@@ -4121,13 +3788,18 @@ impl AppStore {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let handle = self.tokio_handle.clone();
-        let res = plugin_commands::set_provider_plugin_enabled(&plugin_id, enabled, Some(&handle));
-        let status = res.status.clone();
-        let msg = res.message.clone();
-        let pref = enabled.then_some(plugin_id.as_str());
-        self.apply_plugin_catalog_update(res.payload, pref, cx);
-        self.set_notice(t("服务商插件中心"), msg, &status, cx);
+        let pref_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::set_provider_plugin_enabled(plugin_id, enabled).await },
+            move |store, res, cx| {
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                let pref = enabled.then_some(pref_id.as_str());
+                store.apply_plugin_catalog_update(res.payload, pref, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
     }
 
     pub fn request_uninstall_provider_plugin(
@@ -4147,98 +3819,187 @@ impl AppStore {
         };
         let purge = self.plugin_uninstall_purge_data;
         self.plugin_uninstall_purge_data = false;
-        let res = plugin_commands::uninstall_provider_plugin(&plugin_id, purge);
-        let status = res.status.clone();
-        let msg = res.message.clone();
-        if plugin_id == "gemini" && purge {
-            self.gemini_snapshot = None;
-        }
-        self.apply_plugin_catalog_update(res.payload, None, cx);
-        self.set_notice(t("卸载插件"), msg, &status, cx);
-    }
-
-    // =========================================================================
-    // Gemini.app 服务商插件操作集（账号 / OAuth / 配额 / 进程 / MCP / Skills）
-    // =========================================================================
-
-    pub fn refresh_gemini_local(&mut self, cx: &mut Context<Self>) {
-        self.gemini_snapshot = Some(gemini_commands::load_gemini_snapshot().payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        cx.notify();
-    }
-
-    pub fn launch_gemini_app_now(&mut self, restart_if_running: bool, cx: &mut Context<Self>) {
-        if self.gemini_launch_pending {
-            return;
-        }
-        self.gemini_launch_pending = true;
+        let uninstalled_id = plugin_id.clone();
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::launch_gemini_client(restart_if_running).await },
-            |store, res, cx| {
-                store.gemini_launch_pending = false;
-                store.gemini_snapshot = Some(res.payload.snapshot);
-                store.provider_plugins = plugin_commands::list_provider_plugins().payload.plugins;
-                store.set_notice(t("启动 Gemini"), res.message, &res.status, cx);
+            async move { plugin_commands::uninstall_provider_plugin(plugin_id, purge).await },
+            move |store, res, cx| {
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                if store
+                    .std_plugin_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.plugin_id == uninstalled_id)
+                {
+                    store.std_plugin_snapshot = None;
+                    store.std_mcp_snapshot = None;
+                    store.std_skills_snapshot = None;
+                }
+                store.apply_plugin_catalog_update(res.payload, None, cx);
+                store.set_notice(t("卸载插件"), msg, &status, cx);
             },
         );
     }
 
-    pub fn stop_gemini_app_now(&mut self, cx: &mut Context<Self>) {
-        if self.gemini_launch_pending {
-            return;
+    // =========================================================================
+    // 通用标准服务商插件操作集（--stdio-rpc：账号 / OAuth / 配额 / 进程 / 自定义动作 / MCP / Skills）
+    // =========================================================================
+
+    fn current_standard_plugin_id(&self) -> Option<String> {
+        if self.active_tool.is_empty() || self.active_tool == "codex" {
+            None
+        } else {
+            Some(self.active_tool.clone())
         }
-        self.gemini_launch_pending = true;
-        cx.notify();
+    }
+
+    pub fn refresh_standard_plugin_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::stop_gemini_client().await },
-            |store, res, cx| {
-                store.gemini_launch_pending = false;
-                store.gemini_snapshot = Some(res.payload.snapshot);
-                store.provider_plugins = plugin_commands::list_provider_plugins().payload.plugins;
-                store.set_notice(t("停止 Gemini"), res.message, &res.status, cx);
+            async move { gemini_commands::load_standard_plugin_snapshot(plugin_id).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                let catalog = plugin_commands::list_provider_plugins().payload;
+                store.provider_plugins = catalog.plugins;
+                store.tool_entries = catalog.tools_payload.tools;
+                cx.notify();
             },
         );
     }
 
-    pub fn start_gemini_oauth(&mut self, client_key: &'static str, cx: &mut Context<Self>) {
-        if self.gemini_oauth_waiting {
+    pub fn launch_standard_plugin_target_now(
+        &mut self,
+        target: String,
+        restart_if_running: bool,
+        clean_conflict: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.std_plugin_launch_pending {
             return;
         }
-        let key_str = client_key.to_string();
-        self.gemini_oauth_reauth_target = None;
-        self.gemini_oauth_waiting = true;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_plugin_launch_pending = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::start_gemini_oauth(Some(key_str), None).await },
-            |store, start_res, cx| {
+            async move {
+                gemini_commands::launch_standard_plugin_target(
+                    plugin_id,
+                    target,
+                    restart_if_running,
+                    clean_conflict,
+                )
+                .await
+            },
+            move |store, res, cx| {
+                store.std_plugin_launch_pending = false;
+                let is_conflict = res.payload.snapshot.detect.launch_conflict;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                let catalog = plugin_commands::list_provider_plugins().payload;
+                store.provider_plugins = catalog.plugins;
+                store.tool_entries = catalog.tools_payload.tools;
+                let tone = if is_conflict {
+                    "paused"
+                } else {
+                    res.status.as_str()
+                };
+                store.set_notice(t("启动客户端"), res.message, tone, cx);
+            },
+        );
+    }
+
+    pub fn stop_standard_plugin_target_now(&mut self, target: String, cx: &mut Context<Self>) {
+        if self.std_plugin_launch_pending {
+            return;
+        }
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_plugin_launch_pending = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::stop_standard_plugin_target(plugin_id, target).await },
+            move |store, res, cx| {
+                store.std_plugin_launch_pending = false;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                let catalog = plugin_commands::list_provider_plugins().payload;
+                store.provider_plugins = catalog.plugins;
+                store.tool_entries = catalog.tools_payload.tools;
+                store.set_notice(t("停止客户端"), res.message, &res.status, cx);
+            },
+        );
+    }
+
+    pub fn start_standard_plugin_oauth(&mut self, client_key: String, cx: &mut Context<Self>) {
+        if self.std_oauth_waiting {
+            return;
+        }
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let pid_wait = plugin_id.clone();
+        let expected_id = plugin_id.clone();
+        let ck_opt = (!client_key.trim().is_empty()).then_some(client_key);
+        self.std_oauth_reauth_target = None;
+        self.std_oauth_waiting = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::start_standard_plugin_oauth(plugin_id, ck_opt, None).await
+            },
+            move |store, start_res, cx| {
                 if start_res.status != "ok" || start_res.payload.session.is_none() {
-                    store.gemini_oauth_waiting = false;
-                    store.set_notice(t("Gemini 登录"), start_res.message, "failed", cx);
+                    store.std_oauth_waiting = false;
+                    store.set_notice(t("账号与配额"), start_res.message, "failed", cx);
                     return;
                 }
                 let session = start_res.payload.session.unwrap();
                 let auth_url = session.verification_uri.clone();
                 let login_id = session.login_id.clone();
-                store.gemini_oauth_session = Some(session);
+                store.std_oauth_session = Some(session);
                 let _ = commands::open_external_url(auth_url);
                 cx.notify();
 
+                let exp_done = expected_id.clone();
                 store.spawn_tokio(
                     cx,
-                    async move { gemini_commands::complete_gemini_oauth(login_id, None).await },
-                    |store, done_res, cx| {
-                        store.gemini_oauth_waiting = false;
+                    async move {
+                        gemini_commands::complete_standard_plugin_oauth(pid_wait, login_id, None)
+                            .await
+                    },
+                    move |store, done_res, cx| {
+                        if store.active_tool != exp_done {
+                            return;
+                        }
+                        store.std_oauth_waiting = false;
                         if done_res.status == "ok" {
-                            store.gemini_oauth_session = None;
-                            store.gemini_oauth_reauth_target = None;
-                            store.gemini_snapshot = Some(done_res.payload.snapshot);
+                            store.std_oauth_session = None;
+                            store.std_oauth_reauth_target = None;
+                            store.std_plugin_snapshot = Some(done_res.payload.snapshot);
                             store.tool_entries = commands::list_tools().payload.tools;
                             store.reload_lamplighter_local(cx);
-                            store.set_notice(t("Gemini 账号与配额"), done_res.message, "ok", cx);
+                            store.set_notice(t("账号与配额"), done_res.message, "ok", cx);
+                        } else if store.std_oauth_session.is_some() {
+                            store.std_oauth_session = None;
+                            store.std_oauth_reauth_target = None;
+                            store.set_notice(t("账号与配额"), done_res.message, "failed", cx);
                         } else {
                             cx.notify();
                         }
@@ -4248,55 +4009,74 @@ impl AppStore {
         );
     }
 
-    pub fn start_gemini_reauth(
+    pub fn start_standard_plugin_reauth(
         &mut self,
         account_id: String,
         email: String,
         client_key: String,
         cx: &mut Context<Self>,
     ) {
-        if self.gemini_oauth_waiting {
+        if self.std_oauth_waiting {
             return;
         }
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let pid_wait = plugin_id.clone();
+        let expected_id = plugin_id.clone();
         let target_id = account_id.clone();
-        self.gemini_oauth_reauth_target = Some((account_id.clone(), email));
-        self.gemini_oauth_waiting = true;
+        let ck_opt = (!client_key.trim().is_empty()).then_some(client_key);
+        self.std_oauth_reauth_target = Some((account_id.clone(), email));
+        self.std_oauth_waiting = true;
         cx.notify();
-
         self.spawn_tokio(
             cx,
             async move {
-                gemini_commands::start_gemini_oauth(Some(client_key), Some(account_id)).await
+                gemini_commands::start_standard_plugin_oauth(plugin_id, ck_opt, Some(account_id))
+                    .await
             },
             move |store, start_res, cx| {
                 if start_res.status != "ok" || start_res.payload.session.is_none() {
-                    store.gemini_oauth_waiting = false;
-                    store.gemini_oauth_reauth_target = None;
+                    store.std_oauth_waiting = false;
+                    store.std_oauth_reauth_target = None;
                     store.set_notice(t("重新授权"), start_res.message, "failed", cx);
                     return;
                 }
                 let session = start_res.payload.session.unwrap();
                 let auth_url = session.verification_uri.clone();
                 let login_id = session.login_id.clone();
-                store.gemini_oauth_session = Some(session);
+                store.std_oauth_session = Some(session);
                 let _ = commands::open_external_url(auth_url);
                 cx.notify();
 
                 let tid_for_done = target_id.clone();
+                let exp_done = expected_id.clone();
                 store.spawn_tokio(
                     cx,
                     async move {
-                        gemini_commands::complete_gemini_oauth(login_id, Some(tid_for_done)).await
+                        gemini_commands::complete_standard_plugin_oauth(
+                            pid_wait,
+                            login_id,
+                            Some(tid_for_done),
+                        )
+                        .await
                     },
-                    |store, done_res, cx| {
-                        store.gemini_oauth_waiting = false;
+                    move |store, done_res, cx| {
+                        if store.active_tool != exp_done {
+                            return;
+                        }
+                        store.std_oauth_waiting = false;
                         if done_res.status == "ok" {
-                            store.gemini_oauth_session = None;
-                            store.gemini_oauth_reauth_target = None;
-                            store.gemini_snapshot = Some(done_res.payload.snapshot);
+                            store.std_oauth_session = None;
+                            store.std_oauth_reauth_target = None;
+                            store.std_plugin_snapshot = Some(done_res.payload.snapshot);
                             store.tool_entries = commands::list_tools().payload.tools;
                             store.reload_lamplighter_local(cx);
                             store.set_notice(t("重新授权"), done_res.message, "ok", cx);
+                        } else if store.std_oauth_session.is_some() {
+                            store.std_oauth_session = None;
+                            store.std_oauth_reauth_target = None;
+                            store.set_notice(t("重新授权"), done_res.message, "failed", cx);
                         } else {
                             cx.notify();
                         }
@@ -4306,15 +4086,23 @@ impl AppStore {
         );
     }
 
-    pub fn cancel_gemini_oauth(&mut self, cx: &mut Context<Self>) {
-        gemini_commands::cancel_gemini_oauth();
-        self.gemini_oauth_session = None;
-        self.gemini_oauth_waiting = false;
-        self.gemini_oauth_reauth_target = None;
+    pub fn cancel_standard_plugin_oauth(&mut self, cx: &mut Context<Self>) {
+        if let Some(plugin_id) = self.current_standard_plugin_id() {
+            self.tokio_handle.spawn(async move {
+                gemini_commands::cancel_standard_plugin_oauth(plugin_id).await;
+            });
+        }
+        self.std_oauth_session = None;
+        self.std_oauth_waiting = false;
+        self.std_oauth_reauth_target = None;
         cx.notify();
     }
 
-    pub fn submit_gemini_manual_callback(&mut self, raw: String, cx: &mut Context<Self>) {
+    pub fn submit_standard_plugin_manual_callback(
+        &mut self,
+        raw: String,
+        cx: &mut Context<Self>,
+    ) {
         if raw.trim().is_empty() {
             self.set_notice(
                 t("手动回调验证"),
@@ -4324,24 +4112,33 @@ impl AppStore {
             );
             return;
         }
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
         let target_id = self
-            .gemini_oauth_reauth_target
+            .std_oauth_reauth_target
             .as_ref()
             .map(|(id, _)| id.clone());
-        self.gemini_oauth_waiting = true;
+        self.std_oauth_waiting = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::submit_gemini_manual_callback(raw, target_id).await },
-            |store, res, cx| {
-                store.gemini_oauth_waiting = false;
+            async move {
+                gemini_commands::submit_standard_plugin_manual_callback(plugin_id, raw, target_id)
+                    .await
+            },
+            move |store, res, cx| {
+                store.std_oauth_waiting = false;
                 if res.status == "ok" {
-                    store.gemini_oauth_session = None;
-                    store.gemini_oauth_reauth_target = None;
-                    store.gemini_snapshot = Some(res.payload.snapshot);
+                    store.std_oauth_session = None;
+                    store.std_oauth_reauth_target = None;
+                    if store.active_tool == expected_id {
+                        store.std_plugin_snapshot = Some(res.payload.snapshot);
+                    }
                     store.tool_entries = commands::list_tools().payload.tools;
                     store.reload_lamplighter_local(cx);
-                    store.set_notice(t("Gemini 账号与配额"), res.message, "ok", cx);
+                    store.set_notice(t("账号与配额"), res.message, "ok", cx);
                 } else {
                     store.set_notice(t("手动回调验证"), res.message, "failed", cx);
                 }
@@ -4349,68 +4146,103 @@ impl AppStore {
         );
     }
 
-    pub fn import_gemini_tokens_text(&mut self, raw_text: String, cx: &mut Context<Self>) {
-        if self.gemini_loading {
+    pub fn import_standard_plugin_local_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.std_accounts_loading {
             return;
         }
-        self.gemini_loading = true;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_accounts_loading = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::import_gemini_accounts_text(raw_text).await },
-            |store, res, cx| {
-                store.gemini_loading = false;
-                if res.status == "ok" {
-                    store.gemini_import_open = false;
+            async move { gemini_commands::import_standard_plugin_local_accounts(plugin_id).await },
+            move |store, res, cx| {
+                store.std_accounts_loading = false;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
                 }
-                store.gemini_snapshot = Some(res.payload.snapshot);
                 store.tool_entries = commands::list_tools().payload.tools;
                 store.reload_lamplighter_local(cx);
-                store.set_notice(t("导入 Gemini 账号"), res.message, &res.status, cx);
+                store.set_notice(t("扫描本机账号"), res.message, &res.status, cx);
             },
         );
     }
 
-    pub fn open_gemini_export_modal(&mut self, cx: &mut Context<Self>) {
-        let all_ids: HashSet<String> = self
-            .gemini_snapshot
-            .as_ref()
-            .map(|s| s.state.accounts.iter().map(|a| a.id.clone()).collect())
-            .unwrap_or_default();
-        if all_ids.is_empty() {
-            self.set_notice(
-                t("导出 Gemini 账号"),
-                t("暂无可导出的 Gemini 账号。"),
-                "failed",
-                cx,
-            );
+    pub fn import_standard_plugin_tokens_text(
+        &mut self,
+        raw_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.std_accounts_loading {
             return;
         }
-        self.gemini_export_selected_ids = all_ids;
-        self.gemini_export_modal_open = true;
-        self.gemini_export_saving = false;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_accounts_loading = true;
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::import_standard_plugin_tokens_text(plugin_id, raw_text).await
+            },
+            move |store, res, cx| {
+                store.std_accounts_loading = false;
+                if res.status == "ok" {
+                    store.std_import_open = false;
+                }
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                store.tool_entries = commands::list_tools().payload.tools;
+                store.reload_lamplighter_local(cx);
+                store.set_notice(t("批量导入账号"), res.message, &res.status, cx);
+            },
+        );
+    }
+
+    pub fn open_standard_plugin_export_modal(&mut self, cx: &mut Context<Self>) {
+        let all_ids: HashSet<String> = self
+            .std_plugin_snapshot
+            .as_ref()
+            .map(|s| s.accounts.accounts.iter().map(|a| a.id.clone()).collect())
+            .unwrap_or_default();
+        if all_ids.is_empty() {
+            self.set_notice(t("导出账号"), t("暂无可导出的账号。"), "failed", cx);
+            return;
+        }
+        self.std_export_selected_ids = all_ids;
+        self.std_export_modal_open = true;
+        self.std_export_saving = false;
         cx.notify();
     }
 
-    fn selected_gemini_ids_in_order(&self) -> Vec<String> {
-        self.gemini_snapshot
+    fn selected_standard_plugin_ids_in_order(&self) -> Vec<String> {
+        self.std_plugin_snapshot
             .as_ref()
             .map(|s| {
-                s.state
+                s.accounts
                     .accounts
                     .iter()
-                    .filter(|a| self.gemini_export_selected_ids.contains(&a.id))
+                    .filter(|a| self.std_export_selected_ids.contains(&a.id))
                     .map(|a| a.id.clone())
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    pub fn copy_selected_gemini_accounts(&mut self, cx: &mut Context<Self>) {
-        let ids = self.selected_gemini_ids_in_order();
+    pub fn copy_selected_standard_plugin_accounts(&mut self, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let ids = self.selected_standard_plugin_ids_in_order();
         if ids.is_empty() {
             self.set_notice(
-                t("导出 Gemini 账号"),
+                t("导出账号"),
                 t("请至少选择一个要导出的账号。"),
                 "failed",
                 cx,
@@ -4418,32 +4250,42 @@ impl AppStore {
             return;
         }
         let count = ids.len();
-        let res = gemini_commands::export_gemini_accounts(Some(ids));
-        if res.status == "ok" {
-            self.gemini_export_modal_open = false;
-            cx.write_to_clipboard(ClipboardItem::new_string(res.payload.json));
-            self.set_notice(
-                t("导出 Gemini 账号"),
-                swivox_backend::i18n::tf(
-                    "已复制 {0} 个 Gemini 账号 JSON 到剪贴板。",
-                    &[&count.to_string()],
-                ),
-                "ok",
-                cx,
-            );
-        } else {
-            self.set_notice(t("导出 Gemini 账号"), res.message, "failed", cx);
-        }
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::export_standard_plugin_accounts(plugin_id, Some(ids), None).await
+            },
+            move |store, res, cx| {
+                if res.status == "ok" {
+                    store.std_export_modal_open = false;
+                    cx.write_to_clipboard(ClipboardItem::new_string(res.payload.json));
+                    store.set_notice(
+                        t("导出账号"),
+                        swivox_backend::i18n::tf(
+                            "已复制 {0} 个账号 JSON 到剪贴板。",
+                            &[&count.to_string()],
+                        ),
+                        "ok",
+                        cx,
+                    );
+                } else {
+                    store.set_notice(t("导出账号"), res.message, "failed", cx);
+                }
+            },
+        );
     }
 
-    pub fn export_selected_gemini_accounts_to_file(&mut self, cx: &mut Context<Self>) {
-        if self.gemini_export_saving {
+    pub fn export_selected_standard_plugin_accounts_to_file(&mut self, cx: &mut Context<Self>) {
+        if self.std_export_saving {
             return;
         }
-        let ids = self.selected_gemini_ids_in_order();
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let ids = self.selected_standard_plugin_ids_in_order();
         if ids.is_empty() {
             self.set_notice(
-                t("导出 Gemini 账号"),
+                t("导出账号"),
                 t("请至少选择一个要导出的账号。"),
                 "failed",
                 cx,
@@ -4451,98 +4293,141 @@ impl AppStore {
             return;
         }
         let default_name = format!(
-            "swivox-gemini-accounts-{}.json",
+            "swivox-{}-accounts-{}.json",
+            plugin_id,
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
-        self.gemini_export_saving = true;
+        self.std_export_saving = true;
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
             let dialog_res = rfd::AsyncFileDialog::new()
-                .set_title(t("导出 Gemini 账号"))
+                .set_title(t("导出账号"))
                 .set_file_name(default_name)
                 .add_filter("JSON", &["json"])
                 .save_file()
                 .await;
-            let _ = weak.update(cx, |store, cx| {
-                store.gemini_export_saving = false;
-                if let Some(handle) = dialog_res {
-                    let path = handle.path().to_path_buf();
-                    let res = gemini_commands::export_gemini_accounts_file(Some(ids), &path);
-                    if res.status == "ok" {
-                        store.gemini_export_modal_open = false;
-                    }
-                    store.set_notice(t("导出 Gemini 账号"), res.message, &res.status, cx);
-                } else {
+            let Some(handle) = dialog_res else {
+                let _ = weak.update(cx, |store, cx| {
+                    store.std_export_saving = false;
                     cx.notify();
-                }
+                });
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let _ = weak.update(cx, |store, cx| {
+                store.spawn_tokio(
+                    cx,
+                    async move {
+                        gemini_commands::export_standard_plugin_accounts(
+                            plugin_id,
+                            Some(ids),
+                            Some(&path),
+                        )
+                        .await
+                    },
+                    |store, res, cx| {
+                        store.std_export_saving = false;
+                        if res.status == "ok" {
+                            store.std_export_modal_open = false;
+                        }
+                        store.set_notice(t("导出账号"), res.message, &res.status, cx);
+                    },
+                );
             });
         })
         .detach();
     }
 
-    pub fn switch_gemini_account_with_mode(
+    pub fn switch_standard_plugin_account(
         &mut self,
         account_id: String,
-        restart_app: bool,
+        mode: String,
         cx: &mut Context<Self>,
     ) {
-        self.gemini_use_confirm_account = None;
-        if self.gemini_switching_id.is_some() {
+        if self.std_switching_id.is_some() {
             return;
         }
-        self.gemini_switching_id = Some(account_id.clone());
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_switching_id = Some(account_id.clone());
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::switch_gemini_account(account_id, restart_app).await },
-            |store, res, cx| {
-                store.gemini_switching_id = None;
-                store.gemini_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
+            async move {
+                gemini_commands::switch_standard_plugin_account(plugin_id, account_id, mode).await
+            },
+            move |store, res, cx| {
+                store.std_switching_id = None;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                let catalog = plugin_commands::list_provider_plugins().payload;
+                store.provider_plugins = catalog.plugins;
+                store.tool_entries = catalog.tools_payload.tools;
                 store.reload_lamplighter_local(cx);
-                store.set_notice(t("切换 Gemini 账号"), res.message, &res.status, cx);
+                store.set_notice(t("切换账号"), res.message, &res.status, cx);
             },
         );
     }
 
-    pub fn refresh_single_gemini_quota(&mut self, account_id: String, cx: &mut Context<Self>) {
-        if self.gemini_refreshing_id.is_some() {
+    pub fn refresh_single_standard_plugin_quota(
+        &mut self,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.std_refreshing_id.is_some() {
             return;
         }
-        self.gemini_refreshing_id = Some(account_id.clone());
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_refreshing_id = Some(account_id.clone());
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::refresh_gemini_account_quota(account_id).await },
-            |store, res, cx| {
-                store.gemini_refreshing_id = None;
-                store.gemini_snapshot = Some(res.payload.snapshot);
+            async move {
+                gemini_commands::refresh_standard_plugin_account_quota(plugin_id, account_id).await
+            },
+            move |store, res, cx| {
+                store.std_refreshing_id = None;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
                 store.reload_lamplighter_local(cx);
                 store.set_notice(t("刷新配额"), res.message, &res.status, cx);
             },
         );
     }
 
-    pub fn refresh_all_gemini_quotas(&mut self, cx: &mut Context<Self>) {
-        if self.gemini_loading {
+    pub fn refresh_all_standard_plugin_quotas(&mut self, cx: &mut Context<Self>) {
+        if self.std_accounts_loading {
             return;
         }
-        self.gemini_loading = true;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_accounts_loading = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::refresh_all_gemini_quotas().await },
-            |store, res, cx| {
-                store.gemini_loading = false;
-                store.gemini_snapshot = Some(res.payload.snapshot);
+            async move { gemini_commands::refresh_all_standard_plugin_quotas(plugin_id).await },
+            move |store, res, cx| {
+                store.std_accounts_loading = false;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
                 store.reload_lamplighter_local(cx);
                 store.set_notice(t("刷新配额"), res.message, &res.status, cx);
             },
         );
     }
 
-    pub fn save_gemini_account_meta(
+    pub fn save_standard_plugin_account_meta(
         &mut self,
         account_id: String,
         label: String,
@@ -4551,140 +4436,286 @@ impl AppStore {
         disabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::update_gemini_account_meta(GeminiAccountEditInput {
-            account_id,
-            label: Some(label),
-            proxy_mode,
-            egress_proxy_url: Some(proxy_url),
-            disabled,
-        });
-        if res.status == "ok" {
-            self.gemini_editing_id = None;
-            self.reload_lamplighter_local(cx);
-        }
-        self.gemini_snapshot = Some(res.payload.snapshot);
-        self.set_notice(t("账号设置"), res.message, &res.status, cx);
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::update_standard_plugin_account(
+                    plugin_id, account_id, label, proxy_mode, proxy_url, disabled,
+                )
+                .await
+            },
+            move |store, res, cx| {
+                if res.status == "ok" {
+                    store.std_editing_id = None;
+                    store.reload_lamplighter_local(cx);
+                }
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                store.set_notice(t("账号设置"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn delete_gemini_account(&mut self, account_id: String, cx: &mut Context<Self>) {
-        self.gemini_delete_confirm_id = None;
-        let res = gemini_commands::delete_gemini_account(account_id);
-        self.gemini_snapshot = Some(res.payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        self.reload_lamplighter_local(cx);
-        self.set_notice(t("删除账号"), res.message, &res.status, cx);
+    pub fn delete_standard_plugin_account(&mut self, account_id: String, cx: &mut Context<Self>) {
+        self.std_delete_confirm_id = None;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::delete_standard_plugin_account(plugin_id, account_id).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                store.tool_entries = commands::list_tools().payload.tools;
+                store.reload_lamplighter_local(cx);
+                store.set_notice(t("删除账号"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn save_gemini_enhance(
+    pub fn save_standard_plugin_enhance(
         &mut self,
-        custom_app_path: String,
         launch_proxy_mode: String,
         launch_proxy_url: String,
+        custom_paths: BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::save_gemini_enhance_settings(
-            custom_app_path,
-            launch_proxy_mode,
-            launch_proxy_url,
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::save_standard_plugin_enhance_settings(
+                    plugin_id,
+                    launch_proxy_mode,
+                    launch_proxy_url,
+                    custom_paths,
+                )
+                .await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                store.tool_entries = commands::list_tools().payload.tools;
+                store.set_notice(t("启动与免 TUN 代理"), res.message, &res.status, cx);
+            },
         );
-        self.gemini_snapshot = Some(res.payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        self.set_notice(t("启动与免 TUN 代理"), res.message, &res.status, cx);
     }
 
-    pub fn refresh_gemini_mcp_local(&mut self, cx: &mut Context<Self>) {
-        let res = gemini_commands::load_gemini_mcp();
-        self.gemini_mcp_snapshot = res.payload.mcp;
+    pub fn invoke_standard_plugin_custom_action(
+        &mut self,
+        action_id: String,
+        account_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_plugin_launch_pending = true;
         cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::invoke_standard_plugin_custom_action(
+                    plugin_id, action_id, account_id,
+                )
+                .await
+            },
+            move |store, res, cx| {
+                store.std_plugin_launch_pending = false;
+                if store.active_tool == expected_id {
+                    store.std_plugin_snapshot = Some(res.payload.snapshot);
+                }
+                let catalog = plugin_commands::list_provider_plugins().payload;
+                store.provider_plugins = catalog.plugins;
+                store.tool_entries = catalog.tools_payload.tools;
+                store.set_notice(t("扩展操作"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn open_new_gemini_mcp_editor(&mut self, cx: &mut Context<Self>) {
-        self.gemini_mcp_editor_seq = self.gemini_mcp_editor_seq.wrapping_add(1);
-        self.gemini_mcp_editor_seed = Some((
-            self.gemini_mcp_editor_seq,
-            GeminiMcpServerEntry::default(),
+    pub fn refresh_standard_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::load_standard_plugin_mcp(plugin_id).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub fn open_new_standard_mcp_editor(&mut self, cx: &mut Context<Self>) {
+        self.std_mcp_editor_seq = self.std_mcp_editor_seq.wrapping_add(1);
+        self.std_mcp_editor_seed = Some((
+            self.std_mcp_editor_seq,
+            StandardMcpServerEntry::default(),
             true,
         ));
-        self.gemini_mcp_editor_open = true;
+        self.std_mcp_editor_open = true;
         cx.notify();
     }
 
-    pub fn open_edit_gemini_mcp_editor(
+    pub fn open_edit_standard_mcp_editor(
         &mut self,
-        entry: GeminiMcpServerEntry,
+        entry: StandardMcpServerEntry,
         cx: &mut Context<Self>,
     ) {
-        self.gemini_mcp_editor_seq = self.gemini_mcp_editor_seq.wrapping_add(1);
-        self.gemini_mcp_editor_seed = Some((self.gemini_mcp_editor_seq, entry, false));
-        self.gemini_mcp_editor_open = true;
+        self.std_mcp_editor_seq = self.std_mcp_editor_seq.wrapping_add(1);
+        self.std_mcp_editor_seed = Some((self.std_mcp_editor_seq, entry, false));
+        self.std_mcp_editor_open = true;
         cx.notify();
     }
 
-    pub fn save_gemini_mcp_entry(&mut self, entry: GeminiMcpServerEntry, cx: &mut Context<Self>) {
-        let res = gemini_commands::upsert_gemini_mcp(entry);
-        if res.status == "ok" {
-            self.gemini_mcp_editor_open = false;
-        }
-        if res.payload.mcp.is_some() {
-            self.gemini_mcp_snapshot = res.payload.mcp;
-        }
-        self.set_notice(t("Gemini MCP 服务器"), res.message, &res.status, cx);
+    pub fn save_standard_mcp_entry(
+        &mut self,
+        entry: StandardMcpServerEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::upsert_standard_plugin_mcp(plugin_id, entry).await },
+            move |store, res, cx| {
+                if res.status == "ok" {
+                    store.std_mcp_editor_open = false;
+                }
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn toggle_gemini_mcp_entry(
+    pub fn toggle_standard_mcp_entry(
         &mut self,
         server_id: String,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::toggle_gemini_mcp(server_id, enabled);
-        if res.payload.mcp.is_some() {
-            self.gemini_mcp_snapshot = res.payload.mcp;
-        }
-        self.set_notice(t("Gemini MCP 服务器"), res.message, &res.status, cx);
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::toggle_standard_plugin_mcp(plugin_id, server_id, enabled).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn delete_gemini_mcp_entry(&mut self, server_id: String, cx: &mut Context<Self>) {
-        let res = gemini_commands::delete_gemini_mcp(server_id);
-        if res.payload.mcp.is_some() {
-            self.gemini_mcp_snapshot = res.payload.mcp;
-        }
-        self.set_notice(t("Gemini MCP 服务器"), res.message, &res.status, cx);
+    pub fn delete_standard_mcp_entry(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::delete_standard_plugin_mcp(plugin_id, server_id).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn mount_gemini_bundled_mcp(&mut self, preset_id: String, cx: &mut Context<Self>) {
-        let res = gemini_commands::install_gemini_bundled_mcp(preset_id);
-        if res.payload.mcp.is_some() {
-            self.gemini_mcp_snapshot = res.payload.mcp;
-        }
-        self.set_notice(t("Gemini MCP 服务器"), res.message, &res.status, cx);
+    pub fn mount_standard_mcp_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::install_standard_plugin_mcp_preset(plugin_id, preset_id).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn import_gemini_mcp_json(&mut self, raw_json: String, cx: &mut Context<Self>) {
-        let res = gemini_commands::import_gemini_mcp(raw_json);
-        if res.status == "ok" {
-            self.gemini_mcp_import_open = false;
-        }
-        if res.payload.mcp.is_some() {
-            self.gemini_mcp_snapshot = res.payload.mcp;
-        }
-        self.set_notice(t("导入 MCP JSON"), res.message, &res.status, cx);
+    pub fn import_standard_mcp_json(&mut self, raw_json: String, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::import_standard_plugin_mcp_json(plugin_id, raw_json).await
+            },
+            move |store, res, cx| {
+                if res.status == "ok" {
+                    store.std_mcp_import_open = false;
+                }
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                store.set_notice(t("导入 MCP JSON"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn refresh_gemini_skills(&mut self, force_remote: bool, cx: &mut Context<Self>) {
-        if self.gemini_skills_loading {
+    pub fn refresh_standard_skills(&mut self, force_remote: bool, cx: &mut Context<Self>) {
+        if self.std_skills_loading {
             return;
         }
-        self.gemini_skills_loading = true;
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_skills_loading = true;
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::load_gemini_skills(force_remote).await },
+            async move {
+                gemini_commands::load_standard_plugin_skills(plugin_id, force_remote).await
+            },
             move |store, res, cx| {
-                store.gemini_skills_loading = false;
-                store.gemini_skills_snapshot = Some(res.payload.skills);
+                store.std_skills_loading = false;
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
                 if force_remote {
-                    store.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+                    store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
                 } else {
                     cx.notify();
                 }
@@ -4692,76 +4723,161 @@ impl AppStore {
         );
     }
 
-    pub fn install_gemini_skill_now(
+    pub fn install_standard_skill_now(
         &mut self,
         id: String,
         repo_key: String,
         repo_path: String,
         cx: &mut Context<Self>,
     ) {
-        if self.gemini_skills_busy_id.is_some() {
+        if self.std_skills_busy_id.is_some() {
             return;
         }
-        self.gemini_skills_busy_id = Some(id.clone());
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.std_skills_busy_id = Some(id.clone());
         cx.notify();
         self.spawn_tokio(
             cx,
-            async move { gemini_commands::install_gemini_skill(id, repo_key, repo_path).await },
-            |store, res, cx| {
-                store.gemini_skills_busy_id = None;
-                store.gemini_skills_snapshot = Some(res.payload.skills);
-                store.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+            async move {
+                gemini_commands::install_standard_plugin_skill(plugin_id, id, repo_key, repo_path)
+                    .await
+            },
+            move |store, res, cx| {
+                store.std_skills_busy_id = None;
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
             },
         );
     }
 
-    pub fn toggle_gemini_skill_now(
+    pub fn toggle_standard_skill_now(
         &mut self,
         id: String,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::toggle_gemini_skill(id, enabled);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::toggle_standard_plugin_skill(plugin_id, id, enabled).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn uninstall_gemini_skill_by_id(&mut self, id: String, cx: &mut Context<Self>) {
-        let res = gemini_commands::uninstall_gemini_skill(id);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+    pub fn uninstall_standard_skill_by_id(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::uninstall_standard_plugin_skill(plugin_id, id).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn restore_gemini_skill_from_backup(
+    pub fn restore_standard_skill_from_backup(
         &mut self,
         backup_id: String,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::restore_gemini_skill_backup(backup_id);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::restore_standard_plugin_skill_backup(plugin_id, backup_id).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn delete_gemini_skill_backup_by_id(
+    pub fn delete_standard_skill_backup_by_id(
         &mut self,
         backup_id: String,
         cx: &mut Context<Self>,
     ) {
-        let res = gemini_commands::delete_gemini_skill_backup(backup_id);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::delete_standard_plugin_skill_backup(plugin_id, backup_id).await
+            },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn upsert_gemini_skill_repo_now(&mut self, repo: SkillRepo, cx: &mut Context<Self>) {
-        let res = gemini_commands::upsert_gemini_skill_repo(repo);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+    pub fn upsert_standard_skill_repo_now(
+        &mut self,
+        repo: StandardSkillRepoEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::upsert_standard_plugin_skill_repo(plugin_id, repo).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 
-    pub fn delete_gemini_skill_repo_by_key(&mut self, key: String, cx: &mut Context<Self>) {
-        let res = gemini_commands::delete_gemini_skill_repo(key);
-        self.gemini_skills_snapshot = Some(res.payload.skills);
-        self.set_notice(t("Gemini Skills 技能"), res.message, &res.status, cx);
+    pub fn delete_standard_skill_repo_by_key(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move { gemini_commands::delete_standard_plugin_skill_repo(plugin_id, key).await },
+            move |store, res, cx| {
+                if store.active_tool == expected_id {
+                    store.std_skills_snapshot = Some(res.payload.skills);
+                }
+                store.set_notice(t("Skills 技能"), res.message, &res.status, cx);
+            },
+        );
     }
 }
 

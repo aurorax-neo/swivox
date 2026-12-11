@@ -321,7 +321,7 @@ pub fn provider_display_title(provider_id: &str) -> String {
         "gemini" => "Gemini".to_string(),
         "antigravity" => "Antigravity".to_string(),
         "codex" => "GPT".to_string(),
-        other => crate::plugin_registry::installed_plugin_manifest(other)
+        other => crate::plugin_registry::find_installed_manifest_by_lamplighter_id(other)
             .map(|m| m.name)
             .unwrap_or_else(|| other.to_string()),
     }
@@ -332,7 +332,7 @@ pub fn provider_supports_ignition(provider_id: &str) -> bool {
     match cid.as_str() {
         "codex" | "antigravity" => true,
         "gemini" => false,
-        other => crate::plugin_registry::installed_plugin_manifest(other)
+        other => crate::plugin_registry::find_installed_manifest_by_lamplighter_id(other)
             .and_then(|m| m.features.lamplighter)
             .is_some_and(|l| l.supports_ignition),
     }
@@ -428,7 +428,8 @@ impl LamplighterConfig {
         for (k, v) in std::mem::take(&mut self.providers) {
             let cid = canonical_provider_id(&k);
             let known_or_installed = matches!(cid.as_str(), "codex" | "antigravity" | "gemini")
-                || crate::plugin_registry::is_plugin_installed(&cid);
+                || crate::plugin_registry::find_installed_manifest_by_lamplighter_id(&cid)
+                    .is_some();
             if !known_or_installed {
                 continue;
             }

@@ -88,14 +88,9 @@
     ],
     "proxySlots": [
       {
-        "slot": "antigravity_oauth",
-        "labelZh": "Antigravity OAuth 登录代理",
-        "labelEn": "Antigravity OAuth Proxy"
-      },
-      {
         "slot": "antigravity_desktop",
-        "labelZh": "Antigravity 桌面版代理",
-        "labelEn": "Antigravity Desktop Proxy"
+        "labelZh": "Antigravity 桌面版与 OAuth 登录代理",
+        "labelEn": "Antigravity Desktop & OAuth Proxy"
       },
       {
         "slot": "antigravity_ide",

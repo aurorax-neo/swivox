@@ -121,6 +121,10 @@ fn build_client_effective_proxies() -> BTreeMap<String, String> {
     );
     map.insert("gemini".to_string(), snap.effective_gemini_ignition);
     map.insert("gemini_app".to_string(), snap.effective_gemini_app);
+    for cid in active_isolated_client_ids() {
+        map.entry(cid)
+            .or_insert_with(|| snap.effective_app_self.clone());
+    }
     map
 }
 

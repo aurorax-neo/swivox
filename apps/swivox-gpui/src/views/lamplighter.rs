@@ -563,12 +563,24 @@ impl LamplighterView {
 
     fn render_settings_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let client_id = self.store.read(cx).active_lamplighter_client_id();
+        let client_manifest = swivox_core::plugin_registry::installed_plugin_manifest(&client_id);
+        let client_display_name = client_manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| client_id.clone());
         let is_antigravity = client_id == "antigravity";
         let is_gemini = client_id == "gemini";
-        let supports_ignition = !is_gemini;
+        let is_codex = client_id == "codex";
+        let supports_ignition = match client_manifest
+            .as_ref()
+            .and_then(|m| m.features.lamplighter.as_ref())
+        {
+            Some(ll) => ll.supports_ignition,
+            None => !is_gemini,
+        };
         let enabled = self.draft_cfg.enabled;
         let ig_enabled = self.draft_cfg.ignition_for_client(&client_id).enabled;
-        let codex_prov_ig = self.draft_cfg.provider_rule("codex").ignite;
+        let prov_ig = self.draft_cfg.provider_rule(&client_id).ignite;
         let cc_gemini_ig = self
             .draft_cfg
             .is_cloudcode_group_ignite_enabled("antigravity", "Gemini");
@@ -711,7 +723,7 @@ impl LamplighterView {
                 )
                 .child(AppBadge::good(t("独立额度池")))
                 .into_any_element()
-        } else {
+        } else if is_codex {
             div()
                 .h_flex()
                 .w_full()
@@ -744,7 +756,7 @@ impl LamplighterView {
                 )
                 .child(
                     Switch::new("ll-prov-ig-codex")
-                        .checked(codex_prov_ig)
+                        .checked(prov_ig)
                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
                             v.draft_cfg
                                 .providers
@@ -756,6 +768,86 @@ impl LamplighterView {
                                 .update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
                         })),
                 )
+                .into_any_element()
+        } else if supports_ignition {
+            let cid_prov = client_id.clone();
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_3()
+                .rounded(px(8.))
+                .bg(cx.theme().secondary.opacity(0.24))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(tf("{0} 5h 窗口自动点火", &[&client_display_name])),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("由该独立服务商插件通过 lamplighter.ignite RPC 执行最小流式点火")),
+                        ),
+                )
+                .child(
+                    Switch::new(SharedString::from(format!("ll-prov-ig-{client_id}")))
+                        .checked(prov_ig)
+                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                            v.draft_cfg
+                                .providers
+                                .entry(cid_prov.clone())
+                                .or_default()
+                                .ignite = *checked;
+                            let cfg = v.collect_config_from_inputs(cx);
+                            v.store
+                                .update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
+                        })),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_3()
+                .rounded(px(8.))
+                .bg(cx.theme().secondary.opacity(0.24))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(tf("{0} 独立额度实时监控", &[&client_display_name])),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("该插件仅开启只读额度监控与低余量告警推送，不执行后台自动点火")),
+                        ),
+                )
+                .child(AppBadge::good(t("独立额度池")))
                 .into_any_element()
         };
 
@@ -1152,7 +1244,14 @@ impl Render for LamplighterView {
                 s.active_lamplighter_client_id(),
                 s.tool_entries
                     .iter()
-                    .map(|t| (t.id.clone(), t.name.clone()))
+                    .map(|t| {
+                        let ll_cid = swivox_core::plugin_registry::installed_plugin_manifest(&t.id)
+                            .and_then(|m| m.features.lamplighter)
+                            .map(|l| l.client_id)
+                            .filter(|cid| !cid.trim().is_empty())
+                            .unwrap_or_else(|| t.id.clone());
+                        (ll_cid, t.name.clone())
+                    })
                     .collect::<Vec<_>>(),
                 s.lamplighter_tab,
                 s.lamplighter_history_hours,
@@ -1223,12 +1322,21 @@ impl Render for LamplighterView {
             self.end_hour_input.update(cx, |inp, cx| {
                 inp.set_value(cig.end_hour.to_string(), window, cx);
             });
+            self.end_grace_input.update(cx, |inp, cx| {
+                inp.set_value(cig.end_grace_minutes.to_string(), window, cx);
+            });
         }
 
+        let active_client_name = enabled_tools
+            .iter()
+            .find(|(tid, _)| *tid == client_id)
+            .map(|(_, tname)| tname.clone())
+            .unwrap_or_else(|| client_id.clone());
         let client_scope_badge = match client_id.as_str() {
             "antigravity" => t("隔离域：Antigravity 客户端"),
             "gemini" => t("隔离域：Gemini 客户端"),
-            _ => t("隔离域：Codex 客户端"),
+            "codex" => t("隔离域：Codex 客户端"),
+            _ => tf("隔离域：{0} 客户端", &[&active_client_name]),
         };
         let eff_client_proxy = snap
             .as_ref()
@@ -1539,9 +1647,10 @@ impl Render for LamplighterView {
                 "settings" => self.render_settings_tab(cx).into_any_element(),
                 _ => {
                     let empty_hint = match client_id.as_str() {
-                        "antigravity" => t("当前 Antigravity 客户端下暂无可监控账号。请先在「账号管理」中添加或扫描导入 Antigravity 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
-                        "gemini" => t("当前 Gemini 客户端下暂无可监控账号。请先在「Gemini 账号与配额」中完成原生 OAuth 登录（旧导入账号请点击「重新授权」升级）；各客户端额度与监控数据已物理隔离。"),
-                        _ => t("当前 Codex 客户端下暂无可监控账号。请先在「官方账号」中添加或导入 Codex 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
+                        "antigravity" => t("当前 Antigravity 客户端下暂无可监控账号。请先在「账号与配额」中添加或扫描导入 Antigravity 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
+                        "gemini" => t("当前 Gemini 客户端下暂无可监控账号。请先在「账号与配额」中完成原生 OAuth 登录（旧导入账号请点击「重新授权」升级）；各客户端额度与监控数据已物理隔离。"),
+                        "codex" => t("当前 Codex 客户端下暂无可监控账号。请先在「官方账号」中添加或导入 Codex 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
+                        _ => tf("当前 {0} 客户端下暂无可监控账号。请先在该插件工作区的「账号与配额」页面添加或导入账号；各插件监控域已物理隔离。", &[&active_client_name]),
                     };
 
                     div()

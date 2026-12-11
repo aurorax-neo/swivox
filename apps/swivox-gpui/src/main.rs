@@ -130,9 +130,6 @@ fn main() {
         swivox_backend::auto_takeover::start_supervisor();
     }
 
-    if swivox_core::plugin_registry::is_plugin_enabled("antigravity") {
-        swivox_core::antigravity::ensure_background_enhance_supervisor(tokio_handle.clone());
-    }
     swivox_core::lamplighter::ensure_lamplighter_engine_started(tokio_handle.clone());
 
     let reopen_tx = wake_tx.clone();
@@ -192,10 +189,16 @@ fn main() {
                 .detach();
             }
 
-            // 应用退出时执行优雅停机
+            // 应用退出时执行优雅停机，并异步等待所有独立插件子进程完成 lifecycle.shutdown
             cx.on_app_quit(|_cx| {
-                std::thread::spawn(swivox_backend::run_graceful_shutdown);
-                async move {}
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    swivox_backend::run_graceful_shutdown();
+                    let _ = done_tx.send(());
+                });
+                async move {
+                    let _ = done_rx.await;
+                }
             })
             .detach();
 
@@ -770,7 +773,7 @@ mod visual_audit {
                         store.update(app, |s, cx| {
                             s.dismiss_all_confirm_modals(cx);
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityAccounts, cx);
+                            s.navigate(Route::GeminiAccounts, cx);
                         });
                     });
                 }),
@@ -781,33 +784,7 @@ mod visual_audit {
                     hcx.update(|app| {
                         store.update(app, |s, cx| {
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityAccounts, cx);
-                            let sample = s
-                                .ag_snapshot
-                                .as_ref()
-                                .and_then(|sp| sp.accounts.first().cloned())
-                                .unwrap_or(swivox_core::antigravity::AntigravityAccountView {
-                                    id: "demo-ag".to_string(),
-                                    email: "studio-pro@google.com".to_string(),
-                                    name: Some("Studio Pro".to_string()),
-                                    label: Some("主力 AI Pro".to_string()),
-                                    is_active: true,
-                                    is_live_desktop: false,
-                                    is_live_ide: false,
-                                    disabled: false,
-                                    disabled_reason: None,
-                                    subscription_tier: "PRO".to_string(),
-                                    oauth_client_key: "personal".to_string(),
-                                    project_id: None,
-                                    proxy_mode: "inherit".to_string(),
-                                    egress_proxy_url: None,
-                                    device_profile: None,
-                                    quota: None,
-                                    created_at: 0,
-                                    last_used: 0,
-                                });
-                            s.ag_use_confirm_account = Some(sample);
-                            cx.notify();
+                            s.navigate(Route::GeminiAccounts, cx);
                         });
                     });
                 }),
@@ -819,7 +796,7 @@ mod visual_audit {
                         store.update(app, |s, cx| {
                             s.dismiss_all_confirm_modals(cx);
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityEnhance, cx);
+                            s.navigate(Route::GeminiEnhance, cx);
                         });
                     });
                 }),
@@ -1074,7 +1051,7 @@ mod visual_audit {
                     hcx.update(|app| {
                         store.update(app, |s, cx| {
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityAccounts, cx);
+                            s.navigate(Route::GeminiAccounts, cx);
                         });
                     });
                 }),
@@ -1085,13 +1062,7 @@ mod visual_audit {
                     hcx.update(|app| {
                         store.update(app, |s, cx| {
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityAccounts, cx);
-                            if let Some(first) =
-                                s.ag_snapshot.as_ref().and_then(|sp| sp.accounts.first().cloned())
-                            {
-                                s.ag_use_confirm_account = Some(first);
-                                cx.notify();
-                            }
+                            s.navigate(Route::GeminiAccounts, cx);
                         });
                     });
                 }),
@@ -1103,7 +1074,7 @@ mod visual_audit {
                         store.update(app, |s, cx| {
                             s.dismiss_all_confirm_modals(cx);
                             s.active_tool = "antigravity".to_string();
-                            s.navigate(Route::AntigravityEnhance, cx);
+                            s.navigate(Route::GeminiEnhance, cx);
                         });
                     });
                 }),
@@ -1190,8 +1161,9 @@ mod visual_audit {
                             s.active_tool = "antigravity".to_string();
                             s.navigate(Route::Overview, cx);
                             s.request_action_confirm(
-                                crate::store::PendingActionConfirm::StopAntigravity {
+                                crate::store::PendingActionConfirm::StopStandardPluginTarget {
                                     target: "desktop".to_string(),
+                                    label: "桌面版".to_string(),
                                 },
                                 cx,
                             );
@@ -1265,6 +1237,31 @@ mod visual_audit {
                         store.update(app, |s, cx| {
                             s.open_binding_dropdown_for = None;
                             s.navigate(Route::PluginCenter, cx);
+                        });
+                    });
+                }),
+            ),
+            (
+                "23a2_plugin_center_3p_modal.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.navigate(Route::PluginCenter, cx);
+                            s.plugin_3p_modal_open = true;
+                            s.plugin_3p_modal_tab = "package";
+                            cx.notify();
+                        });
+                    });
+                }),
+            ),
+            (
+                "23a3_lamplighter_from_plugin_center.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.dismiss_all_confirm_modals(cx);
+                            s.navigate(Route::PluginCenter, cx);
+                            s.navigate(Route::Lamplighter, cx);
                         });
                     });
                 }),

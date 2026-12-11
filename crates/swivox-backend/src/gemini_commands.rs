@@ -1,68 +1,68 @@
-//! `/Applications/Gemini.app` 服务商插件后端命令层（账号、OAuth、配额、进程启停、MCP 与 Skills）。
+//! 通用标准服务商插件（`uiMode == "standard"`，涵盖 `antigravity`、`gemini` 及所有第三方插件）跨进程 `--stdio-rpc` 后端命令层。
+//!
+//! 宿主本体零内置插件依赖，全部操作通过 `swivox_core::plugin_runner::call_plugin_rpc` 与独立插件子进程通信。
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
-use swivox_core::antigravity::AntigravityOAuthStartResponse;
-use swivox_core::skills::SkillRepo;
-use swivox_plugin_gemini::{
-    accounts::{
-        self, GeminiAccountEditInput, GeminiPluginState, effective_dot_gemini_dir,
-        effective_proxy_for_gemini_account, load_gemini_state,
-    },
-    mcp::{self, GeminiMcpServerEntry, GeminiMcpSnapshot},
-    process::{self, GeminiAppInstallation, GeminiLaunchOutcome, discover_gemini_installation},
-    skills::{self, GeminiSkillsSnapshot},
+use serde_json::json;
+use swivox_core::plugin_registry::installed_plugin_manifest;
+use swivox_core::plugin_runner::{call_plugin_rpc, sync_single_plugin_caches};
+use swivox_plugin_api::{
+    HostClientDetection, StandardAccountsSnapshot, StandardActionResult, StandardExportResult,
+    StandardLaunchOutcome, StandardMcpServerEntry, StandardMcpSnapshot, StandardOAuthStartSession,
+    StandardSkillRepoEntry, StandardSkillsSnapshot,
 };
 
 use crate::commands::CommandResult;
+use crate::i18n::{Language, get_language};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiSnapshot {
-    pub state: GeminiPluginState,
-    pub installation: GeminiAppInstallation,
-    pub dot_gemini_dir: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_launch_proxy: Option<String>,
+pub struct StandardPluginWorkspaceSnapshot {
+    pub plugin_id: String,
+    pub accounts: StandardAccountsSnapshot,
+    pub detect: HostClientDetection,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiSnapshotPayload {
-    pub snapshot: GeminiSnapshot,
+pub struct StandardPluginSnapshotPayload {
+    pub snapshot: StandardPluginWorkspaceSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiOAuthStartPayload {
-    pub session: Option<AntigravityOAuthStartResponse>,
+pub struct StandardOAuthStartPayload {
+    pub session: Option<StandardOAuthStartSession>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiExportPayload {
+pub struct StandardExportPayload {
     pub json: String,
     pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiLaunchPayload {
-    pub outcome: Option<GeminiLaunchOutcome>,
-    pub snapshot: GeminiSnapshot,
+pub struct StandardLaunchPayload {
+    pub outcome: Option<StandardLaunchOutcome>,
+    pub snapshot: StandardPluginWorkspaceSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiMcpPayload {
-    pub mcp: Option<GeminiMcpSnapshot>,
+pub struct StandardMcpPayload {
+    pub mcp: Option<StandardMcpSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GeminiSkillsPayload {
-    pub skills: GeminiSkillsSnapshot,
+pub struct StandardSkillsPayload {
+    pub skills: StandardSkillsSnapshot,
 }
 
 fn ok<T: Serialize>(message: impl Into<String>, payload: T) -> CommandResult<T> {
@@ -81,601 +81,759 @@ fn failed<T: Serialize>(message: impl Into<String>, payload: T) -> CommandResult
     }
 }
 
-pub fn build_gemini_snapshot() -> GeminiSnapshot {
-    crate::ensure_builtin_plugins_registered();
-    let state = load_gemini_state();
-    let installation = discover_gemini_installation(Some(&state.custom_app_path));
-    let active_acc = state
-        .active_account_id
-        .as_deref()
-        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
-    let effective_launch_proxy = effective_proxy_for_gemini_account(active_acc, &state)
-        .ok()
-        .flatten();
-    GeminiSnapshot {
-        state,
-        installation,
-        dot_gemini_dir: effective_dot_gemini_dir().display().to_string(),
-        effective_launch_proxy,
+fn pick_lang_msg(zh: &str, en: &str) -> String {
+    if get_language() == Language::En && !en.trim().is_empty() {
+        en.to_string()
+    } else {
+        zh.to_string()
     }
 }
 
-pub fn load_gemini_snapshot() -> CommandResult<GeminiSnapshotPayload> {
-    ok(
-        "已加载 Gemini 状态。",
-        GeminiSnapshotPayload {
-            snapshot: build_gemini_snapshot(),
-        },
+pub async fn fetch_standard_plugin_workspace(
+    plugin_id: &str,
+) -> anyhow::Result<StandardPluginWorkspaceSnapshot> {
+    let manifest = installed_plugin_manifest(plugin_id)
+        .ok_or_else(|| anyhow::anyhow!("插件 `{plugin_id}` 尚未安装"))?;
+    let detect: HostClientDetection = call_plugin_rpc(
+        plugin_id,
+        "host.detect",
+        json!({}),
+        Duration::from_secs(10),
     )
+    .await?;
+    let accounts: StandardAccountsSnapshot = if manifest.features.accounts.is_some()
+        || !manifest.features.launch_targets.is_empty()
+        || !manifest.features.proxy_slots.is_empty()
+    {
+        call_plugin_rpc(
+            plugin_id,
+            "accounts.snapshot",
+            json!({}),
+            Duration::from_secs(12),
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        StandardAccountsSnapshot::default()
+    };
+    sync_single_plugin_caches(plugin_id).await;
+    Ok(StandardPluginWorkspaceSnapshot {
+        plugin_id: plugin_id.to_string(),
+        accounts,
+        detect,
+    })
 }
 
-pub async fn start_gemini_oauth(
+async fn fallback_workspace(plugin_id: &str) -> StandardPluginWorkspaceSnapshot {
+    fetch_standard_plugin_workspace(plugin_id)
+        .await
+        .unwrap_or_else(|_| StandardPluginWorkspaceSnapshot {
+            plugin_id: plugin_id.to_string(),
+            ..Default::default()
+        })
+}
+
+async fn apply_action_result(
+    plugin_id: &str,
+    res: anyhow::Result<StandardActionResult>,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    match res {
+        Ok(act) => {
+            sync_single_plugin_caches(plugin_id).await;
+            let detect = match act.detect {
+                Some(d) => d,
+                None => call_plugin_rpc(
+                    plugin_id,
+                    "host.detect",
+                    json!({}),
+                    Duration::from_secs(8),
+                )
+                .await
+                .unwrap_or_default(),
+            };
+            let accounts = match act.accounts_snapshot {
+                Some(a) => a,
+                None => call_plugin_rpc(
+                    plugin_id,
+                    "accounts.snapshot",
+                    json!({}),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap_or_default(),
+            };
+            ok(
+                pick_lang_msg(&act.message_zh, &act.message_en),
+                StandardPluginSnapshotPayload {
+                    snapshot: StandardPluginWorkspaceSnapshot {
+                        plugin_id: plugin_id.to_string(),
+                        accounts,
+                        detect,
+                    },
+                },
+            )
+        }
+        Err(err) => failed(
+            format!("{err:#}"),
+            StandardPluginSnapshotPayload {
+                snapshot: fallback_workspace(plugin_id).await,
+            },
+        ),
+    }
+}
+
+pub async fn load_standard_plugin_snapshot(
+    plugin_id: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    match fetch_standard_plugin_workspace(&plugin_id).await {
+        Ok(snapshot) => ok(
+            "已加载插件工作区状态。",
+            StandardPluginSnapshotPayload { snapshot },
+        ),
+        Err(err) => failed(
+            format!("{err:#}"),
+            StandardPluginSnapshotPayload {
+                snapshot: StandardPluginWorkspaceSnapshot {
+                    plugin_id,
+                    ..Default::default()
+                },
+            },
+        ),
+    }
+}
+
+pub async fn launch_standard_plugin_target(
+    plugin_id: String,
+    target: String,
+    restart_if_running: bool,
+    clean_conflict: bool,
+) -> CommandResult<StandardLaunchPayload> {
+    let rpc_res: anyhow::Result<StandardLaunchOutcome> = call_plugin_rpc(
+        &plugin_id,
+        "host.launch",
+        json!({
+            "target": target,
+            "restartIfRunning": restart_if_running,
+            "cleanConflict": clean_conflict,
+        }),
+        Duration::from_secs(40),
+    )
+    .await;
+
+    let snapshot = fallback_workspace(&plugin_id).await;
+    match rpc_res {
+        Ok(outcome) => {
+            let msg = pick_lang_msg(&outcome.message_zh, &outcome.message_en);
+            ok(
+                msg,
+                StandardLaunchPayload {
+                    outcome: Some(outcome),
+                    snapshot,
+                },
+            )
+        }
+        Err(err) => failed(
+            format!("{err:#}"),
+            StandardLaunchPayload {
+                outcome: None,
+                snapshot,
+            },
+        ),
+    }
+}
+
+pub async fn stop_standard_plugin_target(
+    plugin_id: String,
+    target: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "host.stop",
+        json!({ "target": target }),
+        Duration::from_secs(25),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn start_standard_plugin_oauth(
+    plugin_id: String,
     client_key: Option<String>,
     reauth_account_id: Option<String>,
-) -> CommandResult<GeminiOAuthStartPayload> {
-    match accounts::start_gemini_oauth(client_key.as_deref(), reauth_account_id.as_deref()).await {
+) -> CommandResult<StandardOAuthStartPayload> {
+    let res: anyhow::Result<StandardOAuthStartSession> = call_plugin_rpc(
+        &plugin_id,
+        "accounts.oauth_start",
+        json!({
+            "clientKey": client_key,
+            "reauthAccountId": reauth_account_id,
+        }),
+        Duration::from_secs(15),
+    )
+    .await;
+    match res {
         Ok(session) => ok(
-            "已生成 Google OAuth 授权地址，请在浏览器中完成登录。",
-            GeminiOAuthStartPayload {
+            "已生成 OAuth 授权地址，请在浏览器中完成登录。",
+            StandardOAuthStartPayload {
                 session: Some(session),
             },
         ),
-        Err(err) => failed(err.to_string(), GeminiOAuthStartPayload { session: None }),
+        Err(err) => failed(
+            format!("{err:#}"),
+            StandardOAuthStartPayload { session: None },
+        ),
     }
 }
 
-pub async fn complete_gemini_oauth(
+pub async fn complete_standard_plugin_oauth(
+    plugin_id: String,
     login_id: String,
     target_account_id: Option<String>,
-) -> CommandResult<GeminiSnapshotPayload> {
-    let target_email = target_account_id.as_deref().and_then(|id| {
-        load_gemini_state()
-            .accounts
-            .into_iter()
-            .find(|a| a.id == id)
-            .map(|a| a.email)
-    });
-    match accounts::complete_gemini_oauth_wait(&login_id, target_account_id.as_deref()).await {
-        Ok(acc) => {
-            let msg = match target_email {
-                Some(exp) if acc.email.eq_ignore_ascii_case(&exp) => {
-                    format!("已重新授权 Gemini 账号：{}，令牌与配额已更新。", acc.email)
-                }
-                Some(exp) => format!(
-                    "已完成授权「{}」（与原目标账号「{}」不同，已按实际授权邮箱保存/更新）。",
-                    acc.email, exp
-                ),
-                None => format!("已成功添加 Gemini 账号：{}", acc.email),
-            };
-            ok(
-                msg,
-                GeminiSnapshotPayload {
-                    snapshot: build_gemini_snapshot(),
-                },
-            )
-        }
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.oauth_wait",
+        json!({
+            "loginId": login_id,
+            "targetAccountId": target_account_id,
+        }),
+        Duration::from_secs(310),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
 }
 
-pub async fn submit_gemini_manual_callback(
+pub async fn submit_standard_plugin_manual_callback(
+    plugin_id: String,
     raw_input: String,
     target_account_id: Option<String>,
-) -> CommandResult<GeminiSnapshotPayload> {
-    let target_email = target_account_id.as_deref().and_then(|id| {
-        load_gemini_state()
-            .accounts
-            .into_iter()
-            .find(|a| a.id == id)
-            .map(|a| a.email)
-    });
-    match accounts::complete_gemini_oauth_manual(&raw_input, target_account_id.as_deref()).await {
-        Ok(acc) => {
-            let msg = match target_email {
-                Some(exp) if acc.email.eq_ignore_ascii_case(&exp) => {
-                    format!("已重新授权 Gemini 账号：{}，令牌与配额已更新。", acc.email)
-                }
-                Some(exp) => format!(
-                    "已完成授权「{}」（与原目标账号「{}」不同，已按实际授权邮箱保存/更新）。",
-                    acc.email, exp
-                ),
-                None => format!("已验证回调并添加 Gemini 账号：{}", acc.email),
-            };
-            ok(
-                msg,
-                GeminiSnapshotPayload {
-                    snapshot: build_gemini_snapshot(),
-                },
-            )
-        }
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub fn cancel_gemini_oauth() {
-    accounts::cancel_gemini_oauth();
-}
-
-pub async fn import_gemini_accounts_text(raw_text: String) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::import_gemini_tokens_payload(&raw_text).await {
-        Ok(list) => ok(
-            format!("已成功导入 {} 个 Gemini 账号。", list.len()),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub fn export_gemini_accounts(account_ids: Option<Vec<String>>) -> CommandResult<GeminiExportPayload> {
-    match accounts::export_gemini_accounts_json(account_ids.as_deref()) {
-        Ok((json, count)) => ok(
-            format!("已导出 {count} 个 Gemini 账号 JSON。"),
-            GeminiExportPayload { json, count },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiExportPayload {
-                json: String::new(),
-                count: 0,
-            },
-        ),
-    }
-}
-
-pub fn export_gemini_accounts_file(
-    account_ids: Option<Vec<String>>,
-    target_path: &Path,
-) -> CommandResult<GeminiExportPayload> {
-    match accounts::export_gemini_accounts_to_file(account_ids.as_deref(), target_path) {
-        Ok(count) => ok(
-            format!("已导出 {count} 个 Gemini 账号至 {}。", target_path.display()),
-            GeminiExportPayload {
-                json: String::new(),
-                count,
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiExportPayload {
-                json: String::new(),
-                count: 0,
-            },
-        ),
-    }
-}
-
-pub async fn switch_gemini_account(
-    account_id: String,
-    restart_app: bool,
-) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::switch_gemini_account(&account_id, restart_app).await {
-        Ok(outcome) => {
-            let msg = if outcome.restarted_app {
-                format!(
-                    "已切换 Gemini.app 登录账号至「{}」并按隔离代理完成重启。",
-                    outcome.account.email
-                )
-            } else {
-                format!(
-                    "已将「{}」设为当前默认 Gemini 账号（下次从 Swivox 启动/重启 Gemini.app 时生效）。",
-                    outcome.account.email
-                )
-            };
-            ok(
-                msg,
-                GeminiSnapshotPayload {
-                    snapshot: build_gemini_snapshot(),
-                },
-            )
-        }
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub async fn refresh_gemini_account_quota(
-    account_id: String,
-) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::refresh_gemini_account_quota(&account_id).await {
-        Ok(_) => ok(
-            "已刷新 Gemini 独立实时额度。",
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub async fn refresh_all_gemini_quotas() -> CommandResult<GeminiSnapshotPayload> {
-    let results = accounts::refresh_all_gemini_quotas().await;
-    let ok_cnt = results.iter().filter(|(_, r)| r.is_ok()).count();
-    let fail_cnt = results.len().saturating_sub(ok_cnt);
-    let first_err = results.iter().find_map(|(_, r)| r.as_ref().err().cloned());
-    if ok_cnt == 0
-        && let Some(err) = first_err
-    {
-        return failed(
-            err,
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        );
-    }
-    let msg = match first_err {
-        None => format!("已刷新全部 {ok_cnt} 个 Gemini 账号独立额度。"),
-        Some(err) => format!("Gemini 独立额度刷新完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个（{err}）。"),
-    };
-    ok(
-        msg,
-        GeminiSnapshotPayload {
-            snapshot: build_gemini_snapshot(),
-        },
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.oauth_manual",
+        json!({
+            "rawInput": raw_input,
+            "targetAccountId": target_account_id,
+        }),
+        Duration::from_secs(30),
     )
+    .await;
+    apply_action_result(&plugin_id, res).await
 }
 
-pub fn update_gemini_account_meta(
-    input: GeminiAccountEditInput,
-) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::update_gemini_account(input) {
-        Ok(_) => ok(
-            "已保存 Gemini 账号设置。",
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
+pub async fn cancel_standard_plugin_oauth(plugin_id: String) {
+    let _: anyhow::Result<serde_json::Value> = call_plugin_rpc(
+        &plugin_id,
+        "accounts.oauth_cancel",
+        json!({}),
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+pub async fn import_standard_plugin_local_accounts(
+    plugin_id: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.import_local",
+        json!({}),
+        Duration::from_secs(30),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn import_standard_plugin_tokens_text(
+    plugin_id: String,
+    raw_text: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.import_tokens",
+        json!({ "rawText": raw_text }),
+        Duration::from_secs(45),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn export_standard_plugin_accounts(
+    plugin_id: String,
+    account_ids: Option<Vec<String>>,
+    target_path: Option<&Path>,
+) -> CommandResult<StandardExportPayload> {
+    let fp = target_path.map(|p| p.display().to_string());
+    let res: anyhow::Result<StandardExportResult> = call_plugin_rpc(
+        &plugin_id,
+        "accounts.export",
+        json!({
+            "accountIds": account_ids,
+            "filePath": fp,
+        }),
+        Duration::from_secs(15),
+    )
+    .await;
+    match res {
+        Ok(out) => {
+            let msg = match target_path {
+                Some(p) => format!("已导出 {} 个账号至 {}。", out.count, p.display()),
+                None => format!("已导出 {} 个账号 JSON。", out.count),
+            };
+            ok(
+                msg,
+                StandardExportPayload {
+                    json: out.json,
+                    count: out.count,
+                },
+            )
+        }
         Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
+            format!("{err:#}"),
+            StandardExportPayload {
+                json: String::new(),
+                count: 0,
             },
         ),
     }
 }
 
-pub fn delete_gemini_account(account_id: String) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::delete_gemini_account(&account_id) {
-        Ok(()) => ok(
-            "已删除 Gemini 账号。",
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
+pub async fn switch_standard_plugin_account(
+    plugin_id: String,
+    account_id: String,
+    mode: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.switch",
+        json!({
+            "accountId": account_id,
+            "mode": mode,
+        }),
+        Duration::from_secs(45),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
 }
 
-pub fn save_gemini_enhance_settings(
-    custom_app_path: String,
+pub async fn refresh_standard_plugin_account_quota(
+    plugin_id: String,
+    account_id: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.refresh_quota",
+        json!({ "accountId": account_id }),
+        Duration::from_secs(30),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn refresh_all_standard_plugin_quotas(
+    plugin_id: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.refresh_all_quotas",
+        json!({}),
+        Duration::from_secs(60),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn update_standard_plugin_account(
+    plugin_id: String,
+    account_id: String,
+    label: String,
+    proxy_mode: String,
+    egress_proxy_url: String,
+    disabled: bool,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.update",
+        json!({
+            "accountId": account_id,
+            "label": label,
+            "proxyMode": proxy_mode,
+            "egressProxyUrl": egress_proxy_url,
+            "disabled": disabled,
+        }),
+        Duration::from_secs(15),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn delete_standard_plugin_account(
+    plugin_id: String,
+    account_id: String,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "accounts.delete",
+        json!({ "accountId": account_id }),
+        Duration::from_secs(15),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn save_standard_plugin_enhance_settings(
+    plugin_id: String,
     launch_proxy_mode: String,
     launch_proxy_url: String,
-) -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::update_gemini_launch_settings(
-        custom_app_path,
-        launch_proxy_mode,
-        launch_proxy_url,
-    ) {
-        Ok(_) => ok(
-            "已保存 Gemini.app 启动路径与免 TUN 隔离代理设置。",
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
+    custom_paths_by_target: BTreeMap<String, String>,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "enhance.save_settings",
+        json!({
+            "launchProxyMode": launch_proxy_mode,
+            "launchProxyUrl": launch_proxy_url,
+            "customPathsByTarget": custom_paths_by_target,
+        }),
+        Duration::from_secs(15),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+pub async fn invoke_standard_plugin_custom_action(
+    plugin_id: String,
+    action_id: String,
+    account_id: Option<String>,
+) -> CommandResult<StandardPluginSnapshotPayload> {
+    let res = call_plugin_rpc(
+        &plugin_id,
+        "custom.invoke",
+        json!({
+            "actionId": action_id,
+            "accountId": account_id,
+        }),
+        Duration::from_secs(45),
+    )
+    .await;
+    apply_action_result(&plugin_id, res).await
+}
+
+// ==================== 标准插件 MCP 命令 ====================
+
+pub async fn load_standard_plugin_mcp(plugin_id: String) -> CommandResult<StandardMcpPayload> {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.snapshot",
+        json!({}),
+        Duration::from_secs(10),
+    )
+    .await
+    {
+        Ok(snap) => ok("已加载 MCP 配置。", StandardMcpPayload { mcp: Some(snap) }),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
 
-pub async fn launch_gemini_client(restart_if_running: bool) -> CommandResult<GeminiLaunchPayload> {
-    match accounts::launch_active_gemini_client(restart_if_running).await {
-        Ok(outcome) => {
-            let proxy_desc = outcome.proxy_applied.as_deref().unwrap_or("system (direct)");
-            let acc_suffix = if outcome.account_injected {
-                "，已注入当前激活账号登录态"
-            } else {
-                ""
-            };
-            let msg = if outcome.restarted {
-                format!("已重启 Gemini.app（代理：{proxy_desc}{acc_suffix}）。")
-            } else {
-                format!("已启动 Gemini.app（代理：{proxy_desc}{acc_suffix}）。")
-            };
-            ok(
-                msg,
-                GeminiLaunchPayload {
-                    outcome: Some(outcome),
-                    snapshot: build_gemini_snapshot(),
-                },
-            )
-        }
-        Err(err) => failed(
-            err.to_string(),
-            GeminiLaunchPayload {
-                outcome: None,
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub async fn stop_gemini_client() -> CommandResult<GeminiSnapshotPayload> {
-    let custom_path = load_gemini_state().custom_app_path;
-    let res =
-        tokio::task::spawn_blocking(move || process::stop_gemini_app(Some(&custom_path))).await;
-    match res {
-        Ok(Ok(cnt)) => {
-            let msg = if cnt > 0 {
-                "已停止 Gemini.app 及内置 Code Mode 进程。".to_string()
-            } else {
-                "Gemini.app 当前未运行。".to_string()
-            };
-            ok(
-                msg,
-                GeminiSnapshotPayload {
-                    snapshot: build_gemini_snapshot(),
-                },
-            )
-        }
-        Ok(Err(err)) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-// ==================== Gemini MCP 命令 ====================
-
-pub fn load_gemini_mcp() -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
-    match mcp::load_gemini_mcp_snapshot(Some(&custom)) {
-        Ok(snap) => ok("已加载 Gemini MCP 配置。", GeminiMcpPayload { mcp: Some(snap) }),
-        Err(err) => failed(err.to_string(), GeminiMcpPayload { mcp: None }),
-    }
-}
-
-pub fn upsert_gemini_mcp(entry: GeminiMcpServerEntry) -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
+pub async fn upsert_standard_plugin_mcp(
+    plugin_id: String,
+    entry: StandardMcpServerEntry,
+) -> CommandResult<StandardMcpPayload> {
     let id = entry.id.clone();
-    match mcp::upsert_gemini_mcp_server(entry, Some(&custom)) {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.upsert",
+        json!({ "server": entry }),
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok(snap) => ok(
-            format!("已保存 Gemini MCP Server：{id}"),
-            GeminiMcpPayload { mcp: Some(snap) },
+            format!("已保存 MCP Server：{id}"),
+            StandardMcpPayload { mcp: Some(snap) },
         ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiMcpPayload {
-                mcp: mcp::load_gemini_mcp_snapshot(Some(&custom)).ok(),
-            },
-        ),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
 
-pub fn toggle_gemini_mcp(server_id: String, enabled: bool) -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
-    match mcp::set_gemini_mcp_server_enabled(&server_id, enabled, Some(&custom)) {
+pub async fn toggle_standard_plugin_mcp(
+    plugin_id: String,
+    server_id: String,
+    enabled: bool,
+) -> CommandResult<StandardMcpPayload> {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.toggle",
+        json!({ "id": server_id, "enabled": enabled }),
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok(snap) => ok(
             if enabled {
                 format!("已启用 MCP Server：{server_id}")
             } else {
                 format!("已停用 MCP Server：{server_id}")
             },
-            GeminiMcpPayload { mcp: Some(snap) },
+            StandardMcpPayload { mcp: Some(snap) },
         ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiMcpPayload {
-                mcp: mcp::load_gemini_mcp_snapshot(Some(&custom)).ok(),
-            },
-        ),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
 
-pub fn delete_gemini_mcp(server_id: String) -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
-    match mcp::delete_gemini_mcp_server(&server_id, Some(&custom)) {
+pub async fn delete_standard_plugin_mcp(
+    plugin_id: String,
+    server_id: String,
+) -> CommandResult<StandardMcpPayload> {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.delete",
+        json!({ "id": server_id }),
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok(snap) => ok(
             format!("已删除 MCP Server：{server_id}"),
-            GeminiMcpPayload { mcp: Some(snap) },
+            StandardMcpPayload { mcp: Some(snap) },
         ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiMcpPayload {
-                mcp: mcp::load_gemini_mcp_snapshot(Some(&custom)).ok(),
-            },
-        ),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
 
-pub fn install_gemini_bundled_mcp(preset_id: String) -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
-    match mcp::install_bundled_mcp_preset(&preset_id, Some(&custom)) {
+pub async fn install_standard_plugin_mcp_preset(
+    plugin_id: String,
+    preset_id: String,
+) -> CommandResult<StandardMcpPayload> {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.install_preset",
+        json!({ "presetId": preset_id }),
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok(snap) => ok(
-            format!("已一键挂载 Gemini.app 内置 MCP Server：{preset_id}"),
-            GeminiMcpPayload { mcp: Some(snap) },
+            format!("已一键挂载内置 MCP Server：{preset_id}"),
+            StandardMcpPayload { mcp: Some(snap) },
         ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiMcpPayload {
-                mcp: mcp::load_gemini_mcp_snapshot(Some(&custom)).ok(),
-            },
-        ),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
 
-pub fn import_gemini_mcp(raw_json: String) -> CommandResult<GeminiMcpPayload> {
-    let custom = load_gemini_state().custom_app_path;
-    match mcp::import_gemini_mcp_json(&raw_json, Some(&custom)) {
+pub async fn import_standard_plugin_mcp_json(
+    plugin_id: String,
+    raw_json: String,
+) -> CommandResult<StandardMcpPayload> {
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.import_json",
+        json!({ "rawJson": raw_json }),
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Ok(snap) => ok(
-            "已批量导入 Gemini MCP Server JSON 配置。",
-            GeminiMcpPayload { mcp: Some(snap) },
+            "已批量导入 MCP Server JSON 配置。",
+            StandardMcpPayload { mcp: Some(snap) },
         ),
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
+    }
+}
+
+// ==================== 标准插件 Skills 命令 ====================
+
+pub async fn load_standard_plugin_skills(
+    plugin_id: String,
+    force_remote: bool,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.snapshot",
+        json!({ "forceRemote": force_remote }),
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(skills) => ok("已加载 Skills 清单。", StandardSkillsPayload { skills }),
         Err(err) => failed(
-            err.to_string(),
-            GeminiMcpPayload {
-                mcp: mcp::load_gemini_mcp_snapshot(Some(&custom)).ok(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-// ==================== Gemini Skills 命令 ====================
-
-pub async fn load_gemini_skills(force_remote: bool) -> CommandResult<GeminiSkillsPayload> {
-    let snap = skills::refresh_gemini_skills_snapshot(force_remote).await;
-    ok("已加载 Gemini Skills 清单。", GeminiSkillsPayload { skills: snap })
-}
-
-pub async fn install_gemini_skill(
+pub async fn install_standard_plugin_skill(
+    plugin_id: String,
     id: String,
     repo_key: String,
     repo_path: String,
-) -> CommandResult<GeminiSkillsPayload> {
-    match skills::install_gemini_skill(&id, &repo_key, &repo_path).await {
-        Ok(snap) => ok(
-            format!("已安装并启用 Gemini Skill：{id}"),
-            GeminiSkillsPayload { skills: snap },
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.install",
+        json!({
+            "id": id,
+            "repoKey": repo_key,
+            "repoPath": repo_path,
+        }),
+        Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(skills) => ok(
+            format!("已安装并启用 Skill：{id}"),
+            StandardSkillsPayload { skills },
         ),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-pub fn toggle_gemini_skill(id: String, enabled: bool) -> CommandResult<GeminiSkillsPayload> {
-    match skills::set_gemini_skill_enabled(&id, enabled) {
-        Ok(snap) => ok(
+pub async fn toggle_standard_plugin_skill(
+    plugin_id: String,
+    id: String,
+    enabled: bool,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.toggle",
+        json!({ "id": id, "enabled": enabled }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok(
             if enabled {
-                format!("已在 ~/.gemini/config/skills 中启用：{id}")
+                format!("已启用 Skill：{id}")
             } else {
-                format!("已在 ~/.gemini/config/skills 中停用：{id}")
+                format!("已停用 Skill：{id}")
             },
-            GeminiSkillsPayload { skills: snap },
+            StandardSkillsPayload { skills },
         ),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
-            },
-        ),
-    }
-}
-
-pub fn uninstall_gemini_skill(id: String) -> CommandResult<GeminiSkillsPayload> {
-    match skills::uninstall_gemini_skill(&id) {
-        Ok(snap) => ok(
-            format!("已卸载 Gemini Skill 并归档至备份目录：{id}"),
-            GeminiSkillsPayload { skills: snap },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-pub fn restore_gemini_skill_backup(backup_id: String) -> CommandResult<GeminiSkillsPayload> {
-    match skills::restore_gemini_skill_backup(&backup_id) {
-        Ok(snap) => ok(
-            "已从备份恢复 Gemini Skill。",
-            GeminiSkillsPayload { skills: snap },
+pub async fn uninstall_standard_plugin_skill(
+    plugin_id: String,
+    id: String,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.uninstall",
+        json!({ "id": id }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok(
+            format!("已卸载 Skill 并归档至备份目录：{id}"),
+            StandardSkillsPayload { skills },
         ),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-pub fn delete_gemini_skill_backup(backup_id: String) -> CommandResult<GeminiSkillsPayload> {
-    match skills::delete_gemini_skill_backup(&backup_id) {
-        Ok(snap) => ok(
-            "已删除 Gemini Skill 备份。",
-            GeminiSkillsPayload { skills: snap },
-        ),
+pub async fn restore_standard_plugin_skill_backup(
+    plugin_id: String,
+    backup_id: String,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.restore_backup",
+        json!({ "backupId": backup_id }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok("已从备份恢复 Skill。", StandardSkillsPayload { skills }),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-pub fn upsert_gemini_skill_repo(repo: SkillRepo) -> CommandResult<GeminiSkillsPayload> {
-    match skills::upsert_gemini_skill_repo(repo) {
-        Ok(snap) => ok(
-            "已保存 Gemini Skill 仓库源。",
-            GeminiSkillsPayload { skills: snap },
-        ),
+pub async fn delete_standard_plugin_skill_backup(
+    plugin_id: String,
+    backup_id: String,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.delete_backup",
+        json!({ "backupId": backup_id }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok("已删除 Skill 备份。", StandardSkillsPayload { skills }),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }
 }
 
-pub fn delete_gemini_skill_repo(repo_key: String) -> CommandResult<GeminiSkillsPayload> {
-    match skills::delete_gemini_skill_repo(&repo_key) {
-        Ok(snap) => ok(
-            "已移除 Gemini Skill 仓库源。",
-            GeminiSkillsPayload { skills: snap },
-        ),
+pub async fn upsert_standard_plugin_skill_repo(
+    plugin_id: String,
+    repo: StandardSkillRepoEntry,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.upsert_repo",
+        json!({ "repo": repo }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok("已保存 Skill 仓库源。", StandardSkillsPayload { skills }),
         Err(err) => failed(
-            err.to_string(),
-            GeminiSkillsPayload {
-                skills: skills::load_local_gemini_skills_snapshot(),
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
+            },
+        ),
+    }
+}
+
+pub async fn delete_standard_plugin_skill_repo(
+    plugin_id: String,
+    repo_key: String,
+) -> CommandResult<StandardSkillsPayload> {
+    match call_plugin_rpc::<StandardSkillsSnapshot>(
+        &plugin_id,
+        "skills.delete_repo",
+        json!({ "repoKey": repo_key }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(skills) => ok("已移除 Skill 仓库源。", StandardSkillsPayload { skills }),
+        Err(err) => failed(
+            format!("{err:#}"),
+            StandardSkillsPayload {
+                skills: StandardSkillsSnapshot::default(),
             },
         ),
     }

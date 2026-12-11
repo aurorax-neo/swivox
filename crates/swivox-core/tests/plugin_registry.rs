@@ -139,12 +139,34 @@ fn rejects_zip_with_path_traversal_or_sha256_mismatch_or_invalid_manifest() {
     ]);
     assert!(install_plugin_from_zip_bytes(&bad_api_zip, None, "local").is_err());
 
-    // 4. Exact SHA-256 match succeeds
+    // 3b. minHostVersion > current host version must be rejected before touching installed/
+    let newer_host_manifest = br#"{
+        "apiVersion": 1,
+        "id": "demo-newer-host",
+        "name": "NewerHost",
+        "vendor": "Test",
+        "version": "1.0.0",
+        "minHostVersion": "99.0.0",
+        "entrypoint": { "any": "bin/run.sh" }
+    }"#;
+    let newer_host_zip = build_zip_bytes(&[
+        ("plugin.json", newer_host_manifest),
+        ("bin/run.sh", b"#!/bin/sh\n"),
+    ]);
+    assert!(install_plugin_from_zip_bytes(&newer_host_zip, None, "local").is_err());
+    assert!(!state_dir.join("plugins/installed/demo-newer-host").exists());
+
+    // 4. Exact SHA-256 match succeeds (and non-official source is never marked official)
     let real_sha = format!("{:x}", Sha256::digest(&clean_zip));
     let installed =
         install_plugin_from_zip_bytes(&clean_zip, Some(&real_sha), "remote").expect("valid zip");
     assert_eq!(installed.id, "demo-safe");
     assert!(is_plugin_installed("demo-safe"));
+    let cat_item = inspect_plugin_catalog()
+        .into_iter()
+        .find(|i| i.id == "demo-safe")
+        .expect("demo-safe in catalog");
+    assert!(!cat_item.official, "non-official install source must not be marked official");
 }
 
 #[test]

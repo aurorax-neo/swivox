@@ -243,6 +243,25 @@ pub fn enabled_plugin_ids() -> Vec<String> {
         .collect()
 }
 
+pub fn find_installed_manifest_by_lamplighter_id(
+    client_or_plugin_id: &str,
+) -> Option<PluginPackageManifest> {
+    let needle = client_or_plugin_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(direct) = installed_plugin_manifest(needle) {
+        return Some(direct);
+    }
+    all_installed_plugin_manifests().into_iter().find(|m| {
+        m.id.eq_ignore_ascii_case(needle)
+            || m.features
+                .lamplighter
+                .as_ref()
+                .is_some_and(|l| l.client_id.trim().eq_ignore_ascii_case(needle))
+    })
+}
+
 /// 检测本机是否存在该插件的存量账号或用户数据（供升级用户或卸载保留数据后提示「安装后自动恢复」）。
 pub fn has_legacy_or_saved_plugin_data(plugin_id: &str) -> bool {
     let id = sanitize_plugin_id(plugin_id);
@@ -437,34 +456,65 @@ pub struct PluginCatalogItem {
 
 fn load_installed_icon_svg(manifest: &PluginPackageManifest) -> Option<String> {
     let rel = manifest.icon.as_deref().unwrap_or("icon.svg").trim();
-    if rel.is_empty() || rel.contains("..") {
+    let p = std::path::Path::new(rel);
+    if rel.is_empty()
+        || rel.contains('\\')
+        || p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
         return None;
     }
-    let icon_path = crate::paths::default_plugin_installed_dir(&manifest.id).join(rel);
-    std::fs::read_to_string(icon_path)
+    let inst_dir = crate::paths::default_plugin_installed_dir(&manifest.id);
+    let icon_path = inst_dir.join(p);
+    let canon_root = inst_dir.canonicalize().ok()?;
+    let canon_icon = icon_path.canonicalize().ok()?;
+    if !canon_icon.starts_with(&canon_root) {
+        return None;
+    }
+    std::fs::read_to_string(canon_icon)
         .ok()
         .filter(|s| s.contains("<svg"))
 }
 
-fn legacy_placeholder_meta(id: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+fn legacy_placeholder_meta(
+    id: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str, Vec<String>)> {
     match id {
         "codex" => Some((
             "Codex",
             "OpenAI",
             "OpenAI Codex / ChatGPT Desktop 多官方账号、第三方 API 供应商切换、每模型窗口与多开插件。",
             "OpenAI Codex / ChatGPT Desktop multi-account OAuth, relay switching & multi-instance plugin.",
+            vec![
+                "macOS".to_string(),
+                "Windows".to_string(),
+                "Linux".to_string(),
+            ],
         )),
         "antigravity" => Some((
             "Antigravity",
             "Google DeepMind",
             "Google Antigravity 桌面版与 IDE 多账号 OAuth、5h/7d 配额、热切号与设备指纹隔离插件。",
             "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota & hot-switch plugin.",
+            vec![
+                "macOS".to_string(),
+                "Windows".to_string(),
+                "Linux".to_string(),
+            ],
         )),
         "gemini" => Some((
             "Gemini",
             "Google",
             "Google /Applications/Gemini.app 原生多账号 OAuth、独立 5h/7d 额度、原生切号、MCP 与 Skills 插件。",
             "Google /Applications/Gemini.app native multi-account OAuth, independent 5h/7d quota & MCP/Skills plugin.",
+            vec!["macOS".to_string()],
         )),
         _ => None,
     }
@@ -513,14 +563,13 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 .filter(|rv| compare_semver_newer(&manifest.version, rv))
                 .map(ToString::to_string);
             let pkg_asset = rem_opt.and_then(|r| r.entry.resolve_package(platform));
-            let official = rem_opt
-                .map(|r| r.official_source || r.entry.official)
-                .unwrap_or_else(|| {
-                    rec_opt
-                        .and_then(|r| r.source.as_deref())
-                        .is_some_and(|s| s == "official")
-                        || KNOWN_OFFICIAL_PLUGIN_IDS.contains(&id.as_str())
-                });
+            // 仅依据受信任安装来源与官方源标记判定 official，禁止信任第三方 index.json 自声明的 entry.official
+            let official = match rec_opt.and_then(|r| r.source.as_deref()) {
+                Some(src) => src == "official",
+                None => rem_opt
+                    .map(|r| r.official_source)
+                    .unwrap_or_else(|| KNOWN_OFFICIAL_PLUGIN_IDS.contains(&id.as_str())),
+            };
             let source_label = rec_opt
                 .and_then(|r| r.source.clone())
                 .or_else(|| rem_opt.map(|r| r.source_name.clone()))
@@ -563,7 +612,7 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 version: rem.entry.version.clone(),
                 remote_version: Some(rem.entry.version.clone()),
                 update_available: None,
-                official: rem.official_source || rem.entry.official,
+                official: rem.official_source,
                 source_label: rem.source_name.clone(),
                 state: PluginLifecycleState::NotInstalled,
                 has_legacy_data,
@@ -585,7 +634,9 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 host_client: HostClientDetection::default(),
                 runtime: PluginRuntimeSummary::default(),
             });
-        } else if let Some((name, vendor, sum_zh, sum_en)) = legacy_placeholder_meta(&id) {
+        } else if let Some((name, vendor, sum_zh, sum_en, platforms)) =
+            legacy_placeholder_meta(&id)
+        {
             out.push(PluginCatalogItem {
                 id: id.clone(),
                 name: name.to_string(),
@@ -608,7 +659,7 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
                 summary_en: sum_en.to_string(),
                 capabilities_zh: Vec::new(),
                 capabilities_en: Vec::new(),
-                supported_platforms: vec!["macOS".to_string()],
+                supported_platforms: platforms,
                 icon_svg: None,
                 manifest: None,
                 installed_at: None,

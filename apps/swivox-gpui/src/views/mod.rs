@@ -33,6 +33,42 @@ use gpui_kit::*;
 use crate::routes::{StatusTone, status_label, status_tone};
 use crate::widgets::{AppBadge, AppButton};
 
+const CHATGPT_SEED_SVG: &[u8] = include_bytes!("../../assets/chatgpt.svg");
+const ANTIGRAVITY_SEED_SVG: &[u8] = include_bytes!("../../assets/antigravity.svg");
+const GEMINI_SEED_SVG: &[u8] = include_bytes!("../../assets/gemini.svg");
+
+/// 渲染插件品牌或自定义 `icon.svg` 矢量图标：
+/// - 若已安装插件包内提供了 `icon.svg`（含第三方插件），按内容哈希去重驻留一次并直接走原生 SVG 渲染；
+/// - 未安装的远程目录种子卡片回退至品牌图标，第三方无图标插件回退至 `IconName::Bot`。
+pub fn plugin_svg_icon(plugin_id: &str, custom_svg: Option<&str>) -> Icon {
+    if let Some(svg_raw) = custom_svg
+        .map(str::trim)
+        .filter(|s| s.starts_with("<svg") && s.len() <= 64 * 1024)
+    {
+        static INTERNED_SVGS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, &'static [u8]>>,
+        > = std::sync::OnceLock::new();
+        let cache = INTERNED_SVGS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(bytes) = guard.get(svg_raw).copied() {
+                return Icon::default().data(bytes);
+            }
+            if guard.len() < 128 {
+                let leaked: &'static [u8] = Box::leak(svg_raw.as_bytes().to_vec().into_boxed_slice());
+                guard.insert(svg_raw.to_string(), leaked);
+                return Icon::default().data(leaked);
+            }
+        }
+    }
+    match plugin_id {
+        "codex" => Icon::default().data(CHATGPT_SEED_SVG),
+        "antigravity" => Icon::default().data(ANTIGRAVITY_SEED_SVG),
+        "gemini" => Icon::default().data(GEMINI_SEED_SVG),
+        _ => Icon::new(IconName::Bot),
+    }
+}
+
 /// 对可能包含超长无空格 URL / JSON / Base64 / 错误堆栈的提示文本进行长度收敛与零宽软断行注入，
 /// 防止 GPUI 单词不折行机制将连续 ASCII 串撑出弹窗或 Toast 卡片边界。
 pub fn soft_wrap_long_text(raw: &str, max_chars: usize) -> String {

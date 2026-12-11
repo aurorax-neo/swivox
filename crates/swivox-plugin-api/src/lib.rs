@@ -251,15 +251,44 @@ impl PluginPackageManifest {
         if self.name.trim().is_empty() || self.version.trim().is_empty() {
             bail!("插件清单 `name` 与 `version` 不能为空");
         }
+        if self.ui_mode == PluginUiMode::CodexNative && self.id != "codex" {
+            bail!("仅官方 `codex` 插件允许声明 `uiMode = \"codex_native\"`");
+        }
+        if let Some(ref icon_rel) = self.icon {
+            let trimmed = icon_rel.trim();
+            let p = Path::new(trimmed);
+            if trimmed.is_empty()
+                || trimmed.contains('\\')
+                || p.is_absolute()
+                || p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                bail!("插件图标路径 `{icon_rel}` 非法（必须为包内相对路径）");
+            }
+        }
         if self.entrypoint.is_empty() {
             bail!("插件清单 `entrypoint` 不能为空");
         }
         for rel in self.entrypoint.values() {
-            let p = Path::new(rel);
-            if rel.trim().is_empty()
+            let trimmed = rel.trim();
+            let p = Path::new(trimmed);
+            if trimmed.is_empty()
+                || trimmed.contains('\\')
                 || p.is_absolute()
-                || p.components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
             {
                 bail!("插件入口路径 `{rel}` 非法（必须为包内相对路径）");
             }
@@ -273,6 +302,30 @@ impl PluginPackageManifest {
             .or_else(|| self.entrypoint.get("any"))
             .map(String::as_str)
     }
+}
+
+/// 判断插件声明的 `supportedPlatforms`（如 `["macOS", "Windows"]` 或 `["macos-arm64"]`）是否覆盖当前平台目标。
+pub fn platform_list_supports_target(platforms: &[String], target: &str) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let os_family = if target.starts_with("macos-") {
+        "macos"
+    } else if target.starts_with("windows-") {
+        "windows"
+    } else if target.starts_with("linux-") {
+        "linux"
+    } else {
+        target
+    };
+    platforms.iter().any(|raw| {
+        let p = raw.trim().to_ascii_lowercase();
+        p == "any"
+            || p == target.to_ascii_lowercase()
+            || p == os_family
+            || (os_family == "macos" && (p == "mac" || p == "darwin" || p == "osx"))
+            || (os_family == "windows" && p == "win")
+    })
 }
 
 /// 远程仓库索引（`plugins/index.json`）中的单平台下载包描述。
@@ -944,6 +997,40 @@ mod tests {
         )
         .unwrap();
         assert!(bad_id.validate().is_err());
+
+        // 第三方插件不得伪造 codex_native UI 模式，也不得使用绝对/越界图标路径
+        let spoof_codex: PluginPackageManifest = serde_json::from_str(r#"{
+            "apiVersion": 1,
+            "id": "third-party-demo",
+            "name": "Demo",
+            "vendor": "Community",
+            "version": "0.1.0",
+            "uiMode": "codex_native",
+            "entrypoint": { "any": "bin/run.py" }
+        }"#)
+        .unwrap();
+        assert!(spoof_codex.validate().is_err());
+
+        let traversal_icon: PluginPackageManifest = serde_json::from_str(r#"{
+            "apiVersion": 1,
+            "id": "third-party-demo",
+            "name": "Demo",
+            "vendor": "Community",
+            "version": "0.1.0",
+            "icon": "../outside.svg",
+            "entrypoint": { "any": "bin/run.py" }
+        }"#)
+        .unwrap();
+        assert!(traversal_icon.validate().is_err());
+
+        assert!(platform_list_supports_target(
+            &["macOS".to_string(), "Windows".to_string()],
+            "macos-arm64"
+        ));
+        assert!(!platform_list_supports_target(
+            &["macOS".to_string()],
+            "windows-x64"
+        ));
     }
 
     #[tokio::test]

@@ -262,7 +262,7 @@ async fn fetch_single_catalog_source(src: &PluginSourceConfig) -> anyhow::Result
     if src.official
         && std::env::var(PLUGIN_INDEX_ENV_OVERRIDE).is_err()
         && let Some(dev_idx) = discover_local_dev_index_path()
-        && dev_idx.to_string_lossy().contains("dist/plugins/index.json")
+        && dev_idx.ends_with(Path::new("dist/plugins/index.json"))
         && let Ok(raw) = std::fs::read_to_string(&dev_idx)
         && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&raw)
     {
@@ -526,15 +526,29 @@ fn locate_package_root(stage_dir: &Path) -> anyhow::Result<PathBuf> {
     bail!("插件包内未找到有效的 `plugin.json` 清单文件")
 }
 
-fn finalize_staged_plugin_dir(
-    package_root: &Path,
-    source_label: &str,
-) -> anyhow::Result<PluginPackageManifest> {
+const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn validate_min_host_version(
+    plugin_name: &str,
+    min_host_version: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(min_ver) = min_host_version.map(str::trim).filter(|s| !s.is_empty())
+        && compare_semver_newer(HOST_VERSION, min_ver)
+    {
+        bail!(
+            "插件 `{plugin_name}` 要求宿主 Swivox 版本 >= v{min_ver}（当前版本 v{HOST_VERSION}），请先升级 Swivox"
+        );
+    }
+    Ok(())
+}
+
+fn validate_staged_plugin_dir(package_root: &Path) -> anyhow::Result<PluginPackageManifest> {
     let manifest_raw = std::fs::read_to_string(package_root.join("plugin.json"))
         .context("读取插件包内 `plugin.json` 失败")?;
     let manifest: PluginPackageManifest =
         serde_json::from_str(&manifest_raw).context("解析插件包内 `plugin.json` 失败")?;
     manifest.validate()?;
+    validate_min_host_version(&manifest.name, manifest.min_host_version.as_deref())?;
 
     let target = current_platform_target();
     let entry_rel = manifest.resolve_entrypoint(target).with_context(|| {
@@ -545,9 +559,7 @@ fn finalize_staged_plugin_dir(
     })?;
     let entry_path = package_root.join(entry_rel);
     if !entry_path.is_file() {
-        bail!(
-            "插件包内缺失声明的入口可执行文件: `{entry_rel}`"
-        );
+        bail!("插件包内缺失声明的入口可执行文件: `{entry_rel}`");
     }
 
     #[cfg(unix)]
@@ -558,15 +570,22 @@ fn finalize_staged_plugin_dir(
         std::fs::set_permissions(&entry_path, perms)?;
     }
 
+    Ok(manifest)
+}
+
+fn commit_staged_plugin_dir(
+    package_root: &Path,
+    manifest: &PluginPackageManifest,
+    source_label: &str,
+) -> anyhow::Result<()> {
     let installed_root = crate::paths::default_plugins_installed_dir();
     std::fs::create_dir_all(&installed_root)?;
     let dest_dir = crate::paths::default_plugin_installed_dir(&manifest.id);
     if dest_dir.exists() {
         remove_managed_subdir_safely(&installed_root, &dest_dir)?;
     }
-    std::fs::rename(package_root, &dest_dir).or_else(|_| {
-        copy_dir_recursive_no_symlinks(package_root, &dest_dir)
-    })?;
+    std::fs::rename(package_root, &dest_dir)
+        .or_else(|_| copy_dir_recursive_no_symlinks(package_root, &dest_dir))?;
 
     let data_dir = crate::paths::default_plugin_data_dir(&manifest.id);
     std::fs::create_dir_all(&data_dir)?;
@@ -577,6 +596,30 @@ fn finalize_staged_plugin_dir(
         source_label,
         PluginLifecycleState::Enabled,
     )?;
+    Ok(())
+}
+
+fn stop_plugin_worker_sync(plugin_id: &str) {
+    let id = plugin_id.to_string();
+    let _ = std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(crate::plugin_runner::stop_plugin_worker(&id));
+        }
+    })
+    .join();
+}
+
+fn finalize_staged_plugin_dir(
+    package_root: &Path,
+    source_label: &str,
+) -> anyhow::Result<PluginPackageManifest> {
+    let manifest = validate_staged_plugin_dir(package_root)?;
+    // 覆盖目标目录前先停止旧常驻子进程，避免旧 PID 继续驻留或 Windows 文件句柄占用报错
+    stop_plugin_worker_sync(&manifest.id);
+    commit_staged_plugin_dir(package_root, &manifest, source_label)?;
     Ok(manifest)
 }
 
@@ -786,6 +829,7 @@ pub async fn install_plugin_from_catalog(
         }
     };
 
+    validate_min_host_version(&record.entry.name, record.entry.min_host_version.as_deref())?;
     let target = current_platform_target();
     let pkg = record.entry.resolve_package(target).with_context(|| {
         format!(

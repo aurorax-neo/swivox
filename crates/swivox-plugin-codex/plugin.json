@@ -43,7 +43,7 @@
     ],
     "proxySlots": [
       {
-        "slot": "codex_official",
+        "slot": "codex",
         "labelZh": "Codex 官方客户端代理",
         "labelEn": "Codex Official Client Proxy"
       },

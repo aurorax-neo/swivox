@@ -1,4 +1,4 @@
-//! `~/.gemini/config/skills/` 技能目录、GitHub 技能仓库安装、软链启停与本地备份恢复视图。
+//! 通用标准服务商插件（`uiMode == "standard"`）Skills 技能仓库安装、启停与本地备份恢复视图。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::StyledExt as _;
@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use swivox_backend::i18n::t;
 use swivox_backend::phase4_rules::matches_management_query;
-use swivox_core::skills::SkillRepo;
+use swivox_plugin_api::StandardSkillRepoEntry;
 
 use crate::store::{AppStore, PendingActionConfirm};
 use crate::views::{avatar_badge, modal_content_overlay, panel_card};
@@ -47,7 +47,7 @@ impl GeminiSkillsView {
             if matches!(ev, InputEvent::Change) {
                 let q = inp.read(cx).value().to_string();
                 st_search.update(cx, |s, cx| {
-                    s.gemini_skills_search_query = q;
+                    s.std_skills_search_query = q;
                     cx.notify();
                 });
             }
@@ -70,8 +70,8 @@ impl GeminiSkillsView {
         let (open, repos) = {
             let s = self.store.read(cx);
             (
-                s.gemini_skills_repos_open,
-                s.gemini_skills_snapshot
+                s.std_skills_repos_open,
+                s.std_skills_snapshot
                     .as_ref()
                     .map(|p| p.repos.clone())
                     .unwrap_or_default(),
@@ -116,28 +116,30 @@ impl GeminiSkillsView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Switch::new(SharedString::from(format!("gem-sk-repo-sw-{key}")))
+                                Switch::new(SharedString::from(format!("std-sk-repo-sw-{key}")))
                                     .checked(repo.enabled)
                                     .on_change(move |val, _, cx| {
                                         let mut next = repo_toggle.clone();
                                         next.enabled = *val;
                                         st_sw.update(cx, |s, cx| {
-                                            s.upsert_gemini_skill_repo_now(next, cx)
+                                            s.upsert_standard_skill_repo_now(next, cx)
                                         });
                                     }),
                             )
                             .child(
                                 AppButton::new(SharedString::from(format!(
-                                    "gem-sk-repo-del-{key}"
+                                    "std-sk-repo-del-{key}"
                                 )))
-                                .outline()
+                                .danger()
                                 .small_icon()
                                 .icon(IconName::Trash)
                                 .on_click(move |_, _, cx| {
                                     let k = key_del.clone();
                                     st_del.update(cx, |s, cx| {
                                         s.request_action_confirm(
-                                            PendingActionConfirm::DeleteGeminiSkillRepo { key: k },
+                                            PendingActionConfirm::DeleteStandardSkillRepo {
+                                                key: k,
+                                            },
                                             cx,
                                         );
                                     });
@@ -162,16 +164,21 @@ impl GeminiSkillsView {
                     .child(div().w(px(130.)).child(Input::new(&self.repo_owner_input)))
                     .child(div().w(px(140.)).child(Input::new(&self.repo_name_input)))
                     .child(div().w(px(90.)).child(Input::new(&self.repo_branch_input)))
-                    .child(div().flex_1().min_w(px(130.)).child(Input::new(&self.repo_subdir_input)))
                     .child(
-                        AppButton::new("gem-sk-repo-add")
+                        div()
+                            .flex_1()
+                            .min_w(px(130.))
+                            .child(Input::new(&self.repo_subdir_input)),
+                    )
+                    .child(
+                        AppButton::new("std-sk-repo-add")
                             .primary()
                             .small()
                             .icon(IconName::Plus)
                             .label(t("添加"))
                             .on_click(move |_, window, cx| {
                                 ent_add.update(cx, |v, cx| {
-                                    let repo = SkillRepo {
+                                    let repo = StandardSkillRepoEntry {
                                         owner: v.repo_owner_input.read(cx).value().to_string(),
                                         name: v.repo_name_input.read(cx).value().to_string(),
                                         branch: v.repo_branch_input.read(cx).value().to_string(),
@@ -179,7 +186,7 @@ impl GeminiSkillsView {
                                         enabled: true,
                                     };
                                     v.store.update(cx, |s, cx| {
-                                        s.upsert_gemini_skill_repo_now(repo, cx)
+                                        s.upsert_standard_skill_repo_now(repo, cx)
                                     });
                                     v.repo_owner_input
                                         .update(cx, |st, cx| st.set_value("", window, cx));
@@ -194,25 +201,25 @@ impl GeminiSkillsView {
 
         Some(modal_content_overlay(
             cx,
-            "modal-gemini-skill-repos",
+            "modal-std-skill-repos",
             t("管理 Skill 仓库源"),
             None,
             px(640.),
             move |_, cx| {
                 st_dismiss.update(cx, |s, cx| {
-                    s.gemini_skills_repos_open = false;
+                    s.std_skills_repos_open = false;
                     cx.notify();
                 });
             },
             content,
             vec![
-                AppButton::new("gem-sk-repo-close")
+                AppButton::new("std-sk-repo-close")
                     .outline()
                     .small()
                     .label(t("关闭窗口"))
                     .on_click(move |_, _, cx| {
                         st_close.update(cx, |s, cx| {
-                            s.gemini_skills_repos_open = false;
+                            s.std_skills_repos_open = false;
                             cx.notify();
                         });
                     })
@@ -227,18 +234,19 @@ impl Render for GeminiSkillsView {
         let (snap, loading, busy_id, query, filter_tab) = {
             let s = self.store.read(cx);
             (
-                s.gemini_skills_snapshot.clone(),
-                s.gemini_skills_loading,
-                s.gemini_skills_busy_id.clone(),
-                s.gemini_skills_search_query.clone(),
-                s.gemini_skills_filter_tab,
+                s.std_skills_snapshot.clone(),
+                s.std_skills_loading,
+                s.std_skills_busy_id.clone(),
+                s.std_skills_search_query.clone(),
+                s.std_skills_filter_tab,
             )
         };
 
         let skills_dir = snap
             .as_ref()
             .map(|s| s.skills_dir.clone())
-            .unwrap_or_else(|| "~/.gemini/config/skills".to_string());
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "skills".to_string());
         let all_skills = snap.as_ref().map(|s| s.skills.clone()).unwrap_or_default();
         let backups = snap.as_ref().map(|s| s.backups.clone()).unwrap_or_default();
         let installed_or_local_cnt = all_skills
@@ -270,14 +278,14 @@ impl Render for GeminiSkillsView {
         .into_iter()
         .map(|(tk, lbl)| {
             let st = self.store.clone();
-            AppButton::new(SharedString::from(format!("gem-sk-tab-{tk}")))
+            AppButton::new(SharedString::from(format!("std-sk-tab-{tk}")))
                 .outline()
                 .small()
                 .selected(filter_tab == tk)
                 .label(lbl)
                 .on_click(move |_, _, cx| {
                     st.update(cx, |s, cx| {
-                        s.gemini_skills_filter_tab = tk;
+                        s.std_skills_filter_tab = tk;
                         cx.notify();
                     });
                 })
@@ -298,7 +306,7 @@ impl Render for GeminiSkillsView {
                 .child(if loading {
                     t("正在拉取远端 GitHub Skill 目录…")
                 } else {
-                    t("暂无匹配的 Gemini Skill。")
+                    t("暂无匹配的 Skill。")
                 })
                 .into_any_element()
         } else {
@@ -362,7 +370,7 @@ impl Render for GeminiSkillsView {
                                                 )
                                                 .child(AppBadge::secondary(sk.id.clone()))
                                                 .when(!sk.installed && sk.enabled, |r| {
-                                                    r.child(AppBadge::info("Local ~/.gemini"))
+                                                    r.child(AppBadge::info("Local"))
                                                 })
                                                 .when(sk.update_available, |r| {
                                                     r.child(AppBadge::warn(t("有更新")))
@@ -386,10 +394,10 @@ impl Render for GeminiSkillsView {
                                 .h_flex()
                                 .items_center()
                                 .gap_2()
-                                .when(sk.installed, |r| {
+                                .when(sk.installed && !sk.bundled, |r| {
                                     r.child(
                                         Switch::new(SharedString::from(format!(
-                                            "gem-sk-sw-{}",
+                                            "std-sk-sw-{}",
                                             sk.id
                                         )))
                                         .checked(sk.enabled)
@@ -397,16 +405,16 @@ impl Render for GeminiSkillsView {
                                             let id = id_sw.clone();
                                             let en = *val;
                                             st_sw.update(cx, |s, cx| {
-                                                s.toggle_gemini_skill_now(id, en, cx)
+                                                s.toggle_standard_skill_now(id, en, cx)
                                             });
                                         }),
                                     )
                                     .child(
                                         AppButton::new(SharedString::from(format!(
-                                            "gem-sk-un-{}",
+                                            "std-sk-un-{}",
                                             sk.id
                                         )))
-                                        .outline()
+                                        .danger()
                                         .small_icon()
                                         .icon(IconName::Trash)
                                         .on_click(move |_, _, cx| {
@@ -414,7 +422,7 @@ impl Render for GeminiSkillsView {
                                             let name = nm_un.clone();
                                             st_un.update(cx, |s, cx| {
                                                 s.request_action_confirm(
-                                                    PendingActionConfirm::UninstallGeminiSkill {
+                                                    PendingActionConfirm::UninstallStandardSkill {
                                                         id,
                                                         name,
                                                     },
@@ -424,33 +432,36 @@ impl Render for GeminiSkillsView {
                                         }),
                                     )
                                 })
-                                .when(!sk.installed && !sk.repo_key.is_empty() || sk.update_available, |r| {
-                                    r.child(
-                                        AppButton::new(SharedString::from(format!(
-                                            "gem-sk-inst-{}",
-                                            sk.id
-                                        )))
-                                        .primary()
-                                        .small()
-                                        .disabled(is_busy)
-                                        .icon(IconName::Download)
-                                        .label(if is_busy {
-                                            t("安装中…")
-                                        } else if sk.update_available {
-                                            t("更新")
-                                        } else {
-                                            t("安装")
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            let id = id_inst.clone();
-                                            let rk = rk_inst.clone();
-                                            let rp = rp_inst.clone();
-                                            st_inst.update(cx, |s, cx| {
-                                                s.install_gemini_skill_now(id, rk, rp, cx)
-                                            });
-                                        }),
-                                    )
-                                }),
+                                .when(
+                                    (!sk.installed && !sk.repo_key.is_empty()) || sk.update_available,
+                                    |r| {
+                                        r.child(
+                                            AppButton::new(SharedString::from(format!(
+                                                "std-sk-inst-{}",
+                                                sk.id
+                                            )))
+                                            .primary()
+                                            .small()
+                                            .disabled(is_busy)
+                                            .icon(IconName::Download)
+                                            .label(if is_busy {
+                                                t("安装中…")
+                                            } else if sk.update_available {
+                                                t("更新")
+                                            } else {
+                                                t("安装")
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let id = id_inst.clone();
+                                                let rk = rk_inst.clone();
+                                                let rp = rp_inst.clone();
+                                                st_inst.update(cx, |s, cx| {
+                                                    s.install_standard_skill_now(id, rk, rp, cx)
+                                                });
+                                            }),
+                                        )
+                                    },
+                                ),
                         )
                         .into_any_element()
                 })
@@ -495,20 +506,20 @@ impl Render for GeminiSkillsView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        AppButton::new("gem-sk-open-repos")
+                                        AppButton::new("std-sk-open-repos")
                                             .outline()
                                             .small()
                                             .icon(IconName::FolderOpen)
                                             .label(t("仓库源"))
                                             .on_click(move |_, _, cx| {
                                                 st_repos.update(cx, |s, cx| {
-                                                    s.gemini_skills_repos_open = true;
+                                                    s.std_skills_repos_open = true;
                                                     cx.notify();
                                                 });
                                             }),
                                     )
                                     .child(
-                                        AppButton::new("gem-sk-refresh")
+                                        AppButton::new("std-sk-refresh")
                                             .primary()
                                             .small()
                                             .disabled(loading)
@@ -520,7 +531,7 @@ impl Render for GeminiSkillsView {
                                             })
                                             .on_click(move |_, _, cx| {
                                                 st_refresh.update(cx, |s, cx| {
-                                                    s.refresh_gemini_skills(true, cx)
+                                                    s.refresh_standard_skills(true, cx)
                                                 });
                                             }),
                                     ),
@@ -533,9 +544,9 @@ impl Render for GeminiSkillsView {
                 let b_rows: Vec<AnyElement> = backups
                     .into_iter()
                     .map(|bk| {
-                        let bid_res = bk.id.clone();
-                        let lbl_res = format!("{} ({})", bk.name, bk.backed_up_at);
-                        let bid_del = bk.id.clone();
+                        let bid_res = bk.backup_id.clone();
+                        let lbl_res = format!("{} ({})", bk.skill_name, bk.backed_up_at);
+                        let bid_del = bk.backup_id.clone();
                         let lbl_del = lbl_res.clone();
                         let st_res = self.store.clone();
                         let st_del = self.store.clone();
@@ -551,7 +562,7 @@ impl Render for GeminiSkillsView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .child(format!("{} · {}", bk.name, bk.backed_up_at)),
+                                    .child(format!("{} · {}", bk.skill_name, bk.backed_up_at)),
                             )
                             .child(
                                 div()
@@ -560,8 +571,8 @@ impl Render for GeminiSkillsView {
                                     .gap_2()
                                     .child(
                                         AppButton::new(SharedString::from(format!(
-                                            "gem-sk-bk-res-{}",
-                                            bk.id
+                                            "std-sk-bk-res-{}",
+                                            bk.backup_id
                                         )))
                                         .outline()
                                         .small()
@@ -571,7 +582,7 @@ impl Render for GeminiSkillsView {
                                             let lbl = lbl_res.clone();
                                             st_res.update(cx, |s, cx| {
                                                 s.request_action_confirm(
-                                                    PendingActionConfirm::RestoreGeminiSkillBackup {
+                                                    PendingActionConfirm::RestoreStandardSkillBackup {
                                                         backup_id: bid,
                                                         label: lbl,
                                                     },
@@ -582,10 +593,10 @@ impl Render for GeminiSkillsView {
                                     )
                                     .child(
                                         AppButton::new(SharedString::from(format!(
-                                            "gem-sk-bk-del-{}",
-                                            bk.id
+                                            "std-sk-bk-del-{}",
+                                            bk.backup_id
                                         )))
-                                        .outline()
+                                        .danger()
                                         .small_icon()
                                         .icon(IconName::Trash)
                                         .on_click(move |_, _, cx| {
@@ -593,7 +604,7 @@ impl Render for GeminiSkillsView {
                                             let lbl = lbl_del.clone();
                                             st_del.update(cx, |s, cx| {
                                                 s.request_action_confirm(
-                                                    PendingActionConfirm::DeleteGeminiSkillBackup {
+                                                    PendingActionConfirm::DeleteStandardSkillBackup {
                                                         backup_id: bid,
                                                         label: lbl,
                                                     },

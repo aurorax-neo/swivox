@@ -3,11 +3,11 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::*;
 use swivox_backend::commands::OverviewPayload;
-use swivox_backend::gemini_commands::GeminiSnapshot;
-use swivox_backend::i18n::{t, tf};
+use swivox_backend::gemini_commands::StandardPluginWorkspaceSnapshot;
+use swivox_backend::i18n::{Language, t, tf};
 use swivox_backend::runtime_health::ServiceState;
-use swivox_core::antigravity::AntigravitySnapshot;
 
+use crate::routes::Route;
 use crate::store::AppStore;
 use crate::views::{health_item_row, panel_card};
 use crate::widgets::AppButton;
@@ -103,231 +103,99 @@ fn build_codex_health_items(overview: Option<&OverviewPayload>) -> Vec<HealthCar
     vec![version_card, app_card, local_server_card, debugger_card]
 }
 
-fn build_antigravity_health_items(snap: Option<&AntigravitySnapshot>) -> Vec<HealthCardData> {
-    let desktop_card = match snap {
-        Some(s) if s.desktop_install.found => HealthCardData {
-            title: t("Antigravity 桌面版"),
-            status: if s.desktop_install.running {
-                "running".to_string()
-            } else {
-                "found".to_string()
-            },
+fn build_standard_plugin_health_items(
+    plugin_name: &str,
+    snap: Option<&StandardPluginWorkspaceSnapshot>,
+    lang: Language,
+) -> Vec<HealthCardData> {
+    let Some(ws) = snap else {
+        return vec![HealthCardData {
+            title: tf("{0} 插件子进程", &[plugin_name]),
+            status: "starting".to_string(),
             ok: true,
-            detail: format!(
-                "{}{}",
-                s.desktop_install.app_or_exe_path.clone().unwrap_or_default(),
-                s.desktop_install
-                    .version
-                    .as_ref()
-                    .map(|v| format!(" · v{v}"))
-                    .unwrap_or_default()
-            ),
-        },
-        _ => HealthCardData {
-            title: t("Antigravity 桌面版"),
-            status: "missing".to_string(),
-            ok: false,
-            detail: t("未检测到 Antigravity 桌面版安装路径"),
-        },
+            detail: t("正在通过 --stdio-rpc 连接独立服务商插件并拉取运行态…"),
+        }];
     };
 
-    let ide_card = match snap {
-        Some(s) if s.ide_install.found => HealthCardData {
-            title: t("Antigravity IDE"),
-            status: if s.ide_install.running {
-                "running".to_string()
+    let mut cards: Vec<HealthCardData> = ws
+        .detect
+        .health_cards
+        .iter()
+        .map(|c| {
+            let title = if lang == Language::En && !c.title_en.is_empty() {
+                c.title_en.clone()
             } else {
-                "found".to_string()
-            },
-            ok: true,
-            detail: format!(
-                "{}{}",
-                s.ide_install.app_or_exe_path.clone().unwrap_or_default(),
-                s.ide_install
-                    .version
-                    .as_ref()
-                    .map(|v| format!(" · v{v}"))
-                    .unwrap_or_default()
-            ),
-        },
-        _ => HealthCardData {
-            title: t("Antigravity IDE"),
-            status: "not_checked".to_string(),
-            ok: false,
-            detail: t("未检测到 Antigravity IDE 安装路径（可选）"),
-        },
-    };
-
-    let account_proxy_card = match snap {
-        Some(s) => {
-            let has_account = !s.accounts.is_empty()
-                || s.live_desktop_email.is_some()
-                || s.live_ide_email.is_some();
-            let email = s
-                .live_desktop_email
-                .clone()
-                .or_else(|| s.live_ide_email.clone())
-                .unwrap_or_else(|| t("未检测到在线登录"));
-            let desk_proxy = s
-                .effective_desktop_proxy
-                .clone()
-                .unwrap_or_else(|| t("系统直连"));
-            let ide_proxy = s
-                .effective_ide_proxy
-                .clone()
-                .unwrap_or_else(|| t("系统直连"));
-            HealthCardData {
-                title: t("账号与免 TUN 隔离代理"),
-                status: if has_account {
-                    "ready".to_string()
-                } else {
-                    "not_checked".to_string()
-                },
-                ok: has_account,
-                detail: format!("{email} · {}: {desk_proxy} · IDE: {ide_proxy}", t("桌面版")),
-            }
-        }
-        None => HealthCardData {
-            title: t("账号与免 TUN 代理"),
-            status: "not_checked".to_string(),
-            ok: false,
-            detail: t("等待状态检查"),
-        },
-    };
-
-    let fingerprint_card = match snap {
-        Some(s) => {
-            let has_profile = s.current_device_profile.is_some();
-            let detail = match (&s.current_device_profile, s.has_device_baseline) {
-                (Some(p), true) => format!(
-                    "{} · ID {}",
-                    t("已保存原始基线，单号独立指纹就绪"),
-                    p.machine_id.chars().take(12).collect::<String>()
-                ),
-                (Some(p), false) => format!(
-                    "{} · ID {}",
-                    t("已读取设备指纹（尚未建立基线）"),
-                    p.machine_id.chars().take(12).collect::<String>()
-                ),
-                (None, _) => t("切号时自动生成并绑定单号独立机器码"),
+                c.title_zh.clone()
             };
+            let ok = matches!(
+                c.status.as_str(),
+                "ok" | "ready" | "found" | "running" | "connected" | "installed"
+            );
             HealthCardData {
-                title: t("设备指纹隔离保护"),
-                status: if has_profile && s.has_device_baseline {
-                    "ready".to_string()
-                } else if has_profile {
-                    "ok".to_string()
-                } else {
-                    "not_checked".to_string()
-                },
-                ok: has_profile,
-                detail,
+                title,
+                detail: c.detail.clone(),
+                status: c.status.clone(),
+                ok,
             }
-        }
-        None => HealthCardData {
-            title: t("设备指纹隔离保护"),
-            status: "not_checked".to_string(),
-            ok: false,
-            detail: t("等待状态检查"),
-        },
-    };
+        })
+        .collect();
 
-    vec![desktop_card, ide_card, account_proxy_card, fingerprint_card]
-}
-
-fn build_gemini_health_items(snap: Option<&GeminiSnapshot>) -> Vec<HealthCardData> {
-    let app_card = match snap {
-        Some(s) if s.installation.found => HealthCardData {
-            title: "Google Gemini.app".to_string(),
-            status: if s.installation.running {
-                "running".to_string()
+    if cards.is_empty() {
+        for tgt in &ws.detect.targets {
+            let title = if lang == Language::En && !tgt.label_en.is_empty() {
+                tgt.label_en.clone()
             } else {
-                "found".to_string()
-            },
-            ok: true,
-            detail: format!(
-                "{}{}",
-                s.installation.bundle_path.clone().unwrap_or_default(),
-                s.installation
-                    .version
-                    .as_ref()
-                    .map(|v| format!(" · v{v}"))
-                    .unwrap_or_default()
-            ),
-        },
-        _ => HealthCardData {
-            title: "Google Gemini.app".to_string(),
-            status: "missing".to_string(),
-            ok: false,
-            detail: t("未检测到 /Applications/Gemini.app 安装路径"),
-        },
-    };
-
-    let code_mode_card = match snap {
-        Some(s) if s.installation.agy_helper_path.is_some() => HealthCardData {
-            title: "Code Mode (Helpers/agy)".to_string(),
-            status: if s.installation.code_mode_agy_running {
-                "running".to_string()
+                tgt.label_zh.clone()
+            };
+            cards.push(HealthCardData {
+                title,
+                status: if tgt.running {
+                    "running".to_string()
+                } else if tgt.found {
+                    "found".to_string()
+                } else {
+                    "missing".to_string()
+                },
+                ok: tgt.found || tgt.running,
+                detail: tgt
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| t("未检测到本机安装路径")),
+            });
+        }
+        cards.push(HealthCardData {
+            title: t("账号与隔离代理"),
+            status: if ws.accounts.accounts.is_empty() {
+                "not_checked".to_string()
             } else {
                 "ready".to_string()
             },
-            ok: true,
-            detail: format!(
-                "{} · {} MCP Helpers",
-                s.dot_gemini_dir,
-                s.installation.bundled_mcp_helpers.len()
+            ok: !ws.accounts.accounts.is_empty(),
+            detail: tf(
+                "已保存 {0} 个账号",
+                &[&ws.accounts.accounts.len().to_string()],
             ),
-        },
-        _ => HealthCardData {
-            title: "Code Mode (Helpers/agy)".to_string(),
-            status: "not_checked".to_string(),
-            ok: false,
-            detail: t("等待探测 Gemini.app/Contents/Helpers/agy"),
-        },
-    };
+        });
+    } else if cards.len() == 3 {
+        let proxy_summary = if ws.accounts.effective_proxy_by_target.is_empty() {
+            "system (direct)".to_string()
+        } else {
+            ws.accounts
+                .effective_proxy_by_target
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        cards.push(HealthCardData {
+            title: t("免 TUN 隔离代理"),
+            status: "ready".to_string(),
+            ok: true,
+            detail: proxy_summary,
+        });
+    }
 
-    let account_proxy_card = match snap {
-        Some(s) => {
-            let has_account = !s.state.accounts.is_empty();
-            let active_email = s
-                .state
-                .active_account_id
-                .as_deref()
-                .and_then(|id| s.state.accounts.iter().find(|a| a.id == id))
-                .or_else(|| s.state.accounts.first())
-                .map(|a| a.email.clone())
-                .unwrap_or_else(|| t("尚未添加 Google 账号"));
-            let px = s
-                .effective_launch_proxy
-                .clone()
-                .unwrap_or_else(|| t("系统直连"));
-            HealthCardData {
-                title: t("账号与免 TUN 隔离代理"),
-                status: if has_account {
-                    "ready".to_string()
-                } else {
-                    "not_checked".to_string()
-                },
-                ok: has_account,
-                detail: format!("{active_email} · {px}"),
-            }
-        }
-        None => HealthCardData {
-            title: t("账号与免 TUN 隔离代理"),
-            status: "not_checked".to_string(),
-            ok: false,
-            detail: t("等待状态检查"),
-        },
-    };
-
-    let mcp_skills_card = HealthCardData {
-        title: "MCP & Skills (~/.gemini/config)".to_string(),
-        status: "ready".to_string(),
-        ok: true,
-        detail: t("支持 ~/.gemini/config/mcp_config.json（5 个官方内置预设）与 skills 软链管理"),
-    };
-
-    vec![app_card, code_mode_card, account_proxy_card, mcp_skills_card]
+    cards
 }
 
 fn render_2x2_health_panel(
@@ -412,82 +280,56 @@ pub fn render_overview(store: &Entity<AppStore>, cx: &App) -> AnyElement {
     let active_tool = data.active_tool.clone();
 
     if active_tool.is_empty() {
-        return crate::views::plugin_center::render_plugin_center(store, cx).into_any_element();
+        let st_goto = store.clone();
+        return panel_card(
+            cx,
+            div()
+                .v_flex()
+                .w_full()
+                .py_10()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .child(t("当前尚未安装或开启任何服务商插件")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("请前往「插件中心」按需下载安装官方插件或导入第三方插件包。")),
+                )
+                .child(
+                    AppButton::new("ov-goto-plugin-center")
+                        .primary()
+                        .small()
+                        .icon(IconName::LayoutGrid)
+                        .label(t("打开插件中心"))
+                        .on_click(move |_, _, cx| {
+                            st_goto.update(cx, |s, cx| s.navigate(Route::PluginCenter, cx));
+                        }),
+                ),
+        )
+        .into_any_element();
     }
 
     if active_tool == "codex" {
         let cards = build_codex_health_items(data.overview.as_ref());
         render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
-    } else if active_tool == "antigravity" {
-        let cards = build_antigravity_health_items(data.ag_snapshot.as_ref());
-        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
-    } else if active_tool == "gemini" {
-        let cards = build_gemini_health_items(data.gemini_snapshot.as_ref());
-        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
     } else {
-        let tool = data
+        let tool_name = data
             .tool_entries
             .iter()
-            .find(|entry| entry.id == active_tool);
-        let tool_name = tool
-            .map(|t_entry| t_entry.name.clone())
-            .unwrap_or_else(|| t("工具"));
-        let switchable = tool.is_some_and(|t_entry| t_entry.switchable);
-        let relay_count = tool.map(|t_entry| t_entry.relay_count).unwrap_or(0);
-        let home_dir = tool
-            .map(|t_entry| t_entry.home_dir.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| t("未配置目录"));
-
-        panel_card(
-            cx,
-            div()
-                .v_flex()
-                .w_full()
-                .gap_4()
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(tf("{0} 状态", &[&tool_name])),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t("该工具由它自己的页签管理")),
-                        ),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_3()
-                        .child(health_item_row(
-                            cx,
-                            switchable,
-                            t("配置切换"),
-                            if switchable {
-                                t("已接入，可在该工具页切换供应商。")
-                            } else {
-                                t("尚未接入配置切换。")
-                            },
-                            if switchable { "ok" } else { "not_checked" },
-                        ))
-                        .child(health_item_row(
-                            cx,
-                            relay_count > 0,
-                            t("供应商"),
-                            tf("{0} 个已保存", &[&relay_count.to_string()]),
-                            if relay_count > 0 { "ok" } else { "not_checked" },
-                        ))
-                        .child(health_item_row(cx, true, t("配置目录"), home_dir, "ok")),
-                ),
-        )
-        .into_any_element()
+            .find(|e| e.id == active_tool)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| active_tool.clone());
+        let snap = data
+            .std_plugin_snapshot
+            .as_ref()
+            .filter(|s| s.plugin_id == active_tool);
+        let cards = build_standard_plugin_health_items(&tool_name, snap, data.prefs.language);
+        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
     }
 }

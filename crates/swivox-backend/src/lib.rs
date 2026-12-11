@@ -15,24 +15,7 @@ pub mod runtime_health;
 pub mod ui_prefs;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// 幂等注册内置三大服务商插件（Codex / Antigravity / Gemini）。
-pub fn ensure_builtin_plugins_registered() {
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
-        swivox_core::plugin_registry::register_provider_plugin(
-            swivox_plugin_codex::CodexProviderPlugin::arc(),
-        );
-        swivox_core::plugin_registry::register_provider_plugin(
-            swivox_plugin_antigravity::AntigravityProviderPlugin::arc(),
-        );
-        swivox_core::plugin_registry::register_provider_plugin(
-            swivox_plugin_gemini::GeminiProviderPlugin::arc(),
-        );
-    });
-}
 
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
@@ -45,11 +28,20 @@ pub fn shutdown_started() -> bool {
     SHUTDOWN_STARTED.load(Ordering::SeqCst)
 }
 
-/// 执行优雅停机（停止自动接管守护并关闭 launcher 及其子服务），幂等安全。
+/// 执行优雅停机（停止自动接管守护、同步等待关闭所有独立插件子进程并关闭 launcher 及其子服务），幂等安全。
 pub fn run_graceful_shutdown() {
     if !SHUTDOWN_STARTED.swap(true, Ordering::SeqCst) {
         APP_EXITING.store(true, Ordering::SeqCst);
         auto_takeover::stop_supervisor();
+        let _ = std::thread::spawn(|| {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(swivox_core::plugin_runner::stop_all_plugin_workers());
+            }
+        })
+        .join();
         if let Err(error) = swivox_launcher::shutdown() {
             let _ = swivox_core::diagnostic_log::append_diagnostic_log(
                 "app.shutdown_failed",
@@ -189,9 +181,7 @@ pub fn install_panic_logger() {
 
 /// 窗口启动前执行的标准初始化动作（日志、清理已下载安装包、官方账号同步、旧包迁移）。
 pub fn run_startup_housekeeping() {
-    // 在任何默认 settings.json 落盘前先注册内置服务商插件并固化首次 registry.json 状态：
-    // 全新安装保持纯空壳（全部 NotInstalled），存量升级用户自动无感推导为 Enabled。
-    ensure_builtin_plugins_registered();
+    // 在任何默认 settings.json 落盘前先确保首次 registry.json 落盘（全新安装默认保持纯宿主空壳，不内置捆绑任何插件）。
     let _ = swivox_core::plugin_registry::ensure_plugin_registry_persisted();
 
     // 历史版本以 0644/0755 写下的凭据文件，启动时一次性收紧为 0600/0700。

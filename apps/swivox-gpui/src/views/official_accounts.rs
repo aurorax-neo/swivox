@@ -736,7 +736,7 @@ impl OfficialAccountsView {
                                     store_reauth.update(cx, |s, cx| {
                                         s.request_action_confirm(
                                             crate::store::PendingActionConfirm::ReauthOfficialAccount {
-                                                account: target,
+                                                account: Box::new(target),
                                             },
                                             cx,
                                         )

@@ -3657,6 +3657,32 @@ impl AppStore {
         );
     }
 
+    pub fn check_single_provider_plugin_update(
+        &mut self,
+        plugin_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_installing_id.is_some() || self.plugin_catalog_refreshing {
+            return;
+        }
+        let check_token = format!("check:{plugin_id}");
+        let pref_id = plugin_id.clone();
+        self.plugin_installing_id = Some(check_token);
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::check_and_update_single_plugin(plugin_id).await },
+            move |store, res, cx| {
+                store.plugin_installing_id = None;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                let pref = (status == "ok").then_some(pref_id.as_str());
+                store.apply_plugin_catalog_update(res.payload, pref, cx);
+                store.set_notice(t("插件更新"), msg, &status, cx);
+            },
+        );
+    }
+
     pub fn update_all_official_provider_plugins(&mut self, cx: &mut Context<Self>) {
         if self.plugin_installing_id.is_some() || self.plugin_catalog_refreshing {
             return;

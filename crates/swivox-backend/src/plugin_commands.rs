@@ -74,7 +74,19 @@ pub async fn refresh_provider_plugins_catalog(
     let payload = build_catalog_payload();
     match remote_warn {
         Some(warn) => failed(format!("插件状态已刷新，但拉取远程仓库索引失败：{warn}"), payload),
-        None => ok("已刷新插件中心目录与运行状态。", payload),
+        None => {
+            let updatable_cnt = payload
+                .plugins
+                .iter()
+                .filter(|p| p.state.is_installed() && p.update_available.is_some())
+                .count();
+            let msg = if updatable_cnt > 0 {
+                format!("检查更新完成：发现 {updatable_cnt} 个已安装插件可升级至新版本。")
+            } else {
+                "检查更新完成：所有已安装插件均为最新版本。".to_string()
+            };
+            ok(msg, payload)
+        }
     }
 }
 
@@ -110,6 +122,70 @@ pub async fn install_catalog_provider_plugin(
     }
 }
 
+/// 检查单个已安装插件的远程更新状态：
+/// - 官方插件发现兼容新版时直接下载、冒烟自检并完成升级（保留上一版回退槽）；
+/// - 第三方目录源插件发现新版时刷新目录暴露 `update_available`，交由前端触发第三方信任确认弹窗；
+/// - 已是最新版或受限于当前 Swivox 版本时给出明确状态提示。
+pub async fn check_and_update_single_plugin(
+    plugin_id: String,
+) -> CommandResult<PluginCatalogPayload> {
+    let trimmed = plugin_id.trim().to_string();
+    let remote_err = refresh_remote_plugin_catalog(true).await.err();
+    let catalog = inspect_plugin_catalog();
+    let Some(item) = catalog.iter().find(|p| p.id == trimmed).cloned() else {
+        return failed(
+            format!("未找到插件 `{trimmed}`。"),
+            build_catalog_payload(),
+        );
+    };
+
+    if let Some(ref new_ver) = item.update_available {
+        if item.official {
+            let prev_ver = item.version.clone();
+            let res = install_catalog_provider_plugin(trimmed).await;
+            if res.status == "ok" {
+                return ok(
+                    format!(
+                        "已将「{}」从 v{} 更新至最新版本 v{}。",
+                        item.name, prev_ver, new_ver
+                    ),
+                    res.payload,
+                );
+            }
+            return res;
+        }
+        return ok(
+            format!(
+                "检测到第三方插件「{}」有新版本 v{}，请点击「更新至 v{}」确认信任后完成升级。",
+                item.name, new_ver, new_ver
+            ),
+            build_catalog_payload(),
+        );
+    }
+
+    if let Some(ref blocked_ver) = item.blocked_latest_version {
+        return ok(
+            format!(
+                "检测到「{}」有新版 v{}，需先升级 Swivox 后再更新（当前运行 v{} 已是兼容最新版）。",
+                item.name, blocked_ver, item.version
+            ),
+            build_catalog_payload(),
+        );
+    }
+
+    if let Some(err) = remote_err {
+        return failed(
+            format!("检查「{}」更新失败：{err}", item.name),
+            build_catalog_payload(),
+        );
+    }
+
+    ok(
+        format!("「{}」(v{}) 当前已是最新版本。", item.name, item.version),
+        build_catalog_payload(),
+    )
+}
+
 /// 一键批量更新所有当前宿主兼容且存在新版本的已安装官方插件（第三方插件保留独立信任确认，不静默批量升级）。
 pub async fn update_all_compatible_official_plugins() -> CommandResult<PluginCatalogPayload> {
     let candidates: Vec<(String, String)> = inspect_plugin_catalog()
@@ -120,7 +196,7 @@ pub async fn update_all_compatible_official_plugins() -> CommandResult<PluginCat
 
     if candidates.is_empty() {
         return ok(
-            "所有已安装官方插件均已是当前主体兼容的最新版本。",
+            "所有已安装官方插件均已是当前最新版本。",
             build_catalog_payload(),
         );
     }
@@ -631,6 +707,115 @@ done
                 .unwrap();
             assert_eq!(gem_rb.version, "0.3.0");
             assert_eq!(gem_rb.rollback_version, None);
+
+            swivox_core::plugin_runner::stop_all_plugin_workers().await;
+        });
+    }
+
+    #[test]
+    fn check_and_update_single_plugin_upgrades_official_reports_latest_and_preserves_3p_trust_gate() {
+        let _lock = crate::commands::lock_global_state_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let feed_dir = temp.path().join("feed-single");
+        std::fs::create_dir_all(&feed_dir).unwrap();
+
+        let gem_030 = build_mock_plugin_zip("gemini", "0.3.0", "0.2.0");
+        let gem_031 = build_mock_plugin_zip("gemini", "0.3.1", "0.2.0");
+        let tp_010 = build_mock_plugin_zip("community-tp", "0.1.0", "0.2.0");
+        let tp_020 = build_mock_plugin_zip("community-tp", "0.2.0", "0.2.0");
+
+        std::fs::write(feed_dir.join("gemini-031.zip"), &gem_031).unwrap();
+        std::fs::write(feed_dir.join("tp-020.zip"), &tp_020).unwrap();
+
+        let official_idx = feed_dir.join("official-index.json");
+        std::fs::write(
+            &official_idx,
+            r#"{
+                "schemaVersion": 1,
+                "repository": "aurorax-neo/swivox",
+                "plugins": [
+                    {
+                        "id": "gemini",
+                        "name": "Gemini",
+                        "vendor": "Google",
+                        "version": "0.3.1",
+                        "official": true,
+                        "minHostVersion": "0.2.0",
+                        "packages": { "any": { "url": "gemini-031.zip" } }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let tp_idx = feed_dir.join("tp-index.json");
+        std::fs::write(
+            &tp_idx,
+            r#"{
+                "schemaVersion": 1,
+                "plugins": [
+                    {
+                        "id": "community-tp",
+                        "name": "Community TP",
+                        "vendor": "3P",
+                        "version": "0.2.0",
+                        "minHostVersion": "0.2.0",
+                        "packages": { "any": { "url": "tp-020.zip" } }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::enter(temp.path(), &official_idx);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            swivox_core::plugin_installer::install_plugin_from_zip_bytes(&gem_030, None, "official")
+                .unwrap();
+            swivox_core::plugin_installer::install_plugin_from_zip_bytes(
+                &tp_010,
+                None,
+                "source:Community",
+            )
+            .unwrap();
+            upsert_plugin_source("Community", &tp_idx.display().to_string()).unwrap();
+
+            // 1. Official plugin with newer remote version auto-upgrades 0.3.0 -> 0.3.1
+            let up_res = check_and_update_single_plugin("gemini".to_string()).await;
+            assert_eq!(up_res.status, "ok", "msg: {}", up_res.message);
+            let gem = up_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "gemini")
+                .unwrap();
+            assert_eq!(gem.version, "0.3.1");
+            assert_eq!(gem.rollback_version.as_deref(), Some("0.3.0"));
+
+            // 2. Checking again when already at 0.3.1 reports already up to date
+            let latest_res = check_and_update_single_plugin("gemini".to_string()).await;
+            assert_eq!(latest_res.status, "ok");
+            assert!(
+                latest_res.message.contains("已是最新版本"),
+                "unexpected latest msg: {}",
+                latest_res.message
+            );
+
+            // 3. Third-party plugin refreshes catalog and exposes update_available = 0.2.0 without silent install
+            let tp_res = check_and_update_single_plugin("community-tp".to_string()).await;
+            assert_eq!(tp_res.status, "ok");
+            let tp = tp_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "community-tp")
+                .unwrap();
+            assert_eq!(tp.version, "0.1.0");
+            assert_eq!(tp.update_available.as_deref(), Some("0.2.0"));
 
             swivox_core::plugin_runner::stop_all_plugin_workers().await;
         });

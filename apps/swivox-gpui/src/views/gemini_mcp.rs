@@ -185,16 +185,34 @@ impl GeminiMcpView {
         }
     }
 
-    fn render_editor_modal(&self, config_path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_modal_overlay(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        let config_path = self
+            .store
+            .read(cx)
+            .std_mcp_snapshot
+            .as_ref()
+            .map(|s| s.config_path.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "mcp_config.json".to_string());
+        self.render_editor_modal(&config_path, entity, cx)
+            .or_else(|| self.render_import_modal(entity, cx))
+    }
+
+    fn render_editor_modal(
+        &self,
+        config_path: &str,
+        entity: &Entity<Self>,
+        cx: &App,
+    ) -> Option<AnyElement> {
         if !self.store.read(cx).std_mcp_editor_open {
             return None;
         }
         let is_stdio = !self.transport.eq_ignore_ascii_case("http");
         let st_dismiss = self.store.clone();
         let st_cancel = self.store.clone();
-        let ent_stdio = cx.entity();
-        let ent_http = cx.entity();
-        let ent_save = cx.entity();
+        let ent_stdio = entity.clone();
+        let ent_http = entity.clone();
+        let ent_save = entity.clone();
 
         let content = div()
             .v_flex()
@@ -289,13 +307,13 @@ impl GeminiMcpView {
         ))
     }
 
-    fn render_import_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_import_modal(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         if !self.store.read(cx).std_mcp_import_open {
             return None;
         }
         let st_dismiss = self.store.clone();
         let st_cancel = self.store.clone();
-        let ent_import = cx.entity();
+        let ent_import = entity.clone();
 
         let content = div()
             .v_flex()
@@ -588,8 +606,6 @@ impl Render for GeminiMcpView {
         let st_new = self.store.clone();
         let st_imp = self.store.clone();
         let st_ref = self.store.clone();
-        let editor_modal = self.render_editor_modal(&config_path, cx);
-        let import_modal = self.render_import_modal(cx);
 
         div()
             .v_flex()
@@ -684,7 +700,5 @@ impl Render for GeminiMcpView {
                     )
                     .child(server_rows),
             ))
-            .when_some(editor_modal, |root, m| root.child(m))
-            .when_some(import_modal, |root, m| root.child(m))
     }
 }

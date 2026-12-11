@@ -8,35 +8,131 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-/// 校准平台 CJK 字体栈并注入 Swivox 品牌主色令牌（对齐原版 `styles.css`）。
+/// 校准平台 CJK 字体栈并同步注入 Swivox 品牌主色与控件（Checkbox / Switch / Selection）语义令牌。
+/// 必须通过 `Theme::update` 写入以同步 `Theme::tokens` 与 `gpui_base`，避免复选框与开关出现白底白钩或轨道失配。
 pub fn apply_cjk_typography(cx: &mut App) {
     let is_dark = cx.theme().is_dark();
-    let theme = Theme::global_mut(cx);
+    Theme::update(cx, |theme| {
+        #[cfg(target_os = "macos")]
+        {
+            theme.font_family = SharedString::from("PingFang SC");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            theme.font_family = SharedString::from("Microsoft YaHei UI");
+        }
 
-    #[cfg(target_os = "macos")]
-    {
-        theme.font_family = SharedString::from("PingFang SC");
-    }
-    #[cfg(target_os = "windows")]
-    {
-        theme.font_family = SharedString::from("Microsoft YaHei UI");
-    }
+        let white = hsla(0.0, 0.0, 1.0, 1.0);
+        if is_dark {
+            let primary = hsla(232.0 / 360.0, 0.86, 0.62, 1.0);
+            let primary_hover = hsla(232.0 / 360.0, 0.88, 0.67, 1.0);
+            let primary_active = hsla(232.0 / 360.0, 0.84, 0.56, 1.0);
+            let secondary = hsla(224.0 / 360.0, 0.16, 0.22, 1.0);
+            let secondary_hover = hsla(224.0 / 360.0, 0.18, 0.27, 1.0);
+            let secondary_active = hsla(224.0 / 360.0, 0.18, 0.31, 1.0);
+            let secondary_fg = hsla(220.0 / 360.0, 0.20, 0.94, 1.0);
+            let danger = hsla(0.0, 0.78, 0.54, 1.0);
+            let danger_hover = hsla(0.0, 0.80, 0.59, 1.0);
+            let danger_active = hsla(0.0, 0.76, 0.48, 1.0);
+            let switch_off = hsla(224.0 / 360.0, 0.15, 0.31, 1.0);
 
-    if is_dark {
-        theme.primary = hsla(232.0 / 360.0, 0.86, 0.62, 1.0);
-        theme.primary_foreground = hsla(0.0, 0.0, 1.0, 1.0);
-        theme.secondary = hsla(224.0 / 360.0, 0.16, 0.22, 1.0);
-        theme.secondary_foreground = hsla(220.0 / 360.0, 0.20, 0.94, 1.0);
-        theme.danger = hsla(0.0, 0.78, 0.54, 1.0);
-        theme.danger_foreground = hsla(0.0, 0.0, 1.0, 1.0);
-    } else {
-        theme.primary = hsla(232.0 / 360.0, 0.82, 0.56, 1.0);
-        theme.primary_foreground = hsla(0.0, 0.0, 1.0, 1.0);
-        theme.secondary = hsla(220.0 / 360.0, 0.22, 0.91, 1.0);
-        theme.secondary_foreground = hsla(222.0 / 360.0, 0.28, 0.18, 1.0);
-        theme.danger = hsla(0.0, 0.76, 0.52, 1.0);
-        theme.danger_foreground = hsla(0.0, 0.0, 1.0, 1.0);
-    }
+            theme.primary = primary;
+            theme.primary_hover = primary_hover;
+            theme.primary_active = primary_active;
+            theme.primary_foreground = white;
+            theme.button_primary = primary;
+            theme.button_primary_hover = primary_hover;
+            theme.button_primary_active = primary_active;
+            theme.button_primary_foreground = white;
+            theme.secondary = secondary;
+            theme.secondary_hover = secondary_hover;
+            theme.secondary_active = secondary_active;
+            theme.secondary_foreground = secondary_fg;
+            theme.danger = danger;
+            theme.danger_hover = danger_hover;
+            theme.danger_active = danger_active;
+            theme.danger_foreground = white;
+            theme.ring = primary;
+            theme.selection = primary.opacity(0.28);
+            theme.switch = switch_off;
+            theme.switch_thumb = white;
+
+            theme.tokens.primary = primary.into();
+            theme.tokens.primary_hover = primary_hover.into();
+            theme.tokens.primary_active = primary_active.into();
+            theme.tokens.primary_foreground = white.into();
+            theme.tokens.button_primary = primary.into();
+            theme.tokens.button_primary_hover = primary_hover.into();
+            theme.tokens.button_primary_active = primary_active.into();
+            theme.tokens.button_primary_foreground = white.into();
+            theme.tokens.secondary = secondary.into();
+            theme.tokens.secondary_hover = secondary_hover.into();
+            theme.tokens.secondary_active = secondary_active.into();
+            theme.tokens.secondary_foreground = secondary_fg.into();
+            theme.tokens.danger = danger.into();
+            theme.tokens.danger_hover = danger_hover.into();
+            theme.tokens.danger_active = danger_active.into();
+            theme.tokens.danger_foreground = white.into();
+            theme.tokens.ring = primary.into();
+            theme.tokens.selection = primary.opacity(0.28).into();
+            theme.tokens.switch = switch_off.into();
+            theme.tokens.switch_thumb = white.into();
+        } else {
+            let primary = hsla(232.0 / 360.0, 0.82, 0.56, 1.0);
+            let primary_hover = hsla(232.0 / 360.0, 0.84, 0.51, 1.0);
+            let primary_active = hsla(232.0 / 360.0, 0.84, 0.46, 1.0);
+            let secondary = hsla(220.0 / 360.0, 0.22, 0.91, 1.0);
+            let secondary_hover = hsla(220.0 / 360.0, 0.24, 0.86, 1.0);
+            let secondary_active = hsla(220.0 / 360.0, 0.24, 0.82, 1.0);
+            let secondary_fg = hsla(222.0 / 360.0, 0.28, 0.18, 1.0);
+            let danger = hsla(0.0, 0.76, 0.52, 1.0);
+            let danger_hover = hsla(0.0, 0.78, 0.47, 1.0);
+            let danger_active = hsla(0.0, 0.78, 0.42, 1.0);
+            let switch_off = hsla(220.0 / 360.0, 0.16, 0.78, 1.0);
+
+            theme.primary = primary;
+            theme.primary_hover = primary_hover;
+            theme.primary_active = primary_active;
+            theme.primary_foreground = white;
+            theme.button_primary = primary;
+            theme.button_primary_hover = primary_hover;
+            theme.button_primary_active = primary_active;
+            theme.button_primary_foreground = white;
+            theme.secondary = secondary;
+            theme.secondary_hover = secondary_hover;
+            theme.secondary_active = secondary_active;
+            theme.secondary_foreground = secondary_fg;
+            theme.danger = danger;
+            theme.danger_hover = danger_hover;
+            theme.danger_active = danger_active;
+            theme.danger_foreground = white;
+            theme.ring = primary;
+            theme.selection = primary.opacity(0.22);
+            theme.switch = switch_off;
+            theme.switch_thumb = white;
+
+            theme.tokens.primary = primary.into();
+            theme.tokens.primary_hover = primary_hover.into();
+            theme.tokens.primary_active = primary_active.into();
+            theme.tokens.primary_foreground = white.into();
+            theme.tokens.button_primary = primary.into();
+            theme.tokens.button_primary_hover = primary_hover.into();
+            theme.tokens.button_primary_active = primary_active.into();
+            theme.tokens.button_primary_foreground = white.into();
+            theme.tokens.secondary = secondary.into();
+            theme.tokens.secondary_hover = secondary_hover.into();
+            theme.tokens.secondary_active = secondary_active.into();
+            theme.tokens.secondary_foreground = secondary_fg.into();
+            theme.tokens.danger = danger.into();
+            theme.tokens.danger_hover = danger_hover.into();
+            theme.tokens.danger_active = danger_active.into();
+            theme.tokens.danger_foreground = white.into();
+            theme.tokens.ring = primary.into();
+            theme.tokens.selection = primary.opacity(0.22).into();
+            theme.tokens.switch = switch_off.into();
+            theme.tokens.switch_thumb = white.into();
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,20 +265,29 @@ impl RenderOnce for AppButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
 
+        let is_icon_only = matches!(
+            self.size,
+            AppButtonSize::SmallIcon | AppButtonSize::RailIcon
+        );
         let (bg, fg, border, hover_bg) = if self.selected {
-            match self.variant {
-                AppButtonVariant::Primary => (
+            if is_icon_only || self.variant == AppButtonVariant::Ghost {
+                (
+                    theme.primary.opacity(if theme.is_dark() { 0.20 } else { 0.14 }),
+                    if is_icon_only {
+                        theme.foreground
+                    } else {
+                        theme.primary
+                    },
+                    theme.primary.opacity(0.65),
+                    theme.primary.opacity(0.26),
+                )
+            } else {
+                (
                     theme.primary,
                     theme.primary_foreground,
                     theme.primary,
-                    theme.primary.opacity(0.9),
-                ),
-                _ => (
-                    theme.primary.opacity(0.16),
-                    theme.foreground,
-                    theme.primary.opacity(0.55),
-                    theme.primary.opacity(0.24),
-                ),
+                    theme.primary.opacity(0.90),
+                )
             }
         } else {
             match self.variant {
@@ -504,7 +609,7 @@ impl RenderOnce for AppSelectTrigger {
                         .py_1p5()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(accent))
+                        .when(selected, |d| d.bg(primary.opacity(0.16)))
                         .hover(move |s| s.bg(accent.opacity(0.75)))
                         .on_click(move |_, window, cx| on_select(window, cx))
                         .child(
@@ -513,6 +618,7 @@ impl RenderOnce for AppSelectTrigger {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
+                                .when(selected, |t| t.font_semibold())
                                 .text_color(fg)
                                 .child(opt.label),
                         )

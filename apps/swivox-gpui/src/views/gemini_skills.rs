@@ -66,7 +66,11 @@ impl GeminiSkillsView {
         }
     }
 
-    fn render_repos_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_modal_overlay(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        self.render_repos_modal(entity, cx)
+    }
+
+    fn render_repos_modal(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         let (open, repos) = {
             let s = self.store.read(cx);
             (
@@ -82,7 +86,7 @@ impl GeminiSkillsView {
         }
         let st_dismiss = self.store.clone();
         let st_close = self.store.clone();
-        let ent_add = cx.entity();
+        let ent_add = entity.clone();
 
         let repo_rows: Vec<AnyElement> = repos
             .into_iter()
@@ -471,7 +475,6 @@ impl Render for GeminiSkillsView {
 
         let st_repos = self.store.clone();
         let st_refresh = self.store.clone();
-        let repos_modal = self.render_repos_modal(cx);
 
         div()
             .v_flex()
@@ -627,6 +630,5 @@ impl Render for GeminiSkillsView {
                         .children(b_rows),
                 ))
             })
-            .when_some(repos_modal, |root, m| root.child(m))
     }
 }

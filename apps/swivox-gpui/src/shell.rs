@@ -1350,7 +1350,7 @@ impl ManagerShell {
                         .line_height(px(20.))
                         .text_color(cx.theme().muted_foreground)
                         .child(tf(
-                            "确定从 Swivox 壳子卸载服务商插件「{0}」吗？卸载后该插件将从左侧栏移除，后台轮询与点灯人自动点火也会立即停止。",
+                            "确定卸载服务商插件「{0}」吗？卸载后该插件将从左侧栏移除，后台轮询与点灯人自动点火也会立即停止。",
                             &[&plugin_name],
                         )),
                 )
@@ -2233,8 +2233,28 @@ impl Render for ManagerShell {
             self.rebuild_localized_views(window, cx);
         }
         let is_global_route = self.store.read(cx).route.is_global();
+        let active_route = self.store.read(cx).route;
         let has_active_tool = !self.store.read(cx).active_tool.is_empty();
         let floating_toast = self.render_floating_toast(cx);
+        let route_view_modal = match active_route {
+            Route::PluginCenter => self
+                .plugin_center_view
+                .read(cx)
+                .render_modal_overlay(&self.plugin_center_view, cx),
+            Route::GeminiAccounts => self
+                .gemini_accounts_view
+                .read(cx)
+                .render_modal_overlay(&self.gemini_accounts_view, cx),
+            Route::GeminiMcp => self
+                .gemini_mcp_view
+                .read(cx)
+                .render_modal_overlay(&self.gemini_mcp_view, cx),
+            Route::GeminiSkills => self
+                .gemini_skills_view
+                .read(cx)
+                .render_modal_overlay(&self.gemini_skills_view, cx),
+            _ => None,
+        };
         let confirm_modal = self.render_confirm_modal_overlay(cx);
         let canvas_bg = if cx.theme().is_dark() {
             cx.theme().background
@@ -2272,6 +2292,7 @@ impl Render for ManagerShell {
                     )
                     .when_some(floating_toast, |pane, toast| pane.child(toast)),
             )
+            .when_some(route_view_modal, |root, modal| root.child(modal))
             .when_some(confirm_modal, |root, modal| root.child(modal))
     }
 }

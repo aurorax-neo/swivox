@@ -77,6 +77,10 @@ impl PluginCenterView {
 
         let data = self.store.read(cx);
         let installing_this = data.plugin_installing_id.as_deref() == Some(id.as_str());
+        let checking_this = data
+            .plugin_installing_id
+            .as_deref()
+            == Some(format!("check:{id}").as_str());
         let rolling_back_this = data
             .plugin_installing_id
             .as_deref()
@@ -127,10 +131,10 @@ impl PluginCenterView {
         let platform_label = item.supported_platforms.join(" / ");
         let mut host_req_parts = vec![format!("{}: {platform_label}", t("支持平台"))];
         if let Some(ref min_h) = item.min_host_version {
-            host_req_parts.push(tf("需主体 >= v{0}", &[min_h]));
+            host_req_parts.push(tf("需 Swivox >= v{0}", &[min_h]));
         }
         if let Some(ref max_h) = item.max_host_version {
-            host_req_parts.push(tf("兼容主体 <= v{0}", &[max_h]));
+            host_req_parts.push(tf("兼容 Swivox <= v{0}", &[max_h]));
         }
         let subtitle_meta_line = host_req_parts.join("  ·  ");
 
@@ -153,10 +157,10 @@ impl PluginCenterView {
                 match &item.host_compatibility {
                     PluginHostCompatibility::Compatible => None,
                     PluginHostCompatibility::RequiresHostUpgrade { required_min, .. } => {
-                        Some(tf("新版 v{0} 需主体 >= v{1}", &[bver, required_min]))
+                        Some(tf("新版 v{0} 需 Swivox >= v{1}", &[bver, required_min]))
                     }
                     PluginHostCompatibility::ExceedsMaxHost { supported_max, .. } => {
-                        Some(tf("v{0} 最高支持主体 v{1}", &[bver, supported_max]))
+                        Some(tf("v{0} 最高支持 Swivox v{1}", &[bver, supported_max]))
                     }
                     PluginHostCompatibility::UnsupportedApiVersion { plugin_api, .. } => Some(tf(
                         "v{0} 需插件协议 API v{1}",
@@ -207,7 +211,7 @@ impl PluginCenterView {
                     .outline()
                     .small()
                     .icon(IconName::ArrowRight)
-                    .label(t("前往升级主体"))
+                    .label(t("前往升级 Swivox"))
                     .on_click(move |_, _, cx| {
                         st_about.update(cx, |s, cx| s.navigate(Route::About, cx));
                     })
@@ -233,7 +237,7 @@ impl PluginCenterView {
                             .outline()
                             .small()
                             .disabled(true)
-                            .label(t("需先升级 Swivox 主体"))
+                            .label(t("需先升级 Swivox"))
                             .into_any_element(),
                     );
                 } else {
@@ -316,6 +320,44 @@ impl PluginCenterView {
                                         cx.notify();
                                     });
                                 }
+                            })
+                            .into_any_element(),
+                    );
+                } else if item.download_available {
+                    let st_chk_upd = self.store.clone();
+                    let pid_chk_upd = id.clone();
+                    left_actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-check-upd-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::RefreshCw)
+                            .label(if checking_this {
+                                t("检查更新中…")
+                            } else {
+                                t("检查更新")
+                            })
+                            .on_click(move |_, _, cx| {
+                                let pid = pid_chk_upd.clone();
+                                st_chk_upd.update(cx, |s, cx| {
+                                    s.check_single_provider_plugin_update(pid, cx)
+                                });
+                            })
+                            .into_any_element(),
+                    );
+                } else {
+                    let st_local_upd = self.store.clone();
+                    left_actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-local-upd-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::FolderOpen)
+                            .label(t("本地包更新…"))
+                            .on_click(move |_, _, cx| {
+                                st_local_upd.update(cx, |s, cx| {
+                                    s.pick_and_install_local_plugin_zip(cx)
+                                });
                             })
                             .into_any_element(),
                     );
@@ -432,6 +474,44 @@ impl PluginCenterView {
                                         cx.notify();
                                     });
                                 }
+                            })
+                            .into_any_element(),
+                    );
+                } else if item.download_available {
+                    let st_chk_upd = self.store.clone();
+                    let pid_chk_upd = id.clone();
+                    left_actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-check-upd-dis-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::RefreshCw)
+                            .label(if checking_this {
+                                t("检查更新中…")
+                            } else {
+                                t("检查更新")
+                            })
+                            .on_click(move |_, _, cx| {
+                                let pid = pid_chk_upd.clone();
+                                st_chk_upd.update(cx, |s, cx| {
+                                    s.check_single_provider_plugin_update(pid, cx)
+                                });
+                            })
+                            .into_any_element(),
+                    );
+                } else {
+                    let st_local_upd = self.store.clone();
+                    left_actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-local-upd-dis-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::FolderOpen)
+                            .label(t("本地包更新…"))
+                            .on_click(move |_, _, cx| {
+                                st_local_upd.update(cx, |s, cx| {
+                                    s.pick_and_install_local_plugin_zip(cx)
+                                });
                             })
                             .into_any_element(),
                     );
@@ -684,7 +764,16 @@ impl PluginCenterView {
             )
     }
 
-    fn render_third_party_install_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_modal_overlay(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        self.render_third_party_trust_confirm(cx)
+            .or_else(|| self.render_third_party_install_modal(entity, cx))
+    }
+
+    fn render_third_party_install_modal(
+        &self,
+        entity: &Entity<Self>,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let (open, tab, sources, busy) = {
             let s = self.store.read(cx);
             (
@@ -704,8 +793,8 @@ impl PluginCenterView {
         let st_tab_src = self.store.clone();
         let st_pick_zip = self.store.clone();
         let st_pick_dir = self.store.clone();
-        let ent_url = cx.entity();
-        let ent_add_src = cx.entity();
+        let ent_url = entity.clone();
+        let ent_add_src = entity.clone();
 
         let tab_bar = div()
             .h_flex()
@@ -1142,9 +1231,6 @@ impl Render for PluginCenterView {
             .map(|item| self.render_plugin_card(cx, item, lang).into_any_element())
             .collect();
 
-        let modal_3p = self.render_third_party_install_modal(cx);
-        let modal_trust = self.render_third_party_trust_confirm(cx);
-
         div()
             .v_flex()
             .w_full()
@@ -1175,12 +1261,9 @@ impl Render for PluginCenterView {
                                             .text_base()
                                             .font_semibold()
                                             .text_color(cx.theme().foreground)
-                                            .child(t("Swivox 宿主壳层 · 插件中心")),
+                                            .child(t("Swivox 插件中心")),
                                     )
-                                    .child(AppBadge::outline(tf(
-                                        "主体 v{0}",
-                                        &[host_ver],
-                                    )))
+                                    .child(AppBadge::outline(format!("v{host_ver}")))
                                     .child(AppBadge::good(tf(
                                         "已开启 {0} / {1}",
                                         &[&enabled_cnt.to_string(), &total.to_string()],
@@ -1200,7 +1283,7 @@ impl Render for PluginCenterView {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(t("所有服务商插件均从仓库按需独立下载（或从第三方插件包安装），不与宿主本体捆绑打包；关闭或卸载后立即释放子进程与后台轮询。")),
+                                    .child(t("按需安装、检查更新、回退或启停各服务商插件，也可导入第三方插件包；关闭或卸载后立即释放对应后台进程。")),
                             ),
                     )
                     .child(
@@ -1232,6 +1315,24 @@ impl Render for PluginCenterView {
                                 )
                             })
                             .child(
+                                AppButton::new("pc-refresh")
+                                    .outline()
+                                    .small()
+                                    .disabled(any_busy)
+                                    .icon(IconName::RefreshCw)
+                                    .label(if refreshing {
+                                        t("正在检查…")
+                                    } else {
+                                        t("检查更新")
+                                    })
+                                    .tooltip(t("检查所有已安装插件的远程更新状态"))
+                                    .on_click(move |_, _, cx| {
+                                        st_refresh.update(cx, |s, cx| {
+                                            s.refresh_provider_plugins_remote(true, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
                                 AppButton::new("pc-open-3p-modal")
                                     .secondary()
                                     .small()
@@ -1243,25 +1344,9 @@ impl Render for PluginCenterView {
                                             cx.notify();
                                         });
                                     }),
-                            )
-                            .child(
-                                AppButton::new("pc-refresh")
-                                    .outline()
-                                    .small()
-                                    .disabled(refreshing)
-                                    .icon(IconName::RefreshCw)
-                                    .label(t("刷新目录"))
-                                    .tooltip(t("刷新仓库插件目录与更新状态"))
-                                    .on_click(move |_, _, cx| {
-                                        st_refresh.update(cx, |s, cx| {
-                                            s.refresh_provider_plugins_remote(true, cx);
-                                        });
-                                    }),
                             ),
                     ),
             ))
             .children(cards)
-            .when_some(modal_3p, |el, m| el.child(m))
-            .when_some(modal_trust, |el, m| el.child(m))
     }
 }

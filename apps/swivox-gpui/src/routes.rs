@@ -262,7 +262,7 @@ impl Route {
     pub fn subtitle(self) -> String {
         match self {
             Route::PluginCenter => {
-                t("从官方仓库按需下载升级服务商插件，或安装第三方插件包与自定义插件源；Swivox 本体仅作为轻量宿主壳层运行")
+                t("按需安装、检查更新与管理官方及第三方服务商插件")
             }
             Route::Overview => t("检查问题、启动与快速修复"),
             Route::Relay => t("管理 API 供应商、协议、Key 与配置文件"),

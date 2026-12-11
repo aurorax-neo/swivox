@@ -160,6 +160,7 @@ where
                     .v_flex()
                     .w(px(740.))
                     .max_w_full()
+                    .max_h_full()
                     .overflow_hidden()
                     .gap_4()
                     .p_5()
@@ -268,6 +269,7 @@ where
                     .v_flex()
                     .w(width)
                     .max_w_full()
+                    .max_h_full()
                     .overflow_hidden()
                     .gap_4()
                     .p_5()
@@ -321,7 +323,15 @@ where
                                     }),
                             ),
                     )
-                    .child(div().v_flex().w_full().min_w_0().child(content))
+                    .child(
+                        div()
+                            .v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(470.))
+                            .overflow_y_scrollbar()
+                            .child(content),
+                    )
                     .child(
                         div()
                             .h_flex()

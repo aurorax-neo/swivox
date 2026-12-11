@@ -544,7 +544,15 @@ impl GeminiAccountsView {
             .into_any_element()
     }
 
-    fn render_oauth_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_modal_overlay(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        self.render_delete_confirm_modal(cx)
+            .or_else(|| self.render_oauth_modal(entity, cx))
+            .or_else(|| self.render_import_modal(entity, cx))
+            .or_else(|| self.render_edit_modal(entity, cx))
+            .or_else(|| self.render_export_modal(cx))
+    }
+
+    fn render_oauth_modal(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         let (sess_opt, waiting) = {
             let s = self.store.read(cx);
             (s.std_oauth_session.clone(), s.std_oauth_waiting)
@@ -554,7 +562,7 @@ impl GeminiAccountsView {
         let url_open = sess.verification_uri.clone();
         let st_cancel = self.store.clone();
         let st_dismiss = self.store.clone();
-        let ent_submit = cx.entity();
+        let ent_submit = entity.clone();
 
         let body = div()
             .v_flex()
@@ -635,7 +643,7 @@ impl GeminiAccountsView {
         ))
     }
 
-    fn render_import_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_import_modal(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         let (open, loading) = {
             let s = self.store.read(cx);
             (s.std_import_open, s.std_accounts_loading)
@@ -645,7 +653,7 @@ impl GeminiAccountsView {
         }
         let st_dismiss = self.store.clone();
         let st_cancel = self.store.clone();
-        let ent_exec = cx.entity();
+        let ent_exec = entity.clone();
 
         let content = div()
             .v_flex()
@@ -706,7 +714,7 @@ impl GeminiAccountsView {
         ))
     }
 
-    fn render_edit_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_edit_modal(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
         let (edit_id, cur_mode, cur_disabled, nodes, accounts) = {
             let s = self.store.read(cx);
             let id = s.std_editing_id.clone()?;
@@ -728,7 +736,7 @@ impl GeminiAccountsView {
         let st_dismiss = self.store.clone();
         let st_cancel = self.store.clone();
         let st_sw = self.store.clone();
-        let ent_save = cx.entity();
+        let ent_save = entity.clone();
         let id_save = edit_id.clone();
 
         let mut mode_opts = vec![
@@ -1259,12 +1267,6 @@ impl Render for GeminiAccountsView {
             })
             .collect();
 
-        let oauth_modal = self.render_oauth_modal(cx);
-        let import_modal = self.render_import_modal(cx);
-        let edit_modal = self.render_edit_modal(cx);
-        let export_modal = self.render_export_modal(cx);
-        let del_modal = self.render_delete_confirm_modal(cx);
-
         div()
             .v_flex()
             .w_full()
@@ -1389,10 +1391,5 @@ impl Render for GeminiAccountsView {
             } else {
                 div().v_flex().w_full().gap_3().children(cards).into_any_element()
             })
-            .when_some(oauth_modal, |el, m| el.child(m))
-            .when_some(import_modal, |el, m| el.child(m))
-            .when_some(edit_modal, |el, m| el.child(m))
-            .when_some(export_modal, |el, m| el.child(m))
-            .when_some(del_modal, |el, m| el.child(m))
     }
 }

@@ -1288,6 +1288,54 @@ mod visual_audit {
                     });
                 }),
             ),
+            (
+                "23d_gemini_export_checked_dark.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.active_tool = "gemini".to_string();
+                            s.navigate(Route::GeminiAccounts, cx);
+                        });
+                    });
+                    std::thread::sleep(Duration::from_millis(320));
+                    hcx.run_until_parked();
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.open_standard_plugin_export_modal(cx);
+                            // 取消勾选最后一项，同时同屏对比「已勾选」与「未勾选」复选框样式
+                            if let Some(last_id) = s
+                                .std_plugin_snapshot
+                                .as_ref()
+                                .and_then(|w| w.accounts.accounts.last())
+                                .filter(|_| {
+                                    s.std_plugin_snapshot
+                                        .as_ref()
+                                        .is_some_and(|w| w.accounts.accounts.len() > 1)
+                                })
+                                .map(|a| a.id.clone())
+                            {
+                                s.std_export_selected_ids.remove(&last_id);
+                            }
+                            cx.notify();
+                        });
+                    });
+                }),
+            ),
+            (
+                "23e_gemini_export_checked_light.png",
+                Box::new(|hcx, store| {
+                    i18n::set_language(Language::En);
+                    hcx.update(|app| {
+                        Theme::change(ThemeMode::Light, None, app);
+                        widgets::apply_cjk_typography(app);
+                        store.update(app, |s, cx| {
+                            s.prefs.theme = UiThemeMode::Light;
+                            s.prefs.language = Language::En;
+                            cx.notify();
+                        });
+                    });
+                }),
+            ),
         ];
 
         for (filename, step_fn) in steps {

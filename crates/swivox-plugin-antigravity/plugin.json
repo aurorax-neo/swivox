@@ -6,8 +6,8 @@
   "version": "0.3.0",
   "minHostVersion": "0.2.5",
   "releaseTag": "plugin-antigravity-v0.3.0",
-  "changelogZh": "独立版本体系首发：与 Swivox 主体解耦独立发版，支持冒烟自检与一键回退上一版本。",
-  "changelogEn": "Initial independent plugin release: decoupled from Swivox host versioning with smoke-test auto-rollback.",
+  "changelogZh": "支持插件独立发版、冒烟自检与一键回退上一版本。",
+  "changelogEn": "Independent plugin release with smoke-test verification and 1-click rollback.",
   "icon": "icon.svg",
   "entrypoint": {
     "macos-arm64": "bin/swivox-plugin-antigravity",

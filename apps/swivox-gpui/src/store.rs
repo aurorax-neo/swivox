@@ -371,6 +371,7 @@ pub struct AppStore {
     pub std_accounts_search_query: String,
     pub std_oauth_session: Option<StandardOAuthStartSession>,
     pub std_oauth_waiting: bool,
+    pub std_oauth_manual_submitting: bool,
     pub std_oauth_reauth_target: Option<(String, String)>,
     pub std_import_open: bool,
     pub std_export_modal_open: bool,
@@ -583,6 +584,7 @@ impl AppStore {
             std_accounts_search_query: String::new(),
             std_oauth_session: None,
             std_oauth_waiting: false,
+            std_oauth_manual_submitting: false,
             std_oauth_reauth_target: None,
             std_import_open: false,
             std_export_modal_open: false,
@@ -732,6 +734,7 @@ impl AppStore {
         self.std_accounts_search_query.clear();
         self.std_oauth_session = None;
         self.std_oauth_waiting = false;
+        self.std_oauth_manual_submitting = false;
         self.std_oauth_reauth_target = None;
         self.std_import_open = false;
         self.std_export_modal_open = false;
@@ -4037,19 +4040,24 @@ impl AppStore {
                         if store.active_tool != exp_done {
                             return;
                         }
-                        store.std_oauth_waiting = false;
                         if done_res.status == "ok" {
+                            store.std_oauth_waiting = false;
+                            store.std_oauth_manual_submitting = false;
                             store.std_oauth_session = None;
                             store.std_oauth_reauth_target = None;
                             store.std_plugin_snapshot = Some(done_res.payload.snapshot);
                             store.tool_entries = commands::list_tools().payload.tools;
                             store.reload_lamplighter_local(cx);
                             store.set_notice(t("账号与配额"), done_res.message, "ok", cx);
+                        } else if store.std_oauth_manual_submitting {
+                            cx.notify();
                         } else if store.std_oauth_session.is_some() {
+                            store.std_oauth_waiting = false;
                             store.std_oauth_session = None;
                             store.std_oauth_reauth_target = None;
                             store.set_notice(t("账号与配额"), done_res.message, "failed", cx);
                         } else {
+                            store.std_oauth_waiting = false;
                             cx.notify();
                         }
                     },
@@ -4114,19 +4122,24 @@ impl AppStore {
                         if store.active_tool != exp_done {
                             return;
                         }
-                        store.std_oauth_waiting = false;
                         if done_res.status == "ok" {
+                            store.std_oauth_waiting = false;
+                            store.std_oauth_manual_submitting = false;
                             store.std_oauth_session = None;
                             store.std_oauth_reauth_target = None;
                             store.std_plugin_snapshot = Some(done_res.payload.snapshot);
                             store.tool_entries = commands::list_tools().payload.tools;
                             store.reload_lamplighter_local(cx);
                             store.set_notice(t("重新授权"), done_res.message, "ok", cx);
+                        } else if store.std_oauth_manual_submitting {
+                            cx.notify();
                         } else if store.std_oauth_session.is_some() {
+                            store.std_oauth_waiting = false;
                             store.std_oauth_session = None;
                             store.std_oauth_reauth_target = None;
                             store.set_notice(t("重新授权"), done_res.message, "failed", cx);
                         } else {
+                            store.std_oauth_waiting = false;
                             cx.notify();
                         }
                     },
@@ -4143,6 +4156,7 @@ impl AppStore {
         }
         self.std_oauth_session = None;
         self.std_oauth_waiting = false;
+        self.std_oauth_manual_submitting = false;
         self.std_oauth_reauth_target = None;
         cx.notify();
     }
@@ -4170,6 +4184,7 @@ impl AppStore {
             .as_ref()
             .map(|(id, _)| id.clone());
         self.std_oauth_waiting = true;
+        self.std_oauth_manual_submitting = true;
         cx.notify();
         self.spawn_tokio(
             cx,
@@ -4178,8 +4193,9 @@ impl AppStore {
                     .await
             },
             move |store, res, cx| {
-                store.std_oauth_waiting = false;
+                store.std_oauth_manual_submitting = false;
                 if res.status == "ok" {
+                    store.std_oauth_waiting = false;
                     store.std_oauth_session = None;
                     store.std_oauth_reauth_target = None;
                     if store.active_tool == expected_id {
@@ -4189,6 +4205,7 @@ impl AppStore {
                     store.reload_lamplighter_local(cx);
                     store.set_notice(t("账号与配额"), res.message, "ok", cx);
                 } else {
+                    store.std_oauth_waiting = store.std_oauth_session.is_some();
                     store.set_notice(t("手动回调验证"), res.message, "failed", cx);
                 }
             },

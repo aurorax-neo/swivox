@@ -309,7 +309,11 @@ impl GeminiAccountsView {
                     lbl
                 });
                 btn = if m.primary {
-                    btn.primary().icon(IconName::Check)
+                    if is_active {
+                        btn.secondary().icon(IconName::Check)
+                    } else {
+                        btn.primary().icon(IconName::Check)
+                    }
                 } else {
                     btn.outline()
                 };
@@ -405,38 +409,49 @@ impl GeminiAccountsView {
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .children(switch_btns)
-                            .child(
-                                AppButton::new(SharedString::from(format!(
-                                    "std-acc-refresh-{}",
-                                    acc.id
-                                )))
-                                .outline()
-                                .small()
-                                .disabled(refreshing || acc.needs_reauth)
-                                .icon(IconName::RefreshCw)
-                                .label(if refreshing {
-                                    t("刷新中…")
-                                } else {
-                                    t("刷新")
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let id = id_refresh.clone();
-                                    st_refresh.update(cx, |s, cx| {
-                                        s.refresh_single_standard_plugin_quota(id, cx)
-                                    });
-                                }),
-                            )
-                            .child(
-                                AppButton::new(SharedString::from(format!(
+                            .when(!acc.needs_reauth, |bar| {
+                                bar.children(switch_btns)
+                                    .child(
+                                        div()
+                                            .w(px(1.))
+                                            .h(px(16.))
+                                            .mx_0p5()
+                                            .bg(cx.theme().border),
+                                    )
+                                    .child(
+                                        AppButton::new(SharedString::from(format!(
+                                            "std-acc-refresh-{}",
+                                            acc.id
+                                        )))
+                                        .ghost()
+                                        .small_icon()
+                                        .disabled(refreshing)
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip(if refreshing {
+                                            t("刷新中…")
+                                        } else {
+                                            t("刷新配额")
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let id = id_refresh.clone();
+                                            st_refresh.update(cx, |s, cx| {
+                                                s.refresh_single_standard_plugin_quota(id, cx)
+                                            });
+                                        }),
+                                    )
+                            })
+                            .child({
+                                let reauth_btn = AppButton::new(SharedString::from(format!(
                                     "std-acc-reauth-{}",
                                     acc.id
                                 )))
-                                .outline()
-                                .small()
-                                .icon(IconName::KeyRound)
-                                .label(t("重新授权"))
-                                .on_click(move |_, _, cx| {
+                                .icon(IconName::KeyRound);
+                                let reauth_btn = if acc.needs_reauth {
+                                    reauth_btn.primary().small().label(t("重新授权"))
+                                } else {
+                                    reauth_btn.ghost().small_icon().tooltip(t("重新授权"))
+                                };
+                                reauth_btn.on_click(move |_, _, cx| {
                                     let id = id_reauth.clone();
                                     let em = email_reauth.clone();
                                     let ck = ckey_reauth.clone();
@@ -450,16 +465,26 @@ impl GeminiAccountsView {
                                             cx,
                                         );
                                     });
-                                }),
-                            )
+                                })
+                            })
+                            .when(acc.needs_reauth, |bar| {
+                                bar.child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(px(16.))
+                                        .mx_0p5()
+                                        .bg(cx.theme().border),
+                                )
+                            })
                             .child(
                                 AppButton::new(SharedString::from(format!(
                                     "std-acc-edit-{}",
                                     acc.id
                                 )))
-                                .outline()
-                                .small()
-                                .label(t("编辑"))
+                                .ghost()
+                                .small_icon()
+                                .icon(IconName::SquarePen)
+                                .tooltip(t("编辑账号"))
                                 .on_click(move |_, window, cx| {
                                     let target = acc_edit.clone();
                                     ent_edit.update(cx, |v, cx| {
@@ -496,9 +521,10 @@ impl GeminiAccountsView {
                                     "std-acc-del-{}",
                                     acc.id
                                 )))
-                                .danger()
+                                .ghost()
                                 .small_icon()
                                 .icon(IconName::Trash)
+                                .tooltip(t("删除账号"))
                                 .on_click(move |_, _, cx| {
                                     let id = id_del.clone();
                                     st_del.update(cx, |s, cx| {
@@ -1256,19 +1282,13 @@ impl Render for GeminiAccountsView {
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(220.))
-                                    .child(Input::new(&self.search_input)),
-                            )
+                            .gap_2()
                             .child(
                                 div()
                                     .h_flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .children(oauth_btns)
                                     .when_some(local_scan_label, |row, lbl| {
                                         row.child(
@@ -1284,7 +1304,14 @@ impl Render for GeminiAccountsView {
                                                     });
                                                 }),
                                         )
-                                    })
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
                                     .when(acc_spec.token_import, |row| {
                                         row.child(
                                             AppButton::new("std-acc-open-import")
@@ -1323,8 +1350,9 @@ impl Render for GeminiAccountsView {
                                             .label(if loading {
                                                 t("刷新中…")
                                             } else {
-                                                t("刷新全部配额")
+                                                t("刷新配额")
                                             })
+                                            .tooltip(t("刷新全部配额"))
                                             .on_click(move |_, _, cx| {
                                                 st_refresh_all.update(cx, |s, cx| {
                                                     s.refresh_all_standard_plugin_quotas(cx)
@@ -1332,7 +1360,8 @@ impl Render for GeminiAccountsView {
                                             }),
                                     ),
                             ),
-                    ),
+                    )
+                    .child(Input::new(&self.search_input)),
             ))
             .child(if cards.is_empty() {
                 panel_card(

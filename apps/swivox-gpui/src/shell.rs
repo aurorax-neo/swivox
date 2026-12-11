@@ -511,48 +511,78 @@ impl ManagerShell {
                         );
                     }
 
+                    let single_target = detect.targets.len() == 1;
                     for (idx, tgt) in detect.targets.iter().enumerate() {
-                        if idx > 0 {
-                            elems.push(
-                                div()
-                                    .w(px(1.))
-                                    .h(px(18.))
-                                    .mx_0p5()
-                                    .bg(cx.theme().border)
-                                    .into_any_element(),
-                            );
-                        }
                         let tlbl = if lang == Language::En && !tgt.label_en.is_empty() {
                             tgt.label_en.clone()
                         } else {
                             tgt.label_zh.clone()
                         };
-                        let st_str = if tgt.running { "running" } else { "stopped" };
-                        let badge = if tgt.running {
-                            AppBadge::good(format!("{tlbl} {}", status_label(st_str)))
+                        let dot_color = if tgt.running {
+                            cx.theme().success
                         } else {
-                            AppBadge::warn(format!("{tlbl} {}", status_label(st_str)))
+                            cx.theme().warning
                         };
-                        elems.push(badge.into_any_element());
-                        if let Some(ref extra) = tgt.extra_badge
+
+                        let mut capsule = div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .pl_3()
+                            .pr_1p5()
+                            .py_1()
+                            .rounded(px(9.))
+                            .bg(cx.theme().secondary.opacity(0.28))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(tlbl.clone()),
+                                    ),
+                            );
+
+                        if single_target
+                            && let Some(ref extra) = tgt.extra_badge
                             && !extra.is_empty()
                         {
-                            elems.push(AppBadge::info(extra.clone()).into_any_element());
+                            capsule = capsule.child(AppBadge::info(extra.clone()));
                         }
+
+                        capsule = capsule.child(
+                            div()
+                                .w(px(1.))
+                                .h(px(14.))
+                                .bg(cx.theme().border),
+                        );
+
                         if tgt.running {
                             let st_stop = self.store.clone();
                             let tkey = tgt.key.clone();
                             let tlbl_stop = tlbl.clone();
-                            elems.push(
+                            capsule = capsule.child(
                                 AppButton::new(SharedString::from(format!(
                                     "topbar-stop-std-{}",
                                     tgt.key
                                 )))
-                                .danger()
-                                .small()
+                                .ghost()
+                                .small_icon()
                                 .disabled(std_pending)
                                 .icon(IconName::PowerOff)
-                                .label(tf("停止 {0}", &[&tlbl]))
+                                .tooltip(tf("停止 {0}", &[&tlbl]))
                                 .on_click(move |_, _, cx| {
                                     let tk = tkey.clone();
                                     let tl = tlbl_stop.clone();
@@ -565,10 +595,10 @@ impl ManagerShell {
                                             cx,
                                         );
                                     });
-                                })
-                                .into_any_element(),
+                                }),
                             );
                         }
+
                         let st_launch = self.store.clone();
                         let tkey = tgt.key.clone();
                         let tlbl_launch = tlbl.clone();
@@ -579,41 +609,43 @@ impl ManagerShell {
                         )))
                         .small()
                         .disabled(std_pending)
-                        .icon(IconName::Rocket)
-                        .label(if is_running {
-                            tf("重启 {0}", &[&tlbl])
+                        .icon(if is_running {
+                            IconName::RotateCcw
                         } else {
-                            tf("启动 {0}", &[&tlbl])
+                            IconName::Rocket
+                        })
+                        .label(if is_running {
+                            t("重启")
+                        } else {
+                            t("启动")
                         });
-                        let launch_btn = if idx == 0 {
+                        let launch_btn = if is_running {
+                            launch_btn.outline()
+                        } else if idx == 0 {
                             launch_btn.primary()
                         } else {
                             launch_btn.secondary()
                         };
-                        elems.push(
-                            launch_btn
-                                .on_click(move |_, _, cx| {
-                                    let tk = tkey.clone();
-                                    let tl = tlbl_launch.clone();
-                                    st_launch.update(cx, |s, cx| {
-                                        if is_running {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartStandardPluginTarget {
-                                                    target: tk,
-                                                    label: tl,
-                                                    clean_conflict: false,
-                                                },
-                                                cx,
-                                            );
-                                        } else {
-                                            s.launch_standard_plugin_target_now(
-                                                tk, false, false, cx,
-                                            );
-                                        }
-                                    });
-                                })
-                                .into_any_element(),
-                        );
+                        capsule = capsule.child(launch_btn.on_click(move |_, _, cx| {
+                            let tk = tkey.clone();
+                            let tl = tlbl_launch.clone();
+                            st_launch.update(cx, |s, cx| {
+                                if is_running {
+                                    s.request_action_confirm(
+                                        PendingActionConfirm::RestartStandardPluginTarget {
+                                            target: tk,
+                                            label: tl,
+                                            clean_conflict: false,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    s.launch_standard_plugin_target_now(tk, false, false, cx);
+                                }
+                            });
+                        }));
+
+                        elems.push(capsule.into_any_element());
                     }
 
                     div()
@@ -697,29 +729,48 @@ impl ManagerShell {
                 )
             })
             .when(show_codex_controls, |bar| {
-                let badge_text = format!("Codex {}", status_label(codex_status));
-                let badge = match status_tone(codex_status) {
-                    StatusTone::Good => AppBadge::good(badge_text),
-                    StatusTone::Bad => AppBadge::bad(badge_text),
-                    StatusTone::Warn => AppBadge::warn(badge_text),
+                let dot_color = match status_tone(codex_status) {
+                    StatusTone::Good => cx.theme().success,
+                    StatusTone::Bad => cx.theme().danger,
+                    StatusTone::Warn => cx.theme().warning,
                 };
+                let status_tip = format!("Codex {}", status_label(codex_status));
 
                 bar.child(
                     div()
                         .h_flex()
-                        .flex_wrap()
-                        .justify_end()
                         .items_center()
-                        .gap_2p5()
-                        .child(badge)
+                        .gap_2()
+                        .pl_3()
+                        .pr_1p5()
+                        .py_1()
+                        .rounded(px(9.))
+                        .bg(cx.theme().secondary.opacity(0.28))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(status_tip),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
                         .when(codex_running, |row| {
                             row.child(
                                 AppButton::new("topbar-stop-codex")
-                                    .danger()
-                                    .small()
+                                    .ghost()
+                                    .small_icon()
                                     .disabled(controls_disabled)
                                     .icon(IconName::PowerOff)
-                                    .label(t("停止 Codex"))
+                                    .tooltip(t("停止 Codex"))
                                     .on_click(move |_, _, cx| {
                                         store_stop.update(cx, |s, cx| {
                                             s.request_action_confirm(
@@ -730,30 +781,38 @@ impl ManagerShell {
                                     }),
                             )
                         })
-                        .child(
-                            AppButton::new("topbar-launch-or-restart-codex")
-                                .primary()
+                        .child({
+                            let btn = AppButton::new("topbar-launch-or-restart-codex")
                                 .small()
                                 .disabled(controls_disabled)
-                                .icon(IconName::Rocket)
-                                .label(if codex_running {
-                                    t("重启 Codex")
+                                .icon(if codex_running {
+                                    IconName::RotateCcw
                                 } else {
-                                    t("启动 Codex")
+                                    IconName::Rocket
                                 })
-                                .on_click(move |_, _, cx| {
-                                    store_launch.update(cx, |s, cx| {
-                                        if codex_running {
-                                            s.request_action_confirm(
-                                                PendingActionConfirm::RestartCodex,
-                                                cx,
-                                            );
-                                        } else {
-                                            s.launch_codex(cx);
-                                        }
-                                    });
-                                }),
-                        ),
+                                .label(if codex_running {
+                                    t("重启")
+                                } else {
+                                    t("启动")
+                                });
+                            let btn = if codex_running {
+                                btn.outline()
+                            } else {
+                                btn.primary()
+                            };
+                            btn.on_click(move |_, _, cx| {
+                                store_launch.update(cx, |s, cx| {
+                                    if codex_running {
+                                        s.request_action_confirm(
+                                            PendingActionConfirm::RestartCodex,
+                                            cx,
+                                        );
+                                    } else {
+                                        s.launch_codex(cx);
+                                    }
+                                });
+                            })
+                        }),
                 )
             })
             .when_some(std_controls_el, |bar, el| bar.child(el))

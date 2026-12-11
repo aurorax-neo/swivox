@@ -17,7 +17,7 @@ fn gemini_plugin_json_manifest_is_valid_and_declares_standard_ui_features() {
     manifest.validate().expect("validate gemini plugin.json");
     assert_eq!(manifest.id, "gemini");
     assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.version, "0.3.0");
+    assert_eq!(manifest.version, "0.3.1");
     assert!(manifest.features.accounts.is_some());
     assert!(manifest.features.mcp);
     assert!(manifest.features.skills);
@@ -147,4 +147,44 @@ async fn gemini_stdio_rpc_migrates_legacy_accounts_and_serves_standard_snapshots
     let _ = rpc_call(&mut cli_w, &mut lines, 6, "lifecycle.shutdown", json!({})).await;
     drop(cli_w);
     srv_task.await.unwrap();
+}
+
+#[test]
+fn bind_runtime_data_dirs_recovers_legacy_accounts_when_data_dir_has_empty_accounts_stub() {
+    let tmp = TempDir::new().unwrap();
+    let swivox_dir = tmp.path().join("swivox");
+    let legacy_dir = swivox_dir.join("plugins/gemini");
+    let data_dir = swivox_dir.join("plugins/data/gemini");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Empty stub created before migration
+    std::fs::write(data_dir.join("accounts.json"), r#"{"accounts":[]}"#).unwrap();
+    // Real user accounts still in legacy path
+    std::fs::write(
+        legacy_dir.join("accounts.json"),
+        r#"{
+            "activeAccountId": "gem-legacy",
+            "accounts": [{
+                "id": "gem-legacy",
+                "email": "legacy@google.com",
+                "token": {
+                    "accessToken": "ya29.x",
+                    "refreshToken": "1//0g.x",
+                    "expiryTimestamp": 1999999999,
+                    "oauthClientKey": "antigravity"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    swivox_plugin_gemini::accounts::bind_runtime_data_dirs(&data_dir, &swivox_dir);
+    let migrated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join("accounts.json")).unwrap()).unwrap();
+    assert_eq!(
+        migrated["accounts"].as_array().map(Vec::len),
+        Some(1),
+        "empty accounts.json stub in data_dir must not shadow non-empty legacy accounts.json"
+    );
 }

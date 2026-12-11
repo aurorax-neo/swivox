@@ -199,9 +199,10 @@ impl PluginCenterView {
         );
         let platform_ok = item.download_available || platform_supported;
 
-        let mut actions: Vec<AnyElement> = Vec::new();
+        let mut left_actions: Vec<AnyElement> = Vec::new();
+        let mut right_actions: Vec<AnyElement> = Vec::new();
         if needs_host_upgrade {
-            actions.push(
+            left_actions.push(
                 AppButton::new(SharedString::from(format!("plugin-host-upgrade-{id}")))
                     .outline()
                     .small()
@@ -216,7 +217,7 @@ impl PluginCenterView {
         match item.state {
             PluginLifecycleState::NotInstalled => {
                 if !platform_ok {
-                    actions.push(
+                    right_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-unsup-{id}")))
                             .outline()
                             .small()
@@ -227,7 +228,7 @@ impl PluginCenterView {
                 } else if !item.host_compatibility.is_compatible()
                     && item.compatible_install_version.is_none()
                 {
-                    actions.push(
+                    right_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-incompat-{id}")))
                             .outline()
                             .small()
@@ -245,7 +246,7 @@ impl PluginCenterView {
                     } else {
                         t("下载并安装")
                     };
-                    actions.push(
+                    right_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-install-{id}")))
                             .primary()
                             .small()
@@ -283,7 +284,7 @@ impl PluginCenterView {
                     let pname_upd = name.clone();
                     let pvendor_upd = item.vendor.clone();
                     let psrc_upd = item.source_label.clone();
-                    actions.push(
+                    left_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-update-{id}")))
                             .secondary()
                             .small()
@@ -324,7 +325,7 @@ impl PluginCenterView {
                     let pid_rb = id.clone();
                     let pname_rb = name.clone();
                     let ver_rb = rb_ver.clone();
-                    actions.push(
+                    left_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-rollback-{id}")))
                             .outline()
                             .small()
@@ -346,7 +347,37 @@ impl PluginCenterView {
                             .into_any_element(),
                     );
                 }
-                actions.push(
+                right_actions.push(
+                    AppButton::new(SharedString::from(format!("plugin-uninstall-{id}")))
+                        .ghost()
+                        .small_icon()
+                        .disabled(any_busy)
+                        .icon(IconName::Trash)
+                        .tooltip(t("卸载插件"))
+                        .on_click(move |_, _, cx| {
+                            let pid = id_uninstall.clone();
+                            let pname = name_uninstall.clone();
+                            st_uninstall.update(cx, |s, cx| {
+                                s.request_uninstall_provider_plugin(pid, pname, cx)
+                            });
+                        })
+                        .into_any_element(),
+                );
+                right_actions.push(
+                    AppButton::new(SharedString::from(format!("plugin-disable-{id}")))
+                        .outline()
+                        .small()
+                        .disabled(any_busy)
+                        .icon(IconName::PowerOff)
+                        .label(t("关闭插件"))
+                        .on_click(move |_, _, cx| {
+                            let pid = id_disable.clone();
+                            st_disable
+                                .update(cx, |s, cx| s.toggle_provider_plugin(pid, false, cx));
+                        })
+                        .into_any_element(),
+                );
+                right_actions.push(
                     AppButton::new(SharedString::from(format!("plugin-open-ws-{id}")))
                         .primary()
                         .small()
@@ -361,36 +392,6 @@ impl PluginCenterView {
                         })
                         .into_any_element(),
                 );
-                actions.push(
-                    AppButton::new(SharedString::from(format!("plugin-disable-{id}")))
-                        .secondary()
-                        .small()
-                        .disabled(any_busy)
-                        .icon(IconName::PowerOff)
-                        .label(t("关闭插件"))
-                        .on_click(move |_, _, cx| {
-                            let pid = id_disable.clone();
-                            st_disable
-                                .update(cx, |s, cx| s.toggle_provider_plugin(pid, false, cx));
-                        })
-                        .into_any_element(),
-                );
-                actions.push(
-                    AppButton::new(SharedString::from(format!("plugin-uninstall-{id}")))
-                        .danger()
-                        .small()
-                        .disabled(any_busy)
-                        .icon(IconName::Trash)
-                        .label(t("卸载插件"))
-                        .on_click(move |_, _, cx| {
-                            let pid = id_uninstall.clone();
-                            let pname = name_uninstall.clone();
-                            st_uninstall.update(cx, |s, cx| {
-                                s.request_uninstall_provider_plugin(pid, pname, cx)
-                            });
-                        })
-                        .into_any_element(),
-                );
             }
             PluginLifecycleState::Disabled => {
                 if let Some(ref ver_txt) = update_ver {
@@ -399,7 +400,7 @@ impl PluginCenterView {
                     let pname_upd = name.clone();
                     let pvendor_upd = item.vendor.clone();
                     let psrc_upd = item.source_label.clone();
-                    actions.push(
+                    left_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-update-dis-{id}")))
                             .secondary()
                             .small()
@@ -440,7 +441,7 @@ impl PluginCenterView {
                     let pid_rb = id.clone();
                     let pname_rb = name.clone();
                     let ver_rb = rb_ver.clone();
-                    actions.push(
+                    left_actions.push(
                         AppButton::new(SharedString::from(format!("plugin-rollback-dis-{id}")))
                             .outline()
                             .small()
@@ -462,7 +463,23 @@ impl PluginCenterView {
                             .into_any_element(),
                     );
                 }
-                actions.push(
+                right_actions.push(
+                    AppButton::new(SharedString::from(format!("plugin-uninstall-dis-{id}")))
+                        .ghost()
+                        .small_icon()
+                        .disabled(any_busy)
+                        .icon(IconName::Trash)
+                        .tooltip(t("卸载插件"))
+                        .on_click(move |_, _, cx| {
+                            let pid = id_uninstall.clone();
+                            let pname = name_uninstall.clone();
+                            st_uninstall.update(cx, |s, cx| {
+                                s.request_uninstall_provider_plugin(pid, pname, cx)
+                            });
+                        })
+                        .into_any_element(),
+                );
+                right_actions.push(
                     AppButton::new(SharedString::from(format!("plugin-enable-{id}")))
                         .primary()
                         .small()
@@ -473,22 +490,6 @@ impl PluginCenterView {
                             let pid = id_enable.clone();
                             st_enable
                                 .update(cx, |s, cx| s.toggle_provider_plugin(pid, true, cx));
-                        })
-                        .into_any_element(),
-                );
-                actions.push(
-                    AppButton::new(SharedString::from(format!("plugin-uninstall-dis-{id}")))
-                        .danger()
-                        .small()
-                        .disabled(any_busy)
-                        .icon(IconName::Trash)
-                        .label(t("卸载插件"))
-                        .on_click(move |_, _, cx| {
-                            let pid = id_uninstall.clone();
-                            let pname = name_uninstall.clone();
-                            st_uninstall.update(cx, |s, cx| {
-                                s.request_uninstall_provider_plugin(pid, pname, cx)
-                            });
                         })
                         .into_any_element(),
                 );
@@ -658,11 +659,28 @@ impl PluginCenterView {
                     .h_flex()
                     .flex_wrap()
                     .w_full()
-                    .pt_1()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border.opacity(0.55))
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap_2()
-                    .children(actions),
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(left_actions),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(right_actions),
+                    ),
             )
     }
 
@@ -1118,9 +1136,6 @@ impl Render for PluginCenterView {
         let st_update_all = self.store.clone();
         let st_3p = self.store.clone();
         let st_refresh = self.store.clone();
-        let st_ll = self.store.clone();
-        let st_cache = self.store.clone();
-        let st_settings = self.store.clone();
 
         let cards: Vec<AnyElement> = plugins
             .iter()
@@ -1230,43 +1245,12 @@ impl Render for PluginCenterView {
                                     }),
                             )
                             .child(
-                                AppButton::new("pc-goto-lamplighter")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Bell)
-                                    .label(t("点灯人监控"))
-                                    .on_click(move |_, _, cx| {
-                                        st_ll.update(cx, |s, cx| s.navigate(Route::Lamplighter, cx));
-                                    }),
-                            )
-                            .child(
-                                AppButton::new("pc-goto-cache")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Trash)
-                                    .label(t("AI Agent 缓存清理"))
-                                    .on_click(move |_, _, cx| {
-                                        st_cache
-                                            .update(cx, |s, cx| s.navigate(Route::AgentCache, cx));
-                                    }),
-                            )
-                            .child(
-                                AppButton::new("pc-goto-settings")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Settings)
-                                    .label(t("代理池与全局设置"))
-                                    .on_click(move |_, _, cx| {
-                                        st_settings
-                                            .update(cx, |s, cx| s.navigate(Route::Settings, cx));
-                                    }),
-                            )
-                            .child(
                                 AppButton::new("pc-refresh")
                                     .outline()
-                                    .small_icon()
+                                    .small()
                                     .disabled(refreshing)
                                     .icon(IconName::RefreshCw)
+                                    .label(t("刷新目录"))
                                     .tooltip(t("刷新仓库插件目录与更新状态"))
                                     .on_click(move |_, _, cx| {
                                         st_refresh.update(cx, |s, cx| {

@@ -1,7 +1,8 @@
 //! `/Applications/Gemini.app`（`com.google.GeminiMacOS`）原生 Google OAuth 2.0 Loopback PKCE (`S256`) 认证实现。
 //!
 //! 严格对齐 `Gemini.app` 内置 `JANOAuthConfigHelper` 与 `argo::auth::AuthCodeProviderLocalhost`：
-//! - 原生桌面 PKCE Client ID：`839509190550-l232s7lupkp6f57818eshd7u4sl4920h.apps.googleusercontent.com`（无 `client_secret`）
+//! - 原生桌面 Client ID：`839509190550-l232s7lupkp6f57818eshd7u4sl4920h.apps.googleusercontent.com`
+//!   + 运行时动态从本机安装的 `Gemini.app/Contents/MacOS/Gemini` 数据段提取配对 OAuth 客户端参数（支持环境变量覆盖与 `0600` 指纹缓存，零硬编码凭据）
 //! - 完整 18 项原生权限域（包含 `auth/gemini`、`auth/assistant`、`auth/aicode`、`auth/cloud-platform` 等），
 //!   产出的 `refresh_token` 同时支持：
 //!   1. `robinfrontend-pa.googleapis.com` 原生 `RobinService/GetUsageInfo` 独立额度查询；
@@ -9,15 +10,17 @@
 //!   3. 内置 Code Mode（`Contents/Helpers/agy`）工作流。
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use swivox_core::antigravity::AntigravityOAuthStartResponse;
 use swivox_core::antigravity::oauth::{GoogleUserInfo, fetch_google_userinfo};
@@ -33,6 +36,358 @@ pub const GEMINI_MACOS_OAUTH_CLIENT_ID: &str =
 
 const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
+thread_local! {
+    static TEST_TOKEN_ENDPOINT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TEST_GEMINI_APP_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn set_google_token_endpoint_for_tests(url: Option<String>) -> Option<String> {
+    TEST_TOKEN_ENDPOINT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), url))
+}
+
+#[doc(hidden)]
+pub fn set_gemini_app_path_for_tests(
+    path: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    TEST_GEMINI_APP_PATH.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+fn effective_token_endpoint() -> String {
+    TEST_TOKEN_ENDPOINT
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| GOOGLE_TOKEN_ENDPOINT.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiMacOsOAuthClient {
+    pub client_id: String,
+    pub client_secret: String,
+    pub source_fingerprint: String,
+}
+
+static GEMINI_OAUTH_CLIENT_MEM_CACHE: OnceLock<Mutex<Option<GeminiMacOsOAuthClient>>> =
+    OnceLock::new();
+
+fn oauth_client_mem_slot() -> &'static Mutex<Option<GeminiMacOsOAuthClient>> {
+    GEMINI_OAUTH_CLIENT_MEM_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn oauth_client_cache_path() -> PathBuf {
+    if let Some(data_dir) = crate::accounts::current_runtime_data_dir() {
+        return data_dir.join("oauth-client-cache.json");
+    }
+    swivox_core::paths::default_plugin_data_dir("gemini").join("oauth-client-cache.json")
+}
+
+fn file_fingerprint(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!("{}:{mtime}", meta.len()))
+}
+
+fn is_base64url_secret_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// 在给定字节区间内扫描 `GOCSPX-`（明文 `xor_key == 0` 或单字节 XOR 混淆的 35 字节客户端密钥）。
+/// 优先匹配前缀 `-16` 处带有 Swift `ContiguousArray` 静态元素计数 `35u64` 的条目。
+fn scan_buffer_for_gocspx_secret(buf: &[u8]) -> Option<String> {
+    const SECRET_LEN: usize = 35;
+    if buf.len() < SECRET_LEN {
+        return None;
+    }
+    let mut fallback: Option<String> = None;
+    let limit = buf.len() - SECRET_LEN;
+    for i in 0..=limit {
+        let key = buf[i] ^ b'G';
+        if (buf[i + 1] ^ key) != b'O'
+            || (buf[i + 2] ^ key) != b'C'
+            || (buf[i + 3] ^ key) != b'S'
+            || (buf[i + 4] ^ key) != b'P'
+            || (buf[i + 5] ^ key) != b'X'
+            || (buf[i + 6] ^ key) != b'-'
+        {
+            continue;
+        }
+        if !buf[i + 7..i + SECRET_LEN]
+            .iter()
+            .all(|&c| is_base64url_secret_char(c ^ key))
+        {
+            continue;
+        }
+        let decoded: Vec<u8> = buf[i..i + SECRET_LEN].iter().map(|&c| c ^ key).collect();
+        let Ok(secret) = String::from_utf8(decoded) else {
+            continue;
+        };
+        let has_swift_array_len = i >= 16
+            && u64::from_le_bytes(buf[i - 16..i - 8].try_into().unwrap_or([0; 8]))
+                == SECRET_LEN as u64;
+        if has_swift_array_len {
+            return Some(secret);
+        }
+        if fallback.is_none() {
+            fallback = Some(secret);
+        }
+    }
+    fallback
+}
+
+/// 解析 64 位 Mach-O（或 Universal Fat 二进制）的 `__DATA_CONST` / `__DATA` 数据段区间；
+/// 若非 Mach-O（如单元测试合成文件），返回空切片列表以回退到小文件全量扫描。
+fn parse_macho_data_segment_ranges(file: &mut std::fs::File, file_len: u64) -> Vec<(u64, u64)> {
+    let mut head4 = [0u8; 4];
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut head4).is_err() {
+        return Vec::new();
+    }
+    let magic_be = u32::from_be_bytes(head4);
+    let mut slice_offset = 0u64;
+    if magic_be == 0xCAFE_BABE {
+        let mut nfat_buf = [0u8; 4];
+        if file.read_exact(&mut nfat_buf).is_err() {
+            return Vec::new();
+        }
+        let nfat = u32::from_be_bytes(nfat_buf).min(16);
+        let native_cpu: u32 = if cfg!(target_arch = "aarch64") {
+            0x0100_000C
+        } else {
+            0x0100_0007
+        };
+        let mut chosen = None;
+        for _ in 0..nfat {
+            let mut arch = [0u8; 20];
+            if file.read_exact(&mut arch).is_err() {
+                break;
+            }
+            let cputype = u32::from_be_bytes([arch[0], arch[1], arch[2], arch[3]]);
+            let off = u32::from_be_bytes([arch[8], arch[9], arch[10], arch[11]]) as u64;
+            if cputype == native_cpu || chosen.is_none() {
+                chosen = Some(off);
+                if cputype == native_cpu {
+                    break;
+                }
+            }
+        }
+        if let Some(off) = chosen {
+            slice_offset = off;
+        }
+    }
+
+    let mut hdr = [0u8; 32];
+    if file.seek(SeekFrom::Start(slice_offset)).is_err() || file.read_exact(&mut hdr).is_err() {
+        return Vec::new();
+    }
+    let magic_le = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if magic_le != 0xFEED_FACF {
+        return Vec::new();
+    }
+    let ncmds = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]).min(512);
+    let sizeofcmds = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+    if sizeofcmds == 0 || sizeofcmds > 256 * 1024 {
+        return Vec::new();
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    if file.read_exact(&mut cmds).is_err() {
+        return Vec::new();
+    }
+
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..ncmds {
+        if pos + 8 > cmds.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes([cmds[pos], cmds[pos + 1], cmds[pos + 2], cmds[pos + 3]]);
+        let cmdsize =
+            u32::from_le_bytes([cmds[pos + 4], cmds[pos + 5], cmds[pos + 6], cmds[pos + 7]])
+                as usize;
+        if cmdsize < 8 || pos + cmdsize > cmds.len() {
+            break;
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            let seg_raw = &cmds[pos + 8..pos + 24];
+            let seg_name = seg_raw
+                .split(|&b| b == 0)
+                .next()
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("");
+            if matches!(seg_name, "__DATA_CONST" | "__DATA") {
+                let fileoff =
+                    u64::from_le_bytes(cmds[pos + 40..pos + 48].try_into().unwrap_or([0; 8]));
+                let filesize =
+                    u64::from_le_bytes(cmds[pos + 48..pos + 56].try_into().unwrap_or([0; 8]));
+                let abs_start = slice_offset.saturating_add(fileoff);
+                let abs_end = abs_start.saturating_add(filesize).min(file_len);
+                if abs_end > abs_start && (abs_end - abs_start) <= 64 * 1024 * 1024 {
+                    ranges.push((abs_start, abs_end - abs_start));
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    ranges
+}
+
+fn extract_gocspx_secret_from_executable(exe_path: &Path) -> anyhow::Result<String> {
+    let mut file = std::fs::File::open(exe_path)
+        .with_context(|| format!("打开 Gemini.app 可执行文件失败: {}", exe_path.display()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let data_ranges = parse_macho_data_segment_ranges(&mut file, file_len);
+
+    if !data_ranges.is_empty() {
+        for (offset, len) in data_ranges {
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            let mut buf = vec![0u8; len as usize];
+            if file.read_exact(&mut buf).is_ok()
+                && let Some(secret) = scan_buffer_for_gocspx_secret(&buf)
+            {
+                return Ok(secret);
+            }
+        }
+    } else if file_len <= 32 * 1024 * 1024 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut buf)?;
+        if let Some(secret) = scan_buffer_for_gocspx_secret(&buf) {
+            return Ok(secret);
+        }
+    }
+
+    bail!(
+        "未能从 {} 提取 Gemini.app OAuth 客户端参数，请确认已安装官方 Gemini.app 客户端或配置环境变量 SWIVOX_GEMINI_OAUTH_CLIENT_SECRET。",
+        exe_path.display()
+    )
+}
+
+fn candidate_gemini_executables(custom_app_path: Option<&str>) -> Vec<PathBuf> {
+    let mut bundles = Vec::new();
+    if let Some(custom) = custom_app_path.map(str::trim).filter(|s| !s.is_empty()) {
+        bundles.push(PathBuf::from(custom));
+    }
+    bundles.push(PathBuf::from("/Applications/Gemini.app"));
+    if let Some(base) = directories::BaseDirs::new() {
+        bundles.push(base.home_dir().join("Applications/Gemini.app"));
+    }
+    let mut exes = Vec::new();
+    for b in bundles {
+        if b.is_file() {
+            exes.push(b);
+        } else {
+            let exe = b.join("Contents/MacOS/Gemini");
+            if exe.is_file() {
+                exes.push(exe);
+            }
+        }
+    }
+    exes
+}
+
+/// 动态解析本机 `Gemini.app` 的原生 Google OAuth 客户端参数（带内存 + `0600` 指纹文件缓存）。
+pub fn resolve_gemini_macos_oauth_client(
+    custom_app_path: Option<&str>,
+) -> anyhow::Result<GeminiMacOsOAuthClient> {
+    if let Some(test_app) = TEST_GEMINI_APP_PATH.with(|slot| slot.borrow().clone()) {
+        let exe = if test_app.is_file() {
+            test_app
+        } else {
+            test_app.join("Contents/MacOS/Gemini")
+        };
+        let secret = extract_gocspx_secret_from_executable(&exe)?;
+        return Ok(GeminiMacOsOAuthClient {
+            client_id: GEMINI_MACOS_OAUTH_CLIENT_ID.to_string(),
+            client_secret: secret,
+            source_fingerprint: "test".to_string(),
+        });
+    }
+
+    if let Ok(env_secret) = std::env::var("SWIVOX_GEMINI_OAUTH_CLIENT_SECRET") {
+        let sec = env_secret.trim().to_string();
+        if !sec.is_empty() {
+            let cid = std::env::var("SWIVOX_GEMINI_OAUTH_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| GEMINI_MACOS_OAUTH_CLIENT_ID.to_string());
+            return Ok(GeminiMacOsOAuthClient {
+                client_id: cid,
+                client_secret: sec,
+                source_fingerprint: "env".to_string(),
+            });
+        }
+    }
+
+    let state_custom = if custom_app_path.is_none() {
+        let p = crate::accounts::load_gemini_state().custom_app_path;
+        (!p.trim().is_empty()).then_some(p)
+    } else {
+        None
+    };
+    let effective_custom = custom_app_path.or(state_custom.as_deref());
+
+    let cache_path = oauth_client_cache_path();
+    let disk_cached: Option<GeminiMacOsOAuthClient> = std::fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    if let Some(exe_path) = candidate_gemini_executables(effective_custom)
+        .into_iter()
+        .find(|p| p.is_file())
+    {
+        let fp = file_fingerprint(&exe_path).unwrap_or_default();
+        if let Ok(guard) = oauth_client_mem_slot().lock()
+            && let Some(ref mem) = *guard
+            && !fp.is_empty()
+            && mem.source_fingerprint == fp
+        {
+            return Ok(mem.clone());
+        }
+        if let Some(ref cached) = disk_cached
+            && !fp.is_empty()
+            && cached.source_fingerprint == fp
+            && !cached.client_id.is_empty()
+            && !cached.client_secret.is_empty()
+        {
+            if let Ok(mut guard) = oauth_client_mem_slot().lock() {
+                *guard = Some(cached.clone());
+            }
+            return Ok(cached.clone());
+        }
+
+        let secret = extract_gocspx_secret_from_executable(&exe_path)?;
+        let extracted = GeminiMacOsOAuthClient {
+            client_id: GEMINI_MACOS_OAUTH_CLIENT_ID.to_string(),
+            client_secret: secret,
+            source_fingerprint: fp,
+        };
+        if let Ok(json_bytes) = serde_json::to_vec_pretty(&extracted) {
+            let _ = swivox_core::settings::atomic_write(&cache_path, &json_bytes);
+        }
+        if let Ok(mut guard) = oauth_client_mem_slot().lock() {
+            *guard = Some(extracted.clone());
+        }
+        return Ok(extracted);
+    }
+
+    if let Some(cached) = disk_cached
+        && !cached.client_id.is_empty()
+        && !cached.client_secret.is_empty()
+    {
+        return Ok(cached);
+    }
+
+    bail!(
+        "未检测到本机安装的 /Applications/Gemini.app 客户端，请先安装 Gemini.app（或在「启动与免 TUN 代理」中指定自定义路径）后再发起原生 Google OAuth 登录。"
+    )
+}
 
 pub const GEMINI_MACOS_OAUTH_SCOPES: &[&str] = &[
     "openid",
@@ -138,12 +493,13 @@ pub async fn start_native_gemini_oauth_with_hint(
     let state_token = Uuid::new_v4().simple().to_string();
     let (code_verifier, code_challenge) = generate_pkce_verifier_and_challenge();
 
+    let oauth_client = resolve_gemini_macos_oauth_client(None)?;
     let scope_joined = GEMINI_MACOS_OAUTH_SCOPES.join(" ");
     let mut auth_url = Url::parse(GOOGLE_AUTH_ENDPOINT).context("解析 Google OAuth 地址失败")?;
     {
         let mut pairs = auth_url.query_pairs_mut();
         pairs
-            .append_pair("client_id", GEMINI_MACOS_OAUTH_CLIENT_ID)
+            .append_pair("client_id", &oauth_client.client_id)
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("response_type", "code")
             .append_pair("scope", &scope_joined)
@@ -321,17 +677,19 @@ async fn exchange_gemini_authorization_code(
     code_verifier: &str,
     proxy_url: Option<&str>,
 ) -> anyhow::Result<NativeGeminiExchangedTokens> {
+    let oauth_client = resolve_gemini_macos_oauth_client(None)?;
     let http = build_gemini_http_client(proxy_url, 25)?;
     let form = [
         ("code", code),
-        ("client_id", GEMINI_MACOS_OAUTH_CLIENT_ID),
+        ("client_id", oauth_client.client_id.as_str()),
+        ("client_secret", oauth_client.client_secret.as_str()),
         ("code_verifier", code_verifier),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
     ];
 
     let resp = http
-        .post(GOOGLE_TOKEN_ENDPOINT)
+        .post(effective_token_endpoint())
         .form(&form)
         .send()
         .await
@@ -367,15 +725,17 @@ pub async fn refresh_native_gemini_access_token(
     if trimmed.is_empty() {
         bail!("refresh_token 不能为空");
     }
+    let oauth_client = resolve_gemini_macos_oauth_client(None)?;
     let http = build_gemini_http_client(proxy_url, 20)?;
     let form = [
-        ("client_id", GEMINI_MACOS_OAUTH_CLIENT_ID),
+        ("client_id", oauth_client.client_id.as_str()),
+        ("client_secret", oauth_client.client_secret.as_str()),
         ("refresh_token", trimmed),
         ("grant_type", "refresh_token"),
     ];
 
     let resp = http
-        .post(GOOGLE_TOKEN_ENDPOINT)
+        .post(effective_token_endpoint())
         .form(&form)
         .send()
         .await
@@ -437,10 +797,10 @@ pub async fn wait_native_gemini_oauth_callback(
         }
     };
 
-    cancel_native_gemini_oauth();
     let tokens =
         exchange_gemini_authorization_code(&code, &redirect_uri, &code_verifier, proxy_url).await?;
     let user = fetch_google_userinfo(&tokens.access_token, proxy_url).await?;
+    cancel_native_gemini_oauth();
     Ok((tokens, user))
 }
 
@@ -487,9 +847,9 @@ pub async fn complete_native_gemini_manual_callback(
         raw.to_string()
     };
 
-    cancel_native_gemini_oauth();
     let tokens =
         exchange_gemini_authorization_code(&code, &redirect_uri, &code_verifier, proxy_url).await?;
     let user = fetch_google_userinfo(&tokens.access_token, proxy_url).await?;
+    cancel_native_gemini_oauth();
     Ok((tokens, user))
 }

@@ -411,7 +411,7 @@ impl Render for GeminiEnhanceView {
                                                     "std-enh-stop-{}",
                                                     tgt.key
                                                 )))
-                                                .danger()
+                                                .outline()
                                                 .small()
                                                 .disabled(pending)
                                                 .icon(IconName::PowerOff)
@@ -431,21 +431,29 @@ impl Render for GeminiEnhanceView {
                                                 }),
                                             )
                                         })
-                                        .child(
-                                            AppButton::new(SharedString::from(format!(
+                                        .child({
+                                            let btn = AppButton::new(SharedString::from(format!(
                                                 "std-enh-launch-{}",
                                                 tgt.key
                                             )))
-                                            .primary()
                                             .small()
                                             .disabled(pending)
-                                            .icon(IconName::Rocket)
+                                            .icon(if running {
+                                                IconName::RotateCcw
+                                            } else {
+                                                IconName::Rocket
+                                            })
                                             .label(if running {
                                                 t("重启")
                                             } else {
                                                 t("受管代理启动")
-                                            })
-                                            .on_click(move |_, _, cx| {
+                                            });
+                                            let btn = if running {
+                                                btn.secondary()
+                                            } else {
+                                                btn.primary()
+                                            };
+                                            btn.on_click(move |_, _, cx| {
                                                 let tk = tkey.clone();
                                                 let nm = lbl_restart.clone();
                                                 st_launch.update(cx, |s, cx| {
@@ -464,8 +472,8 @@ impl Render for GeminiEnhanceView {
                                                         );
                                                     }
                                                 });
-                                            }),
-                                        ),
+                                            })
+                                        }),
                                 ),
                         )
                         .child(Self::kv_row(

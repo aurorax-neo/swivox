@@ -2412,6 +2412,7 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("安装并启用", "Install & Enable"),
     ("开启插件", "Enable Plugin"),
     ("关闭插件", "Disable Plugin"),
+    ("刷新目录", "Refresh Catalog"),
     ("卸载插件", "Uninstall Plugin"),
     ("进入工作区", "Open Workspace"),
     ("确认卸载服务商插件？", "Uninstall Provider Plugin?"),

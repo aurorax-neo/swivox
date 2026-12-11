@@ -2744,7 +2744,7 @@ fn remote_control_finalization_defers_when_rollout_changes_after_collection() {
                 return;
             }
             assert!(Instant::now() < deadline, "backup did not start in time");
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     });
 

@@ -285,7 +285,8 @@ pub fn resolve_gemini_launch_proxy(
     if let Some(acc_spec) = account_proxy_spec.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(Some(validate_proxy_url(acc_spec)?));
     }
-    match launch_proxy_mode.trim().to_ascii_lowercase().as_str() {
+    let trimmed_mode = launch_proxy_mode.trim();
+    match trimmed_mode.to_ascii_lowercase().as_str() {
         "direct" => Ok(Some("direct".to_string())),
         "custom" => {
             let trimmed = launch_proxy_url.trim();
@@ -293,6 +294,15 @@ pub fn resolve_gemini_launch_proxy(
                 bail!("已选择自定义启动代理，但尚未填写代理地址。");
             }
             Ok(Some(validate_proxy_url(trimmed)?))
+        }
+        _ if trimmed_mode.starts_with("node:") => {
+            let cfg = swivox_core::network_proxies::load_network_proxy_config();
+            if let Some(node) = cfg.find_node(trimmed_mode) {
+                return Ok(Some(validate_proxy_url(&node.url)?));
+            }
+            Ok(swivox_core::network_proxies::resolve_client_proxy_spec(
+                "gemini_app",
+            ))
         }
         _ => Ok(swivox_core::network_proxies::resolve_client_proxy_spec(
             "gemini_app",

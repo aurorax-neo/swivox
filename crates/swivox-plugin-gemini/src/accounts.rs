@@ -48,7 +48,12 @@ pub fn bind_runtime_data_dirs(data_dir: &Path, swivox_dir: &Path) {
     }
     let _ = std::fs::create_dir_all(data_dir);
     let target_accounts = data_dir.join("accounts.json");
-    if !target_accounts.is_file() {
+    let target_has_accounts = std::fs::read(&target_accounts)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("accounts").and_then(Value::as_array).map(|a| !a.is_empty()))
+        .unwrap_or(false);
+    if !target_has_accounts {
         let legacy_accounts = if !swivox_dir.as_os_str().is_empty() {
             swivox_dir.join("plugins/gemini/accounts.json")
         } else {
@@ -56,6 +61,10 @@ pub fn bind_runtime_data_dirs(data_dir: &Path, swivox_dir: &Path) {
         };
         if legacy_accounts.is_file()
             && let Ok(bytes) = std::fs::read(&legacy_accounts)
+            && serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("accounts").and_then(Value::as_array).map(|a| !a.is_empty()))
+                .unwrap_or(false)
         {
             let _ = swivox_core::settings::atomic_write(&target_accounts, &bytes);
         }
@@ -257,7 +266,8 @@ pub fn effective_proxy_for_gemini_account(
     state: &GeminiPluginState,
 ) -> anyhow::Result<Option<String>> {
     if let Some(acc) = account {
-        match acc.proxy_mode.trim().to_ascii_lowercase().as_str() {
+        let trimmed_acc_mode = acc.proxy_mode.trim();
+        match trimmed_acc_mode.to_ascii_lowercase().as_str() {
             "direct" => return Ok(Some("direct".to_string())),
             "custom" => {
                 if let Some(url) = acc
@@ -267,6 +277,12 @@ pub fn effective_proxy_for_gemini_account(
                     .filter(|s| !s.is_empty())
                 {
                     return Ok(Some(validate_proxy_url(url)?));
+                }
+            }
+            _ if trimmed_acc_mode.starts_with("node:") => {
+                let cfg = swivox_core::network_proxies::load_network_proxy_config();
+                if let Some(node) = cfg.find_node(trimmed_acc_mode) {
+                    return Ok(Some(validate_proxy_url(&node.url)?));
                 }
             }
             _ => {}
@@ -719,9 +735,11 @@ pub fn update_cached_quota_from_lamplighter(account_id: &str, snap: GeminiQuotaS
 }
 
 pub fn update_gemini_account(input: GeminiAccountEditInput) -> anyhow::Result<GeminiAccount> {
-    let mode = match input.proxy_mode.trim().to_ascii_lowercase().as_str() {
+    let trimmed_mode = input.proxy_mode.trim();
+    let mode = match trimmed_mode.to_ascii_lowercase().as_str() {
         "custom" => "custom".to_string(),
         "direct" => "direct".to_string(),
+        _ if trimmed_mode.starts_with("node:") => trimmed_mode.to_string(),
         _ => "inherit".to_string(),
     };
     let clean_proxy = match input.egress_proxy_url.as_deref().map(str::trim) {

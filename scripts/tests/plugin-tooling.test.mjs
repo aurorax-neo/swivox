@@ -36,16 +36,21 @@ function createTempRepoFixture() {
   return root;
 }
 
-test("decoupled repository versions: host is 0.2.5 while official plugins are 0.3.0", () => {
+test("decoupled repository versions: host is 0.2.5 while official plugins version independently", () => {
   const out = execFileSync(process.execPath, [PLUGIN_VERSION_SCRIPT, "list", "--json"], {
     encoding: "utf8",
   });
   const info = JSON.parse(out);
   assert.equal(info.hostVersion, "0.2.5");
   assert.equal(info.plugins.length, 3);
+  const expectedById = {
+    codex: "0.3.0",
+    antigravity: "0.3.0",
+    gemini: "0.3.1",
+  };
   for (const p of info.plugins) {
-    assert.equal(p.cargoVersion, "0.3.0");
-    assert.equal(p.manifestVersion, "0.3.0");
+    assert.equal(p.cargoVersion, expectedById[p.id]);
+    assert.equal(p.manifestVersion, expectedById[p.id]);
     assert.equal(p.minHostVersion, "0.2.5");
   }
 });
@@ -56,12 +61,12 @@ test("plugin-version.mjs verify validates single-plugin tags and writes GitHub A
 
   execFileSync(
     process.execPath,
-    [PLUGIN_VERSION_SCRIPT, "verify", "--tag", "plugin-gemini-v0.3.0", "--github-output", ghOut],
+    [PLUGIN_VERSION_SCRIPT, "verify", "--tag", "plugin-gemini-v0.3.1", "--github-output", ghOut],
     { encoding: "utf8" },
   );
   const lines = fs.readFileSync(ghOut, "utf8");
   assert.match(lines, /^plugin_id=gemini$/m);
-  assert.match(lines, /^version=0\.3\.0$/m);
+  assert.match(lines, /^version=0\.3\.1$/m);
   assert.match(lines, /^crate_name=swivox-plugin-gemini$/m);
   assert.match(lines, /^macos_only=true$/m);
 

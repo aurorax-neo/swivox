@@ -44,14 +44,15 @@ pub struct RawQuotaGroup {
 
 #[derive(Debug, Clone)]
 pub struct UnifiedCredential {
-    /// 物理隔离客户端域：`"codex"` | `"antigravity"`
+    /// 物理隔离客户端域：`"codex"` | `"antigravity"` | `"gemini"` | 任意第三方插件客户端 ID
     pub client_id: String,
-    /// 稳定全局键：`swivox_codex:<id>` | `swivox_ag:<id>`
+    /// 稳定全局键：`swivox_codex:<id>` | `swivox_ag:<id>` | `<plugin>:<id>`
     pub account_key: String,
     pub provider: String,
     pub email: String,
     pub note_name: Option<String>,
-    pub source_kind: &'static str,
+    pub source_kind: String,
+    pub plugin_id: Option<String>,
     pub raw_account_id: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -86,7 +87,7 @@ impl UnifiedCredential {
 pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCredential, String)> {
     let mut creds: Vec<UnifiedCredential> = Vec::new();
 
-    // 1. Swivox 原生 Codex 官方账号（仅在 codex 插件处于 Enabled 时纳入）
+    // 1. Swivox 原生 Codex 官方账号（仅在 codex 插件已安装且处于 Enabled 时纳入）
     if crate::plugin_registry::is_plugin_enabled("codex") {
         let official_state = crate::official_accounts::load_official_accounts_state();
         for acc in &official_state.accounts {
@@ -108,7 +109,8 @@ pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCrede
                 provider: "codex".to_string(),
                 email: acc.email.clone(),
                 note_name: acc.label.clone().or_else(|| acc.account_name.clone()),
-                source_kind: "swivox_codex",
+                source_kind: "swivox_codex".to_string(),
+                plugin_id: Some("codex".to_string()),
                 raw_account_id: acc.id.clone(),
                 access_token: acc.tokens.access_token.clone(),
                 refresh_token: acc.tokens.refresh_token.clone(),
@@ -123,52 +125,60 @@ pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCrede
         }
     }
 
-    // 2. Swivox 原生 Antigravity 账号（仅在 antigravity 插件处于 Enabled 时纳入）
-    if crate::plugin_registry::is_plugin_enabled("antigravity") {
-        let ag_state = crate::antigravity::load_antigravity_state();
-        for acc in &ag_state.accounts {
-            if acc.disabled {
-                continue;
-            }
-            let proxy_spec =
-                crate::antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
-                    .ok()
-                    .flatten();
-            creds.push(UnifiedCredential {
-                client_id: "antigravity".to_string(),
-                account_key: format!("swivox_ag:{}", acc.id),
-                provider: "antigravity".to_string(),
-                email: acc.email.clone(),
-                note_name: acc.label.clone().or_else(|| acc.name.clone()),
-                source_kind: "swivox_ag",
-                raw_account_id: acc.id.clone(),
-                access_token: acc.token.access_token.clone(),
-                refresh_token: Some(acc.token.refresh_token.clone()),
-                chatgpt_account_id: None,
-                google_project_id: acc.token.project_id.clone(),
-                proxy_spec,
-                cached_plan: acc.quota.as_ref().and_then(|q| q.raw_tier_id.clone()),
-            });
+    // 2. 所有处于 Enabled 状态的外部独立插件（Antigravity、Gemini 及任意第三方插件）贡献的可监控账号
+    for manifest in crate::plugin_registry::enabled_plugin_manifests() {
+        if manifest.id == "codex" {
+            continue;
         }
-    }
-
-    // 3. 外部已启用服务商插件（如 Gemini.app 插件）贡献的可监控账号
-    for ext in crate::plugin_registry::collect_enabled_external_lamplighter_accounts() {
-        creds.push(UnifiedCredential {
-            client_id: ext.client_id,
-            account_key: ext.account_key,
-            provider: ext.provider,
-            email: ext.email,
-            note_name: ext.note_name,
-            source_kind: ext.source_kind,
-            raw_account_id: ext.raw_account_id,
-            access_token: ext.access_token,
-            refresh_token: ext.refresh_token,
-            chatgpt_account_id: ext.chatgpt_account_id,
-            google_project_id: ext.google_project_id,
-            proxy_spec: ext.proxy_spec,
-            cached_plan: ext.cached_plan,
-        });
+        let rpc_accounts = crate::plugin_runner::cached_lamplighter_accounts_for_plugin(&manifest.id);
+        if !rpc_accounts.is_empty() {
+            for ext in rpc_accounts {
+                creds.push(UnifiedCredential {
+                    client_id: super::config::normalize_client_id(&ext.client_id),
+                    account_key: ext.account_key,
+                    provider: ext.provider,
+                    email: ext.email,
+                    note_name: ext.note_name,
+                    source_kind: ext.source_kind,
+                    plugin_id: Some(manifest.id.clone()),
+                    raw_account_id: ext.raw_account_id,
+                    access_token: ext.access_token,
+                    refresh_token: ext.refresh_token,
+                    chatgpt_account_id: ext.chatgpt_account_id,
+                    google_project_id: ext.google_project_id,
+                    proxy_spec: ext.proxy_spec,
+                    cached_plan: ext.cached_plan,
+                });
+            }
+        } else if manifest.id == "antigravity" {
+            // 子进程尚未完成首轮缓存前回退读取本地 antigravity-accounts.json
+            let ag_state = crate::antigravity::load_antigravity_state();
+            for acc in &ag_state.accounts {
+                if acc.disabled {
+                    continue;
+                }
+                let proxy_spec =
+                    crate::antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
+                        .ok()
+                        .flatten();
+                creds.push(UnifiedCredential {
+                    client_id: "antigravity".to_string(),
+                    account_key: format!("swivox_ag:{}", acc.id),
+                    provider: "antigravity".to_string(),
+                    email: acc.email.clone(),
+                    note_name: acc.label.clone().or_else(|| acc.name.clone()),
+                    source_kind: "swivox_ag".to_string(),
+                    plugin_id: Some("antigravity".to_string()),
+                    raw_account_id: acc.id.clone(),
+                    access_token: acc.token.access_token.clone(),
+                    refresh_token: Some(acc.token.refresh_token.clone()),
+                    chatgpt_account_id: None,
+                    google_project_id: acc.token.project_id.clone(),
+                    proxy_spec,
+                    cached_plan: acc.quota.as_ref().and_then(|q| q.raw_tier_id.clone()),
+                });
+            }
+        }
     }
 
     // 过滤未启用监控的已支持客户端服务
@@ -317,119 +327,88 @@ fn parse_epoch_or_rfc3339(val: Option<&Value>) -> Option<i64> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
 }
 
-/// 主动查询单个已支持客户端账号的最新额度组列表（Codex、Antigravity 与独立 Gemini.app 均支持自动刷新过期 Token）。
+/// 主动查询单个已支持客户端账号的最新额度组列表（支持官方插件与任意实现 `lamplighter.*` JSON-RPC 的第三方插件）。
 pub async fn query_credential_quotas(
     cred: &mut UnifiedCredential,
     timeout_secs: u64,
 ) -> anyhow::Result<Vec<RawQuotaGroup>> {
-    match cred.provider.as_str() {
-        "codex" => query_codex_quota(cred, timeout_secs).await,
-        "antigravity" => query_cloudcode_quota(cred).await,
-        "gemini" => query_gemini_native_quota(cred).await,
-        other => bail!("不支持的额度监控服务: {other}"),
+    if cred.provider == "codex" {
+        return query_codex_quota(cred, timeout_secs).await;
     }
+    if cred.provider == "antigravity" && cred.source_kind == "swivox_ag" {
+        return query_cloudcode_quota(cred).await;
+    }
+    if let Some(plugin_id) = cred.plugin_id.clone() {
+        return query_external_plugin_quota(&plugin_id, cred).await;
+    }
+    if cred.provider == "antigravity" {
+        return query_cloudcode_quota(cred).await;
+    }
+    bail!("不支持的额度监控服务: {}", cred.provider)
 }
 
-/// 将 `swivox-plugin-gemini` 产出的独立 `GeminiQuotaSnapshot` JSON 转换为 Lamplighter 单额度组（`5h` + `7d`）。
-pub fn parse_gemini_native_quota_json(val: &Value) -> Option<(RawQuotaGroup, i64)> {
-    // 严格拒绝旧版误混入的 Antigravity `groups` 结构
-    if val.get("groups").is_some()
-        && val.get("fiveHour").is_none()
-        && val.get("weekly").is_none()
-        && val.get("rawTierName").is_none()
-    {
-        return None;
-    }
-
-    let mut windows = Vec::new();
-    if let Some(w5) = val.get("fiveHour")
-        && let Some(rem) = w5.get("remainingPercent").and_then(Value::as_f64)
-    {
-        let reset_at = w5.get("resetAt").and_then(Value::as_i64).filter(|v| *v > 0);
-        windows.push(QuotaWindowReading {
-            id: "five-hour".to_string(),
-            short_label: "5h".to_string(),
-            display_label: "5 小时".to_string(),
-            is_five_hour: true,
-            remaining_percent: rem.clamp(0.0, 100.0),
-            reset_at,
-            window_active: None,
-        });
-    }
-    if let Some(w7) = val.get("weekly")
-        && let Some(rem) = w7.get("remainingPercent").and_then(Value::as_f64)
-    {
-        let reset_at = w7.get("resetAt").and_then(Value::as_i64).filter(|v| *v > 0);
-        windows.push(QuotaWindowReading {
-            id: "seven-day".to_string(),
-            short_label: "7d".to_string(),
-            display_label: "7 天".to_string(),
-            is_five_hour: false,
-            remaining_percent: rem.clamp(0.0, 100.0),
-            reset_at,
-            window_active: None,
-        });
-    }
-
-    let detected_plan = val
-        .get("subscriptionTier")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let fetched_at = val.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
-
-    if windows.is_empty() && detected_plan.is_none() {
-        return None;
-    }
-
-    Some((
-        RawQuotaGroup {
-            raw_group_key: "gemini:main".to_string(),
-            source_label: "Gemini".to_string(),
-            windows,
-            detected_plan,
-        },
-        fetched_at,
-    ))
+pub fn standard_groups_to_raw(
+    groups: Vec<swivox_plugin_api::StandardLamplighterQuotaGroup>,
+) -> Vec<RawQuotaGroup> {
+    groups
+        .into_iter()
+        .map(|g| RawQuotaGroup {
+            raw_group_key: g.raw_group_key,
+            source_label: g.source_label,
+            windows: g
+                .windows
+                .into_iter()
+                .map(|w| QuotaWindowReading {
+                    id: w.id,
+                    short_label: w.short_label,
+                    display_label: w.display_label,
+                    is_five_hour: w.is_five_hour,
+                    remaining_percent: w.remaining_percent,
+                    reset_at: w.reset_at,
+                    window_active: w.window_active,
+                })
+                .collect(),
+            detected_plan: g.detected_plan,
+        })
+        .collect()
 }
 
-async fn query_gemini_native_quota(
+async fn query_external_plugin_quota(
+    plugin_id: &str,
     cred: &mut UnifiedCredential,
 ) -> anyhow::Result<Vec<RawQuotaGroup>> {
     let effective_proxy = resolve_effective_ignition_proxy_spec(cred);
-    if let Some(fresh_token) = crate::plugin_registry::refresh_external_lamplighter_token(
-        "gemini",
+    if let Ok(Some(fresh)) = crate::plugin_runner::refresh_plugin_lamplighter_token(
+        plugin_id,
         &cred.raw_account_id,
         false,
         effective_proxy.as_deref(),
     )
-    .await?
+    .await
     {
-        cred.access_token = fresh_token;
+        cred.access_token = fresh;
     }
 
-    let mut quota_res = crate::plugin_registry::fetch_external_lamplighter_quota_json(
-        "gemini",
+    let mut res = crate::plugin_runner::fetch_plugin_lamplighter_quotas(
+        plugin_id,
         &cred.raw_account_id,
         &cred.access_token,
         effective_proxy.as_deref(),
     )
     .await;
 
-    if quota_res.is_err()
-        && let Ok(Some(forced_token)) =
-            crate::plugin_registry::refresh_external_lamplighter_token(
-                "gemini",
-                &cred.raw_account_id,
-                true,
-                effective_proxy.as_deref(),
-            )
-            .await
+    if res.is_err()
+        && let Ok(Some(forced)) = crate::plugin_runner::refresh_plugin_lamplighter_token(
+            plugin_id,
+            &cred.raw_account_id,
+            true,
+            effective_proxy.as_deref(),
+        )
+        .await
     {
-        cred.access_token = forced_token;
-        quota_res = crate::plugin_registry::fetch_external_lamplighter_quota_json(
-            "gemini",
+        cred.access_token = forced;
+        res = crate::plugin_runner::fetch_plugin_lamplighter_quotas(
+            plugin_id,
             &cred.raw_account_id,
             &cred.access_token,
             effective_proxy.as_deref(),
@@ -437,10 +416,7 @@ async fn query_gemini_native_quota(
         .await;
     }
 
-    let val = quota_res?.context("Gemini 插件未返回独立额度快照")?;
-    let (group, _) =
-        parse_gemini_native_quota_json(&val).context("解析 Gemini 独立额度快照失败")?;
-    Ok(vec![group])
+    Ok(standard_groups_to_raw(res?))
 }
 
 async fn query_codex_quota(

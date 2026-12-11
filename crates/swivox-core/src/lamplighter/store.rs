@@ -58,10 +58,15 @@ pub fn client_history_dir(client_id: &str) -> PathBuf {
 pub fn key_belongs_to_client(key: &str, client_id: &str) -> bool {
     let cid = normalize_client_id(client_id);
     let trimmed = key.trim();
-    match cid {
+    match cid.as_str() {
         "gemini" => trimmed.starts_with("gemini:") || trimmed.starts_with("swivox_gemini:"),
         "antigravity" => trimmed.starts_with("antigravity:") || trimmed.starts_with("swivox_ag:"),
-        _ => trimmed.starts_with("codex:") || trimmed.starts_with("swivox_codex:"),
+        "codex" => trimmed.starts_with("codex:") || trimmed.starts_with("swivox_codex:"),
+        other => {
+            let underscored = other.replace('-', "_");
+            trimmed.starts_with(&format!("{other}:"))
+                || trimmed.starts_with(&format!("{underscored}:"))
+        }
     }
 }
 
@@ -261,7 +266,7 @@ pub fn save_state(state: &LamplighterState) -> anyhow::Result<()> {
 /// 读取指定客户端物理隔离的 `clients/<client_id>/state.json`（首次自动从旧版全局 `state.json` 按客户端前缀拆分迁移）。
 pub fn load_client_state(client_id: &str) -> LamplighterState {
     let cid = normalize_client_id(client_id);
-    let path = client_state_file_path(cid);
+    let path = client_state_file_path(&cid);
     if let Ok(raw) = std::fs::read_to_string(&path)
         && let Ok(parsed) = serde_json::from_str::<LamplighterState>(&raw)
     {
@@ -271,22 +276,22 @@ pub fn load_client_state(client_id: &str) -> LamplighterState {
     let legacy = load_state();
     let mut migrated = LamplighterState::default();
     for (k, v) in legacy.groups {
-        if key_belongs_to_client(&k, cid) {
+        if key_belongs_to_client(&k, &cid) {
             migrated.groups.insert(k, v);
         }
     }
     for (k, v) in legacy.scheduler {
-        if key_belongs_to_client(&k, cid) {
+        if key_belongs_to_client(&k, &cid) {
             migrated.scheduler.insert(k, v);
         }
     }
     for (k, v) in legacy.plans {
-        if key_belongs_to_client(&k, cid) {
+        if key_belongs_to_client(&k, &cid) {
             migrated.plans.insert(k, v);
         }
     }
     for (k, v) in legacy.credentials {
-        if key_belongs_to_client(&k, cid) {
+        if key_belongs_to_client(&k, &cid) {
             migrated.credentials.insert(k, v);
         }
     }
@@ -408,7 +413,7 @@ pub fn query_client_history_and_events(
     let lead_from = from - 86_400;
     let bucket = history_bucket_seconds(span);
 
-    let isolated_dir = client_history_dir(cid);
+    let isolated_dir = client_history_dir(&cid);
     let (dir, filter_legacy_prefix) = if isolated_dir.is_dir() {
         (isolated_dir, false)
     } else {
@@ -453,7 +458,7 @@ pub fn query_client_history_and_events(
             let Ok(rec) = serde_json::from_str::<RawJsonlEntry>(trimmed) else {
                 continue;
             };
-            if filter_legacy_prefix && !key_belongs_to_client(&rec.g, cid) {
+            if filter_legacy_prefix && !key_belongs_to_client(&rec.g, &cid) {
                 continue;
             }
             if rec.k == "e" {
@@ -536,7 +541,7 @@ pub fn query_history_and_events(
     let mut all_series = Vec::new();
     let mut all_events = Vec::new();
     for cid in super::config::active_isolated_client_ids() {
-        let (s, e) = query_client_history_and_events(cid, hours, window_filter, group_labels);
+        let (s, e) = query_client_history_and_events(&cid, hours, window_filter, group_labels);
         all_series.extend(s);
         all_events.extend(e);
     }

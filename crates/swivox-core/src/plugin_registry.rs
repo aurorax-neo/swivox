@@ -1,32 +1,33 @@
-//! 服务商插件注册中心与本地持久化生命周期管理（`~/.swivox/plugins/`）。
+//! 服务商插件注册中心（纯外部独立插件包架构，本体零内置已安装插件）。
 //!
 //! 职责：
-//! 1. 维护内存中已注册的 `ProviderPlugin` 实例列表（支持按 ID 查询、枚举、调用生命周期钩子）；
-//! 2. 持久化每个插件的 `PluginLifecycleState`（`NotInstalled` / `Enabled` / `Disabled`）至
-//!    `~/.swivox/plugins/registry.json`，并在安装时落盘 `~/.swivox/plugins/<id>/manifest.json`；
-//! 3. 兼容老版本无感迁移：当 `registry.json` 尚未创建时，只读探测本机是否已有存量 Codex / Antigravity / Gemini
-//!    账号或自定义配置；有则自动推导为 `Enabled`，全新空目录则全部推导为 `NotInstalled`（纯空壳起步）。
+//! 1. 以磁盘 `~/.swivox/plugins/installed/<id>/plugin.json` 为唯一已安装事实来源；
+//! 2. 在 `~/.swivox/plugins/registry.json` 中记录已安装插件的 `Enabled` / `Disabled` 状态与来源元数据；
+//! 3. 合并远程仓库目录缓存（`catalog-cache.json` / 本地 `dist/plugins/index.json`）与存量老版本账号数据探测（`has_legacy_data`），
+//!    在「插件中心」输出完整的 `PluginCatalogItem` 列表。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use swivox_plugin_api::{
-    HostClientDetection, InstalledPluginManifest, PluginCacheRootSpec, PluginDescriptor,
-    PluginLamplighterAccount, PluginLifecycleState, PluginRuntimeSummary, ProviderPlugin,
+    HostClientDetection, PluginCacheRootSpec, PluginLamplighterAccount, PluginLifecycleState,
+    PluginPackageManifest, PluginRuntimeSummary, PluginUiMode, current_platform_target,
+    is_valid_plugin_id,
 };
 
-pub const BUILTIN_PLUGIN_IDS: [&str; 3] = ["codex", "antigravity", "gemini"];
+use crate::plugin_installer::{
+    compare_semver_newer, load_cached_remote_catalog, remove_managed_subdir_safely,
+};
 
-static REGISTERED_PLUGINS: OnceLock<RwLock<Vec<Arc<dyn ProviderPlugin>>>> = OnceLock::new();
+pub const KNOWN_OFFICIAL_PLUGIN_IDS: [&str; 3] = ["codex", "antigravity", "gemini"];
+
 static REGISTRY_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn plugins_slot() -> &'static RwLock<Vec<Arc<dyn ProviderPlugin>>> {
-    REGISTERED_PLUGINS.get_or_init(|| RwLock::new(Vec::new()))
-}
 
 fn state_lock() -> &'static Mutex<()> {
     REGISTRY_STATE_LOCK.get_or_init(|| Mutex::new(()))
@@ -36,7 +37,6 @@ thread_local! {
     static TEST_REGISTRY_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// 仅供测试在当前线程隔离 `registry.json` 路径。
 #[doc(hidden)]
 pub fn set_plugin_registry_path_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_REGISTRY_PATH.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
@@ -47,15 +47,6 @@ fn effective_registry_path() -> PathBuf {
         return p;
     }
     crate::paths::default_plugin_registry_path()
-}
-
-fn effective_plugin_workspace_dir(plugin_id: &str) -> PathBuf {
-    if let Some(reg) = TEST_REGISTRY_PATH.with(|slot| slot.borrow().clone())
-        && let Some(parent) = reg.parent()
-    {
-        return parent.join(sanitize_plugin_id(plugin_id));
-    }
-    crate::paths::default_plugin_workspace_dir(plugin_id)
 }
 
 pub fn sanitize_plugin_id(raw: &str) -> String {
@@ -76,6 +67,10 @@ pub fn sanitize_plugin_id(raw: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct PluginRegistryRecord {
     pub state: PluginLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default)]
     pub installed_at: Option<i64>,
     #[serde(default)]
@@ -104,153 +99,12 @@ impl Default for PluginRegistryState {
     }
 }
 
-/// 幂等注册一个服务商插件实例（按 `descriptor().id` 去重）。
-pub fn register_provider_plugin(plugin: Arc<dyn ProviderPlugin>) {
-    let id = plugin.descriptor().id;
-    let Ok(mut guard) = plugins_slot().write() else {
-        return;
-    };
-    if let Some(existing) = guard.iter_mut().find(|p| p.descriptor().id == id) {
-        *existing = plugin;
-    } else {
-        guard.push(plugin);
-    }
-}
-
-pub fn registered_plugins() -> Vec<Arc<dyn ProviderPlugin>> {
-    plugins_slot()
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default()
-}
-
-pub fn find_registered_plugin(plugin_id: &str) -> Option<Arc<dyn ProviderPlugin>> {
-    let target = plugin_id.trim();
-    plugins_slot()
-        .read()
-        .ok()?
-        .iter()
-        .find(|p| p.descriptor().id.eq_ignore_ascii_case(target))
-        .cloned()
-}
-
-/// 当 `registry.json` 尚未创建时，根据存量用户数据只读推导初始生命周期状态：
-/// - 存量老用户升级（已有账号或自定义供应商配置） -> 自动推导为 `Enabled`
-/// - 全新安装（无任何历史服务商配置） -> 全部推导为 `NotInstalled`
-fn infer_initial_registry_state() -> PluginRegistryState {
-    let now = Utc::now().timestamp();
-    let mut plugins = BTreeMap::new();
-
-    let has_codex_data = has_legacy_codex_user_data();
-    let has_ag_data = has_legacy_antigravity_user_data();
-    let has_gemini_data = has_existing_gemini_plugin_data();
-
-    for (id, should_enable) in [
-        ("codex", has_codex_data),
-        ("antigravity", has_ag_data),
-        ("gemini", has_gemini_data),
-    ] {
-        plugins.insert(
-            id.to_string(),
-            PluginRegistryRecord {
-                state: if should_enable {
-                    PluginLifecycleState::Enabled
-                } else {
-                    PluginLifecycleState::NotInstalled
-                },
-                installed_at: should_enable.then_some(now),
-                updated_at: now,
-            },
-        );
-    }
-
-    PluginRegistryState {
-        schema_version: 1,
-        plugins,
-    }
-}
-
-fn has_legacy_codex_user_data() -> bool {
-    let oa_path = crate::paths::default_official_accounts_path();
-    if let Ok(raw) = std::fs::read_to_string(&oa_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && val
-            .get("accounts")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    {
-        return true;
-    }
-
-    let settings_path = crate::paths::default_settings_path();
-    if settings_path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&settings_path)
-        && !raw.trim().is_empty()
-    {
-        return true;
-    }
-
-    false
-}
-
-fn has_legacy_antigravity_user_data() -> bool {
-    let ag_path = crate::paths::default_antigravity_state_path();
-    if let Ok(raw) = std::fs::read_to_string(&ag_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        if val
-            .get("accounts")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            return true;
-        }
-        let custom_desk = val
-            .get("customDesktopPath")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let custom_ide = val
-            .get("customIdePath")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let proxy_mode = val
-            .get("launchProxyMode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("inherit")
-            .trim();
-        if !custom_desk.is_empty() || !custom_ide.is_empty() || proxy_mode != "inherit" {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_existing_gemini_plugin_data() -> bool {
-    let gemini_path = crate::paths::default_gemini_plugin_accounts_path();
-    if let Ok(raw) = std::fs::read_to_string(&gemini_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && val
-            .get("accounts")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    {
-        return true;
-    }
-    false
-}
-
 fn load_registry_unlocked() -> PluginRegistryState {
     let path = effective_registry_path();
     if !path.is_file() {
-        return infer_initial_registry_state();
+        return PluginRegistryState::default();
     }
-    let mut state: PluginRegistryState = crate::settings::load_json_state_or_quarantine(&path);
-    for id in BUILTIN_PLUGIN_IDS {
-        state.plugins.entry(id.to_string()).or_default();
-    }
-    state
+    crate::settings::load_json_state_or_quarantine(&path)
 }
 
 fn save_registry_unlocked(state: &PluginRegistryState) -> anyhow::Result<()> {
@@ -260,52 +114,105 @@ fn save_registry_unlocked(state: &PluginRegistryState) -> anyhow::Result<()> {
         .with_context(|| format!("写入插件注册表失败: {}", path.display()))
 }
 
-/// 读取当前生效的插件注册表（当磁盘尚无 `registry.json` 时只读推导，不产生写盘副作用）。
 pub fn load_plugin_registry() -> PluginRegistryState {
     let _guard = state_lock().lock().ok();
     load_registry_unlocked()
 }
 
-/// 应用启动期一次性调用：若 `registry.json` 尚不存在，将首次推导结果正式持久化落盘，
-/// 防止全新空壳启动后续保存全局 `settings.json` 时把未安装的 `codex` 误判为存量升级。
+pub fn has_persisted_plugin_registry() -> bool {
+    effective_registry_path().is_file()
+}
+
+/// 应用启动期确保 `registry.json` 已落盘（本体不预装任何插件）。
 pub fn ensure_plugin_registry_persisted() -> anyhow::Result<PluginRegistryState> {
     let _guard = state_lock().lock().ok();
     let path = effective_registry_path();
     if path.is_file() {
         return Ok(load_registry_unlocked());
     }
-    let initial = infer_initial_registry_state();
+    let initial = PluginRegistryState::default();
     save_registry_unlocked(&initial)?;
-    for (id, rec) in &initial.plugins {
-        if rec.state.is_installed()
-            && let Some(plugin) = find_registered_plugin(id)
-        {
-            let _ = write_plugin_manifest_file(&plugin.descriptor(), rec.installed_at.unwrap_or(rec.updated_at));
-        }
-    }
     Ok(initial)
 }
 
-fn write_plugin_manifest_file(desc: &PluginDescriptor, installed_at: i64) -> anyhow::Result<()> {
-    let dir = effective_plugin_workspace_dir(desc.id);
-    let manifest = InstalledPluginManifest {
-        id: desc.id.to_string(),
-        name: desc.name.to_string(),
-        vendor: desc.vendor.to_string(),
-        version: desc.version.to_string(),
-        installed_at,
-    };
-    let json = serde_json::to_string_pretty(&manifest)?;
-    crate::settings::atomic_write(&dir.join("manifest.json"), json.as_bytes())
+pub(crate) fn record_plugin_installed(
+    plugin_id: &str,
+    version: &str,
+    source_label: &str,
+    initial_state: PluginLifecycleState,
+) -> anyhow::Result<PluginRegistryState> {
+    let _guard = state_lock().lock().ok();
+    let mut reg = load_registry_unlocked();
+    let now = Utc::now().timestamp();
+    let prev_installed_at = reg.plugins.get(plugin_id).and_then(|r| r.installed_at);
+    reg.plugins.insert(
+        plugin_id.to_string(),
+        PluginRegistryRecord {
+            state: initial_state,
+            version: Some(version.to_string()),
+            source: Some(source_label.to_string()),
+            installed_at: Some(prev_installed_at.unwrap_or(now)),
+            updated_at: now,
+        },
+    );
+    save_registry_unlocked(&reg)?;
+    Ok(reg)
 }
 
+/// 读取指定插件已下载安装在 `~/.swivox/plugins/installed/<id>/plugin.json` 的有效清单。
+pub fn installed_plugin_manifest(plugin_id: &str) -> Option<PluginPackageManifest> {
+    let id = sanitize_plugin_id(plugin_id);
+    if !is_valid_plugin_id(&id) {
+        return None;
+    }
+    let manifest_path = crate::paths::default_plugin_installed_dir(&id).join("plugin.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let manifest: PluginPackageManifest = serde_json::from_str(&raw).ok()?;
+    manifest.validate().ok()?;
+    if manifest.id != id {
+        return None;
+    }
+    Some(manifest)
+}
+
+/// 枚举磁盘 `installed/` 下所有合法的已安装插件清单。
+pub fn all_installed_plugin_manifests() -> Vec<PluginPackageManifest> {
+    let dir = crate::paths::default_plugins_installed_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && let Some(m) = installed_plugin_manifest(name)
+        {
+            list.push(m);
+        }
+    }
+    list.sort_by(|a, b| {
+        let rank = |id: &str| match id {
+            "codex" => 0usize,
+            "antigravity" => 1,
+            "gemini" => 2,
+            _ => 3,
+        };
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+    });
+    list
+}
+
+/// 返回插件真实生效的生命周期状态：
+/// 若 `installed/<id>/plugin.json` 不存在，即使旧 `registry.json` 残留 `Enabled`，也一律降级视为 `NotInstalled`。
 pub fn plugin_state(plugin_id: &str) -> PluginLifecycleState {
     let id = sanitize_plugin_id(plugin_id);
+    if installed_plugin_manifest(&id).is_none() {
+        return PluginLifecycleState::NotInstalled;
+    }
     let reg = load_plugin_registry();
-    reg.plugins
-        .get(&id)
-        .map(|r| r.state)
-        .unwrap_or(PluginLifecycleState::NotInstalled)
+    match reg.plugins.get(&id).map(|r| r.state) {
+        Some(PluginLifecycleState::Disabled) => PluginLifecycleState::Disabled,
+        _ => PluginLifecycleState::Enabled,
+    }
 }
 
 pub fn is_plugin_installed(plugin_id: &str) -> bool {
@@ -316,249 +223,428 @@ pub fn is_plugin_enabled(plugin_id: &str) -> bool {
     plugin_state(plugin_id).is_enabled()
 }
 
-pub fn enabled_plugin_ids() -> Vec<String> {
+pub fn enabled_plugin_manifests() -> Vec<PluginPackageManifest> {
     let reg = load_plugin_registry();
-    let mut out = Vec::new();
-    for id in BUILTIN_PLUGIN_IDS {
-        if reg.plugins.get(id).is_some_and(|r| r.state.is_enabled()) {
-            out.push(id.to_string());
-        }
-    }
-    for (id, rec) in &reg.plugins {
-        if rec.state.is_enabled() && !out.iter().any(|existing| existing == id) {
-            out.push(id.clone());
-        }
-    }
-    out
+    all_installed_plugin_manifests()
+        .into_iter()
+        .filter(|m| {
+            !matches!(
+                reg.plugins.get(&m.id).map(|r| r.state),
+                Some(PluginLifecycleState::Disabled)
+            )
+        })
+        .collect()
 }
 
-/// 安装并立即开启指定服务商插件。
-pub fn install_plugin(
-    plugin_id: &str,
-    tokio_handle: Option<&tokio::runtime::Handle>,
-) -> anyhow::Result<PluginRegistryState> {
+pub fn enabled_plugin_ids() -> Vec<String> {
+    enabled_plugin_manifests()
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+/// 检测本机是否存在该插件的存量账号或用户数据（供升级用户或卸载保留数据后提示「安装后自动恢复」）。
+pub fn has_legacy_or_saved_plugin_data(plugin_id: &str) -> bool {
     let id = sanitize_plugin_id(plugin_id);
-    let plugin = find_registered_plugin(&id)
-        .with_context(|| format!("未找到已注册的服务商插件：{id}"))?;
-    let desc = plugin.descriptor();
-    let workspace = effective_plugin_workspace_dir(&id);
-    std::fs::create_dir_all(&workspace)?;
+    let data_dir = crate::paths::default_plugin_data_dir(&id);
+    if let Ok(mut rd) = std::fs::read_dir(&data_dir)
+        && rd.next().is_some()
+    {
+        return true;
+    }
 
-    let now = Utc::now().timestamp();
-    write_plugin_manifest_file(&desc, now)?;
-    plugin.on_install(&workspace)?;
-
-    let next_state = {
-        let _guard = state_lock().lock().ok();
-        let mut reg = load_registry_unlocked();
-        reg.plugins.insert(
-            id.clone(),
-            PluginRegistryRecord {
-                state: PluginLifecycleState::Enabled,
-                installed_at: Some(now),
-                updated_at: now,
-            },
-        );
-        save_registry_unlocked(&reg)?;
-        reg
-    };
-
-    plugin.on_enable(tokio_handle)?;
-    Ok(next_state)
+    match id.as_str() {
+        "codex" => {
+            let oa = crate::paths::default_official_accounts_path();
+            if let Ok(raw) = std::fs::read_to_string(oa)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && val
+                    .get("accounts")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
+            false
+        }
+        "antigravity" => {
+            let ag = crate::paths::default_antigravity_state_path();
+            if let Ok(raw) = std::fs::read_to_string(ag)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && val
+                    .get("accounts")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
+            false
+        }
+        "gemini" => {
+            let legacy_gem = crate::paths::default_gemini_plugin_accounts_path();
+            if let Ok(raw) = std::fs::read_to_string(legacy_gem)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && val
+                    .get("accounts")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
-/// 切换已安装服务商插件的开启 / 关闭状态。
-pub fn set_plugin_enabled(
+/// 切换已安装插件的开启 / 关闭状态（关闭时立即优雅停止其常驻子进程）。
+pub async fn set_plugin_enabled(
     plugin_id: &str,
     enabled: bool,
-    tokio_handle: Option<&tokio::runtime::Handle>,
 ) -> anyhow::Result<PluginRegistryState> {
     let id = sanitize_plugin_id(plugin_id);
-    let plugin = find_registered_plugin(&id)
-        .with_context(|| format!("未找到已注册的服务商插件：{id}"))?;
+    let manifest = installed_plugin_manifest(&id)
+        .with_context(|| format!("插件 `{id}` 尚未下载安装，请先在插件中心安装"))?;
 
-    let next_state = {
+    let next_reg = {
         let _guard = state_lock().lock().ok();
         let mut reg = load_registry_unlocked();
         let rec = reg.plugins.entry(id.clone()).or_default();
-        if !rec.state.is_installed() {
-            bail!("插件「{}」尚未安装，请先安装后再启用。", plugin.descriptor().name);
-        }
-        let now = Utc::now().timestamp();
         rec.state = if enabled {
             PluginLifecycleState::Enabled
         } else {
             PluginLifecycleState::Disabled
         };
-        rec.updated_at = now;
+        rec.version = Some(manifest.version);
+        rec.updated_at = Utc::now().timestamp();
+        if rec.installed_at.is_none() {
+            rec.installed_at = Some(rec.updated_at);
+        }
         save_registry_unlocked(&reg)?;
         reg
     };
 
     if enabled {
-        plugin.on_enable(tokio_handle)?;
+        crate::plugin_runner::sync_single_plugin_caches(&id).await;
     } else {
-        plugin.on_disable()?;
+        crate::plugin_runner::stop_plugin_worker(&id).await;
+        crate::plugin_runner::clear_plugin_sync_caches(&id);
     }
 
-    Ok(next_state)
+    Ok(next_reg)
 }
 
-/// 卸载指定服务商插件：先停用后台守护并移除 `manifest.json`，
-/// 若 `purge_user_data == true` 再通知插件清理其在 `~/.swivox` 下的本地账号与状态文件。
-pub fn uninstall_plugin(
+/// 卸载指定插件：
+/// 1. 若 `purge_user_data == true`，先通知插件子进程执行 `lifecycle.purge_data` 并安全清理 `data/<id>/`；
+/// 2. 终止常驻子进程；
+/// 3. 物理移除 `installed/<id>/` 插件包目录；
+/// 4. 更新 `registry.json` 为 `NotInstalled`。
+pub async fn uninstall_plugin(
     plugin_id: &str,
     purge_user_data: bool,
 ) -> anyhow::Result<PluginRegistryState> {
     let id = sanitize_plugin_id(plugin_id);
-    let plugin = find_registered_plugin(&id)
-        .with_context(|| format!("未找到已注册的服务商插件：{id}"))?;
-
-    let _ = plugin.on_disable();
-    let workspace = effective_plugin_workspace_dir(&id);
-    let manifest_path = workspace.join("manifest.json");
-    if manifest_path.is_file() {
-        let _ = std::fs::remove_file(&manifest_path);
+    if !is_valid_plugin_id(&id) {
+        bail!("非法插件 ID: {plugin_id}");
     }
-    plugin.on_uninstall(&workspace, purge_user_data)?;
 
-    let next_state = {
+    if purge_user_data && installed_plugin_manifest(&id).is_some() {
+        let _ = crate::plugin_runner::call_plugin_rpc_allow_disabled::<serde_json::Value>(
+            &id,
+            "lifecycle.purge_data",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    crate::plugin_runner::stop_plugin_worker(&id).await;
+    crate::plugin_runner::clear_plugin_sync_caches(&id);
+
+    let installed_root = crate::paths::default_plugins_installed_dir();
+    let inst_dir = crate::paths::default_plugin_installed_dir(&id);
+    if inst_dir.exists() {
+        remove_managed_subdir_safely(&installed_root, &inst_dir)?;
+    }
+
+    if purge_user_data {
+        let data_root = crate::paths::default_plugins_data_dir();
+        let data_dir = crate::paths::default_plugin_data_dir(&id);
+        if data_dir.exists() {
+            let _ = remove_managed_subdir_safely(&data_root, &data_dir);
+        }
+        if id == "gemini" {
+            let legacy_gem = crate::paths::default_gemini_plugin_accounts_path();
+            if legacy_gem.is_file() {
+                let _ = std::fs::remove_file(legacy_gem);
+            }
+        }
+    }
+
+    let next_reg = {
         let _guard = state_lock().lock().ok();
         let mut reg = load_registry_unlocked();
-        let now = Utc::now().timestamp();
         reg.plugins.insert(
             id,
             PluginRegistryRecord {
                 state: PluginLifecycleState::NotInstalled,
+                version: None,
+                source: None,
                 installed_at: None,
-                updated_at: now,
+                updated_at: Utc::now().timestamp(),
             },
         );
         save_registry_unlocked(&reg)?;
         reg
     };
 
-    Ok(next_state)
+    Ok(next_reg)
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginCatalogItem {
-    pub descriptor: PluginDescriptor,
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    pub official: bool,
+    pub source_label: String,
     pub state: PluginLifecycleState,
+    pub has_legacy_data: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_size_bytes: Option<u64>,
+    pub download_available: bool,
+    pub ui_mode: PluginUiMode,
+    pub summary_zh: String,
+    pub summary_en: String,
+    pub capabilities_zh: Vec<String>,
+    pub capabilities_en: Vec<String>,
+    pub supported_platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<PluginPackageManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_at: Option<i64>,
     pub host_client: HostClientDetection,
     pub runtime: PluginRuntimeSummary,
 }
 
-/// 枚举所有已注册服务商插件及其生命周期状态、本机客户端探测结果与运行时摘要。
-pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
-    let reg = load_plugin_registry();
-    registered_plugins()
-        .into_iter()
-        .map(|plugin| {
-            let desc = plugin.descriptor();
-            let rec = reg.plugins.get(desc.id).cloned().unwrap_or_default();
-            let host_client = plugin.detect_host_installation();
-            let runtime = if rec.state.is_installed() {
-                plugin.runtime_summary()
-            } else {
-                PluginRuntimeSummary::default()
-            };
-            PluginCatalogItem {
-                descriptor: desc,
-                state: rec.state,
-                installed_at: rec.installed_at,
-                host_client,
-                runtime,
-            }
-        })
-        .collect()
+fn load_installed_icon_svg(manifest: &PluginPackageManifest) -> Option<String> {
+    let rel = manifest.icon.as_deref().unwrap_or("icon.svg").trim();
+    if rel.is_empty() || rel.contains("..") {
+        return None;
+    }
+    let icon_path = crate::paths::default_plugin_installed_dir(&manifest.id).join(rel);
+    std::fs::read_to_string(icon_path)
+        .ok()
+        .filter(|s| s.contains("<svg"))
 }
 
-/// 收集所有处于 `Enabled` 状态的外部扩展插件（如 `gemini`）提供的点灯人账号列表。
-pub fn collect_enabled_external_lamplighter_accounts() -> Vec<PluginLamplighterAccount> {
+fn legacy_placeholder_meta(id: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match id {
+        "codex" => Some((
+            "Codex",
+            "OpenAI",
+            "OpenAI Codex / ChatGPT Desktop 多官方账号、第三方 API 供应商切换、每模型窗口与多开插件。",
+            "OpenAI Codex / ChatGPT Desktop multi-account OAuth, relay switching & multi-instance plugin.",
+        )),
+        "antigravity" => Some((
+            "Antigravity",
+            "Google DeepMind",
+            "Google Antigravity 桌面版与 IDE 多账号 OAuth、5h/7d 配额、热切号与设备指纹隔离插件。",
+            "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota & hot-switch plugin.",
+        )),
+        "gemini" => Some((
+            "Gemini",
+            "Google",
+            "Google /Applications/Gemini.app 原生多账号 OAuth、独立 5h/7d 额度、原生切号、MCP 与 Skills 插件。",
+            "Google /Applications/Gemini.app native multi-account OAuth, independent 5h/7d quota & MCP/Skills plugin.",
+        )),
+        _ => None,
+    }
+}
+
+/// 合并本机已安装插件、缓存的远程仓库目录以及检测到本地存量数据的待恢复条目（零阻塞主线程）。
+pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
     let reg = load_plugin_registry();
+    let installed_list = all_installed_plugin_manifests();
+    let remote_list = load_cached_remote_catalog();
+    let platform = current_platform_target();
+
+    let mut ordered_ids: Vec<String> = Vec::new();
+    for m in &installed_list {
+        ordered_ids.push(m.id.clone());
+    }
+    for r in &remote_list {
+        if !ordered_ids.contains(&r.entry.id) {
+            ordered_ids.push(r.entry.id.clone());
+        }
+    }
+    // 若冷启动尚未拉取远程目录，但本地检测到老版本升级遗留的账号数据或 registry 记录，展示待下载恢复提示卡片
+    for id in KNOWN_OFFICIAL_PLUGIN_IDS {
+        if !ordered_ids.iter().any(|x| x == id)
+            && (has_legacy_or_saved_plugin_data(id) || reg.plugins.contains_key(id))
+        {
+            ordered_ids.push(id.to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_ids.len());
+    for id in ordered_ids {
+        let inst_opt = installed_list.iter().find(|m| m.id == id).cloned();
+        let rem_opt = remote_list.iter().find(|r| r.entry.id == id);
+        let rec_opt = reg.plugins.get(&id);
+        let has_legacy_data = has_legacy_or_saved_plugin_data(&id);
+
+        if let Some(manifest) = inst_opt {
+            let state = match rec_opt.map(|r| r.state) {
+                Some(PluginLifecycleState::Disabled) => PluginLifecycleState::Disabled,
+                _ => PluginLifecycleState::Enabled,
+            };
+            let remote_ver = rem_opt.map(|r| r.entry.version.clone());
+            let update_available = remote_ver
+                .as_deref()
+                .filter(|rv| compare_semver_newer(&manifest.version, rv))
+                .map(ToString::to_string);
+            let pkg_asset = rem_opt.and_then(|r| r.entry.resolve_package(platform));
+            let official = rem_opt
+                .map(|r| r.official_source || r.entry.official)
+                .unwrap_or_else(|| {
+                    rec_opt
+                        .and_then(|r| r.source.as_deref())
+                        .is_some_and(|s| s == "official")
+                        || KNOWN_OFFICIAL_PLUGIN_IDS.contains(&id.as_str())
+                });
+            let source_label = rec_opt
+                .and_then(|r| r.source.clone())
+                .or_else(|| rem_opt.map(|r| r.source_name.clone()))
+                .unwrap_or_else(|| "local".to_string());
+            let icon_svg = load_installed_icon_svg(&manifest);
+            let host_client = crate::plugin_runner::cached_host_detection(&id).unwrap_or_default();
+            let runtime = crate::plugin_runner::cached_runtime_summary(&id).unwrap_or_default();
+
+            out.push(PluginCatalogItem {
+                id: id.clone(),
+                name: manifest.name.clone(),
+                vendor: manifest.vendor.clone(),
+                version: manifest.version.clone(),
+                remote_version: remote_ver,
+                update_available,
+                official,
+                source_label,
+                state,
+                has_legacy_data,
+                package_size_bytes: pkg_asset.and_then(|p| p.size_bytes),
+                download_available: pkg_asset.is_some(),
+                ui_mode: manifest.ui_mode,
+                summary_zh: manifest.summary_zh.clone(),
+                summary_en: manifest.summary_en.clone(),
+                capabilities_zh: manifest.capabilities_zh.clone(),
+                capabilities_en: manifest.capabilities_en.clone(),
+                supported_platforms: manifest.supported_platforms.clone(),
+                icon_svg,
+                manifest: Some(manifest),
+                installed_at: rec_opt.and_then(|r| r.installed_at),
+                host_client,
+                runtime,
+            });
+        } else if let Some(rem) = rem_opt {
+            let pkg_asset = rem.entry.resolve_package(platform);
+            out.push(PluginCatalogItem {
+                id: rem.entry.id.clone(),
+                name: rem.entry.name.clone(),
+                vendor: rem.entry.vendor.clone(),
+                version: rem.entry.version.clone(),
+                remote_version: Some(rem.entry.version.clone()),
+                update_available: None,
+                official: rem.official_source || rem.entry.official,
+                source_label: rem.source_name.clone(),
+                state: PluginLifecycleState::NotInstalled,
+                has_legacy_data,
+                package_size_bytes: pkg_asset.and_then(|p| p.size_bytes),
+                download_available: pkg_asset.is_some(),
+                ui_mode: if rem.entry.id == "codex" {
+                    PluginUiMode::CodexNative
+                } else {
+                    PluginUiMode::Standard
+                },
+                summary_zh: rem.entry.summary_zh.clone(),
+                summary_en: rem.entry.summary_en.clone(),
+                capabilities_zh: rem.entry.capabilities_zh.clone(),
+                capabilities_en: rem.entry.capabilities_en.clone(),
+                supported_platforms: rem.entry.supported_platforms.clone(),
+                icon_svg: None,
+                manifest: None,
+                installed_at: None,
+                host_client: HostClientDetection::default(),
+                runtime: PluginRuntimeSummary::default(),
+            });
+        } else if let Some((name, vendor, sum_zh, sum_en)) = legacy_placeholder_meta(&id) {
+            out.push(PluginCatalogItem {
+                id: id.clone(),
+                name: name.to_string(),
+                vendor: vendor.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                remote_version: None,
+                update_available: None,
+                official: true,
+                source_label: "Swivox Official (aurorax-neo/swivox)".to_string(),
+                state: PluginLifecycleState::NotInstalled,
+                has_legacy_data,
+                package_size_bytes: None,
+                download_available: false,
+                ui_mode: if id == "codex" {
+                    PluginUiMode::CodexNative
+                } else {
+                    PluginUiMode::Standard
+                },
+                summary_zh: sum_zh.to_string(),
+                summary_en: sum_en.to_string(),
+                capabilities_zh: Vec::new(),
+                capabilities_en: Vec::new(),
+                supported_platforms: vec!["macOS".to_string()],
+                icon_svg: None,
+                manifest: None,
+                installed_at: None,
+                host_client: HostClientDetection::default(),
+                runtime: PluginRuntimeSummary::default(),
+            });
+        }
+    }
+
+    out
+}
+
+/// 收集所有处于 `Enabled` 状态的非内置协议插件提供的点灯人账号缓存。
+pub fn collect_enabled_external_lamplighter_accounts() -> Vec<PluginLamplighterAccount> {
     let mut out = Vec::new();
-    for plugin in registered_plugins() {
-        let id = plugin.descriptor().id;
-        // codex 与 antigravity 已有 swivox-core 内部直连路径（同样受 is_plugin_enabled 门控），跳过避免重复收集
-        if matches!(id, "codex" | "antigravity") {
+    for manifest in enabled_plugin_manifests() {
+        if manifest.id == "codex" {
             continue;
         }
-        if reg.plugins.get(id).is_some_and(|r| r.state.is_enabled()) {
-            out.extend(plugin.collect_lamplighter_accounts());
+        if manifest.features.lamplighter.is_some() {
+            out.extend(crate::plugin_runner::cached_lamplighter_accounts_for_plugin(
+                &manifest.id,
+            ));
         }
     }
     out
 }
 
-/// 委托外部扩展插件刷新指定账号的 OAuth Access Token。
-pub async fn refresh_external_lamplighter_token(
-    plugin_id: &str,
-    raw_account_id: &str,
-    force: bool,
-    proxy_override: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    let Some(plugin) = find_registered_plugin(plugin_id) else {
-        return Ok(None);
-    };
-    plugin
-        .refresh_lamplighter_account_token(raw_account_id, force, proxy_override)
-        .await
-}
-
-/// 委托外部扩展插件使用其独立服务端协议（如 `Gemini.app` 原生 `RobinService/GetUsageInfo`）拉取最新配额快照 JSON。
-pub async fn fetch_external_lamplighter_quota_json(
-    plugin_id: &str,
-    raw_account_id: &str,
-    access_token: &str,
-    proxy_override: Option<&str>,
-) -> anyhow::Result<Option<serde_json::Value>> {
-    let Some(plugin) = find_registered_plugin(plugin_id) else {
-        return Ok(None);
-    };
-    plugin
-        .fetch_lamplighter_quota_json(raw_account_id, access_token, proxy_override)
-        .await
-}
-
-/// 读取外部扩展插件本地缓存的账号配额快照 JSON。
-pub fn cached_external_lamplighter_quota_json(
-    plugin_id: &str,
-    raw_account_id: &str,
-) -> Option<serde_json::Value> {
-    find_registered_plugin(plugin_id)?.cached_lamplighter_quota_json(raw_account_id)
-}
-
-/// 将点灯人最新拉取到的配额快照 JSON 回写给外部扩展插件持久化。
-pub fn sync_external_lamplighter_quota_json(
-    plugin_id: &str,
-    raw_account_id: &str,
-    quota_json: &serde_json::Value,
-) {
-    if let Some(plugin) = find_registered_plugin(plugin_id) {
-        plugin.sync_lamplighter_quota_json(raw_account_id, quota_json);
-    }
-}
-
-/// 判断持久化 `registry.json` 文件是否已在磁盘落盘（区分真实应用生命周期与未初始化插件注册表的单测环境）。
-pub fn has_persisted_plugin_registry() -> bool {
-    effective_registry_path().is_file()
-}
-
 /// 收集所有已安装外部插件向「AI Agent 缓存清理」声明的缓存目录。
 pub fn collect_installed_external_cache_roots() -> Vec<PluginCacheRootSpec> {
-    let reg = load_plugin_registry();
     let mut out = Vec::new();
-    for plugin in registered_plugins() {
-        let id = plugin.descriptor().id;
-        if matches!(id, "codex" | "antigravity") {
+    for manifest in all_installed_plugin_manifests() {
+        if manifest.id == "codex" {
             continue;
         }
-        if reg.plugins.get(id).is_some_and(|r| r.state.is_installed()) {
-            out.extend(plugin.cache_roots());
-        }
+        out.extend(crate::plugin_runner::cached_plugin_cache_roots(&manifest.id));
     }
     out
 }

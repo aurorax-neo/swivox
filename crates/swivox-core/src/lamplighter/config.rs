@@ -7,49 +7,63 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_LAMPLIGHTER_MCP_LISTEN: &str = "127.0.0.1:58318";
 pub const ISOLATED_CLIENT_IDS: [&str; 3] = ["codex", "antigravity", "gemini"];
 
-/// 返回当前处于「已安装且开启」状态的隔离客户端 ID 列表。
-pub fn active_isolated_client_ids() -> Vec<&'static str> {
-    ISOLATED_CLIENT_IDS
-        .iter()
-        .copied()
-        .filter(|cid| crate::plugin_registry::is_plugin_enabled(cid))
-        .collect()
+/// 返回当前处于「已下载安装且开启」状态的隔离客户端 ID 列表（支持官方插件与任意第三方插件）。
+pub fn active_isolated_client_ids() -> Vec<String> {
+    let mut out = Vec::new();
+    for m in crate::plugin_registry::enabled_plugin_manifests() {
+        let cid = m
+            .features
+            .lamplighter
+            .as_ref()
+            .map(|l| normalize_client_id(&l.client_id))
+            .unwrap_or_else(|| normalize_client_id(&m.id));
+        if (m.features.lamplighter.is_some()
+            || matches!(cid.as_str(), "codex" | "antigravity" | "gemini"))
+            && !out.contains(&cid)
+        {
+            out.push(cid);
+        }
+    }
+    out
 }
 
-/// 将任意客户端标识归一化为 Swivox 已支持的物理隔离客户端域：`"codex"` | `"antigravity"` | `"gemini"`。
-pub fn normalize_client_id(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini",
+/// 将任意客户端标识归一化为物理隔离客户端域（保留任意合法的第三方插件客户端 ID）。
+pub fn normalize_client_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "codex" | "swivox_codex" | "chatgpt" | "openai" | "gpt" => "codex".to_string(),
+        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini".to_string(),
         "antigravity"
         | "agy"
         | "swivox_ag"
         | "antigravity_desktop"
         | "antigravity_ide"
-        | "google" => "antigravity",
-        _ => "codex",
+        | "google" => "antigravity".to_string(),
+        other => crate::plugin_registry::sanitize_plugin_id(other),
     }
 }
 
 /// 根据凭据来源与服务类型返回其归属的物理隔离客户端 ID。
-pub fn client_id_for_credential_source(source_kind: &str, provider: &str) -> &'static str {
-    match source_kind.trim() {
-        "swivox_gemini" => "gemini",
-        "swivox_ag" => "antigravity",
-        "swivox_codex" => "codex",
-        _ => match canonical_provider_id(provider) {
-            "gemini" => "gemini",
-            "antigravity" => "antigravity",
-            _ => "codex",
-        },
+pub fn client_id_for_credential_source(source_kind: &str, provider: &str) -> String {
+    let sk = source_kind.trim();
+    if let Some(rest) = sk.strip_prefix("plugin:") {
+        return normalize_client_id(rest);
+    }
+    match sk {
+        "swivox_gemini" => "gemini".to_string(),
+        "swivox_ag" => "antigravity".to_string(),
+        "swivox_codex" => "codex".to_string(),
+        _ => canonical_provider_id(provider),
     }
 }
 
 /// 将 Lamplighter 客户端域映射为 `network_proxies` 的独立代理键。
 pub fn proxy_client_key_for_lamplighter_client(client_id: &str) -> &'static str {
-    match normalize_client_id(client_id) {
+    match normalize_client_id(client_id).as_str() {
         "gemini" => "gemini_ignition",
         "antigravity" => "antigravity_ignition",
-        _ => "codex_ignition",
+        "codex" => "codex_ignition",
+        _ => "app",
     }
 }
 
@@ -287,11 +301,13 @@ fn sanitize_reminder_mode(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn canonical_provider_id(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini",
-        "antigravity" | "agy" | "swivox_ag" | "google" => "antigravity",
-        _ => "codex",
+pub fn canonical_provider_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "codex" | "swivox_codex" | "chatgpt" | "openai" | "gpt" => "codex".to_string(),
+        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini".to_string(),
+        "antigravity" | "agy" | "swivox_ag" | "google" => "antigravity".to_string(),
+        other => crate::plugin_registry::sanitize_plugin_id(other),
     }
 }
 
@@ -299,16 +315,27 @@ pub fn is_google_cloudcode_provider(provider_id: &str) -> bool {
     canonical_provider_id(provider_id) == "antigravity"
 }
 
-pub fn provider_display_title(provider_id: &str) -> &'static str {
-    match canonical_provider_id(provider_id) {
-        "gemini" => "Gemini",
-        "antigravity" => "Antigravity",
-        _ => "GPT",
+pub fn provider_display_title(provider_id: &str) -> String {
+    let cid = canonical_provider_id(provider_id);
+    match cid.as_str() {
+        "gemini" => "Gemini".to_string(),
+        "antigravity" => "Antigravity".to_string(),
+        "codex" => "GPT".to_string(),
+        other => crate::plugin_registry::installed_plugin_manifest(other)
+            .map(|m| m.name)
+            .unwrap_or_else(|| other.to_string()),
     }
 }
 
 pub fn provider_supports_ignition(provider_id: &str) -> bool {
-    matches!(canonical_provider_id(provider_id), "codex" | "antigravity")
+    let cid = canonical_provider_id(provider_id);
+    match cid.as_str() {
+        "codex" | "antigravity" => true,
+        "gemini" => false,
+        other => crate::plugin_registry::installed_plugin_manifest(other)
+            .and_then(|m| m.features.lamplighter)
+            .is_some_and(|l| l.supports_ignition),
+    }
 }
 
 impl LamplighterConfig {
@@ -399,18 +426,17 @@ impl LamplighterConfig {
         let defaults = default_providers_map();
         let mut normalized_providers = BTreeMap::new();
         for (k, v) in std::mem::take(&mut self.providers) {
-            let trimmed = k.trim().to_ascii_lowercase();
-            let cid = match trimmed.as_str() {
-                "codex" | "chatgpt" | "openai" | "gpt" => "codex",
-                "gemini" | "swivox_gemini" | "gemini_app" => "gemini",
-                "antigravity" | "google" => "antigravity",
-                _ => continue,
-            };
+            let cid = canonical_provider_id(&k);
+            let known_or_installed = matches!(cid.as_str(), "codex" | "antigravity" | "gemini")
+                || crate::plugin_registry::is_plugin_installed(&cid);
+            if !known_or_installed {
+                continue;
+            }
             let mut rule = v;
-            if !provider_supports_ignition(cid) {
+            if !provider_supports_ignition(&cid) {
                 rule.ignite = false;
             }
-            normalized_providers.insert(cid.to_string(), rule);
+            normalized_providers.insert(cid, rule);
         }
         for (k, def) in defaults {
             normalized_providers.entry(k).or_insert(def);
@@ -431,28 +457,28 @@ impl LamplighterConfig {
 
     pub fn provider_rule(&self, provider_id: &str) -> ProviderRuleConfig {
         let cid = canonical_provider_id(provider_id);
-        self.providers.get(cid).cloned().unwrap_or_default()
+        self.providers.get(&cid).cloned().unwrap_or_default()
     }
 
     pub fn ignition_for_client(&self, client_id: &str) -> &IgnitionConfig {
         let cid = normalize_client_id(client_id);
-        self.client_ignition.get(cid).unwrap_or(&self.ignition)
+        self.client_ignition.get(&cid).unwrap_or(&self.ignition)
     }
 
     pub fn ignition_for_client_mut(&mut self, client_id: &str) -> &mut IgnitionConfig {
-        let cid = normalize_client_id(client_id).to_string();
+        let cid = normalize_client_id(client_id);
         let fallback = self.ignition.clone();
         self.client_ignition.entry(cid).or_insert(fallback)
     }
 
-    /// 判断 Google Cloud Code 多额度组客户端（`"antigravity"` / `"gemini"`）指定额度组是否已开启自动点火。
+    /// 判断 Google Cloud Code 多额度组客户端（`"antigravity"`）指定额度组是否已开启自动点火。
     pub fn is_cloudcode_group_ignite_enabled(
         &self,
         provider_id: &str,
         group_display_name: &str,
     ) -> bool {
         let cid = canonical_provider_id(provider_id);
-        let rule = self.provider_rule(cid);
+        let rule = self.provider_rule(&cid);
         if !rule.ignite {
             return false;
         }
@@ -477,7 +503,7 @@ impl LamplighterConfig {
         let cid = canonical_provider_id(provider_id);
         let entry = self
             .providers
-            .entry(cid.to_string())
+            .entry(cid)
             .or_insert_with(|| ProviderRuleConfig {
                 monitor: true,
                 ignite: false,
@@ -527,7 +553,7 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
         return (String::new(), 1.0);
     }
     let lower = raw.to_ascii_lowercase();
-    match cid {
+    match cid.as_str() {
         "codex" => match lower.as_str() {
             "free" => ("Free".to_string(), 0.1),
             "go" => ("Go".to_string(), 0.1),

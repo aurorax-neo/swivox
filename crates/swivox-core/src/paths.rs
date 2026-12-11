@@ -157,6 +157,64 @@ pub fn default_plugin_registry_path() -> PathBuf {
     default_plugins_dir().join("registry.json")
 }
 
+/// 自定义与官方插件仓库索引源配置路径（`~/.swivox/plugins/sources.json`）。
+pub fn default_plugin_sources_path() -> PathBuf {
+    default_plugins_dir().join("sources.json")
+}
+
+/// 合并远程插件目录离线缓存路径（`~/.swivox/plugins/catalog-cache.json`）。
+pub fn default_plugin_catalog_cache_path() -> PathBuf {
+    default_plugins_dir().join("catalog-cache.json")
+}
+
+/// 已下载安装的独立插件程序包根目录（`~/.swivox/plugins/installed`）。
+pub fn default_plugins_installed_dir() -> PathBuf {
+    default_plugins_dir().join("installed")
+}
+
+/// 指定插件的代码与资源安装目录（`~/.swivox/plugins/installed/<plugin_id>`）。
+pub fn default_plugin_installed_dir(plugin_id: &str) -> PathBuf {
+    let safe: String = plugin_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let folder = if safe.is_empty() { "unknown" } else { safe.as_str() };
+    default_plugins_installed_dir().join(folder)
+}
+
+/// 插件持久化用户数据根目录（`~/.swivox/plugins/data`，升级与默认卸载均保留）。
+pub fn default_plugins_data_dir() -> PathBuf {
+    default_plugins_dir().join("data")
+}
+
+/// 指定插件的持久化用户数据目录（`~/.swivox/plugins/data/<plugin_id>`）。
+pub fn default_plugin_data_dir(plugin_id: &str) -> PathBuf {
+    let safe: String = plugin_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let folder = if safe.is_empty() { "unknown" } else { safe.as_str() };
+    default_plugins_data_dir().join(folder)
+}
+
+/// 插件子进程 `stderr` 诊断日志路径（`~/.swivox/logs/plugin-<plugin_id>.log`）。
+pub fn default_plugin_log_path(plugin_id: &str) -> PathBuf {
+    let safe: String = plugin_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let name = if safe.is_empty() { "unknown" } else { safe.as_str() };
+    default_app_state_dir()
+        .join("logs")
+        .join(format!("plugin-{name}.log"))
+}
+
 /// 指定服务商插件的独立工作区目录（`~/.swivox/plugins/<plugin_id>`）。
 pub fn default_plugin_workspace_dir(plugin_id: &str) -> PathBuf {
     let safe: String = plugin_id

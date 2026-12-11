@@ -34,8 +34,10 @@ pub mod packaged_launch;
 pub mod paths;
 pub mod ports;
 // 独立插件市场按需下载安装，不调用原生授权安装流程。
+pub mod plugin_installer;
 pub mod plugin_market;
 pub mod plugin_registry;
+pub mod plugin_runner;
 pub mod protocol_proxy;
 pub mod provider_import;
 pub mod proxy;

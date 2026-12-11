@@ -351,6 +351,22 @@ fn network_proxies_and_lamplighter_clients_and_accounts_are_strictly_isolated() 
     use swivox_core::paths::set_settings_path_for_tests;
 
     let dir = tempdir().expect("tempdir");
+    let prev_state_dir = std::env::var_os("SWIVOX_STATE_DIR");
+    unsafe {
+        std::env::set_var("SWIVOX_STATE_DIR", dir.path());
+    }
+    let codex_plugin_dir = dir.path().join("plugins/installed/codex");
+    std::fs::create_dir_all(&codex_plugin_dir).unwrap();
+    std::fs::write(
+        codex_plugin_dir.join("plugin.json"),
+        r#"{"apiVersion":1,"id":"codex","name":"Codex","vendor":"OpenAI","version":"0.2.5","entrypoint":{"any":"bin/codex"},"uiMode":"codex_native","features":{"lamplighter":{"clientId":"codex","supportsIgnition":true}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("plugins/registry.json"),
+        r#"{"schema_version":1,"plugins":{"codex":"enabled"}}"#,
+    )
+    .unwrap();
     let prev_px = set_network_proxies_path_for_tests(Some(dir.path().join("network-proxies.json")));
     let prev_ll = set_lamplighter_dir_for_tests(Some(dir.path().join("lamplighter")));
     let prev_oa = set_settings_path_for_tests(Some(dir.path().join("settings.json")));
@@ -447,7 +463,8 @@ fn network_proxies_and_lamplighter_clients_and_accounts_are_strictly_isolated() 
         provider: "codex".to_string(),
         email: "alpha@openai.com".to_string(),
         note_name: None,
-        source_kind: "swivox_codex",
+        source_kind: "swivox_codex".to_string(),
+        plugin_id: Some("codex".to_string()),
         raw_account_id: "acc1".to_string(),
         access_token: "tok-alpha".to_string(),
         refresh_token: None,
@@ -462,7 +479,8 @@ fn network_proxies_and_lamplighter_clients_and_accounts_are_strictly_isolated() 
         provider: "antigravity".to_string(),
         email: "studio@google.com".to_string(),
         note_name: None,
-        source_kind: "swivox_ag",
+        source_kind: "swivox_ag".to_string(),
+        plugin_id: Some("antigravity".to_string()),
         raw_account_id: "ag1".to_string(),
         access_token: "ya29.studio".to_string(),
         refresh_token: Some("1//0g-studio".to_string()),
@@ -623,4 +641,10 @@ fn network_proxies_and_lamplighter_clients_and_accounts_are_strictly_isolated() 
     set_settings_path_for_tests(prev_oa);
     set_lamplighter_dir_for_tests(prev_ll);
     set_network_proxies_path_for_tests(prev_px);
+    unsafe {
+        match prev_state_dir {
+            Some(v) => std::env::set_var("SWIVOX_STATE_DIR", v),
+            None => std::env::remove_var("SWIVOX_STATE_DIR"),
+        }
+    }
 }

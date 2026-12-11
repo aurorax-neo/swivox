@@ -132,7 +132,7 @@ pub fn get_lamplighter_snapshot_for_client(
     let cfg = store::load_config();
     let now = Utc::now().timestamp();
     let active_clients = active_isolated_client_ids();
-    let target_clients: Vec<&'static str> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
+    let target_clients: Vec<String> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let norm = normalize_client_id(raw);
             if active_clients.contains(&norm) {
@@ -157,9 +157,9 @@ pub fn get_lamplighter_snapshot_for_client(
             .ok()
             .map(|c| {
                 (
-                    c.groups_by_client.get(*cid).cloned().unwrap_or_default(),
-                    c.last_poll_by_client.get(*cid).copied().unwrap_or(0),
-                    c.next_poll_by_client.get(*cid).copied().unwrap_or(0),
+                    c.groups_by_client.get(cid.as_str()).cloned().unwrap_or_default(),
+                    c.last_poll_by_client.get(cid.as_str()).copied().unwrap_or(0),
+                    c.next_poll_by_client.get(cid.as_str()).copied().unwrap_or(0),
                 )
             })
             .unwrap_or_default();
@@ -201,7 +201,7 @@ pub fn get_lamplighter_snapshot_for_client(
             let rule = cfg.provider_rule(&cred.provider);
             let gkey = format!("{}:{}:{}:main", cred.provider, cred.account_key, cred.provider);
             let mut wins = Vec::new();
-            let mut cached_fetched_at = 0i64;
+            let cached_fetched_at = 0i64;
             if cred.source_kind == "swivox_codex" {
                 let official = crate::official_accounts::load_official_accounts_state();
                 if let Some(acc) = official.accounts.iter().find(|a| a.id == cred.raw_account_id)
@@ -230,15 +230,94 @@ pub fn get_lamplighter_snapshot_for_client(
                         });
                     }
                 }
-            } else if cred.source_kind == "swivox_gemini" {
-                if let Some(val) = crate::plugin_registry::cached_external_lamplighter_quota_json(
-                    "gemini",
-                    &cred.raw_account_id,
-                )
-                    && let Some((rg, fetched_at)) = providers::parse_gemini_native_quota_json(&val)
+            } else if let Some(ref pid) = cred.plugin_id
+                && pid != "codex"
+                && cred.source_kind != "swivox_ag"
+            {
+                if let Some(cached_groups) =
+                    crate::plugin_runner::cached_lamplighter_quotas_for_account(
+                        pid,
+                        &cred.raw_account_id,
+                    )
+                    && !cached_groups.is_empty()
                 {
-                    wins = rg.windows;
-                    cached_fetched_at = fetched_at;
+                    let multi = cached_groups.len() > 1 || is_google_cloudcode_provider(&cred.provider);
+                    for sg in cached_groups {
+                        let gwins: Vec<providers::QuotaWindowReading> = sg
+                            .windows
+                            .into_iter()
+                            .map(|w| providers::QuotaWindowReading {
+                                id: w.id,
+                                short_label: w.short_label,
+                                display_label: w.display_label,
+                                is_five_hour: w.is_five_hour,
+                                remaining_percent: w.remaining_percent,
+                                reset_at: w.reset_at,
+                                window_active: w.window_active,
+                            })
+                            .collect();
+                        let sub_gkey = format!(
+                            "{}:{}:{}",
+                            cred.provider, cred.account_key, sg.raw_group_key
+                        );
+                        let sub_lbl = if multi {
+                            format!("{disp_label} · {}", sg.source_label)
+                        } else {
+                            disp_label.clone()
+                        };
+                        let ignite_sup = provider_supports_ignition(&cred.provider)
+                            && gwins.iter().any(|w| w.is_five_hour);
+                        let ignite_allowed = ignite_sup
+                            && if is_google_cloudcode_provider(&cred.provider) {
+                                cfg.is_cloudcode_group_ignite_enabled(&cred.provider, &sg.source_label)
+                            } else {
+                                rule.ignite
+                            };
+                        let ts = client_state
+                            .scheduler
+                            .get(&sub_gkey)
+                            .cloned()
+                            .unwrap_or_default();
+                        let reset_5h = gwins.iter().find(|w| w.is_five_hour).and_then(|w| w.reset_at);
+                        let seven_exh = gwins
+                            .iter()
+                            .any(|w| !w.is_five_hour && w.remaining_percent <= 0.01);
+                        let next_ig = if ignite_allowed && !seven_exh {
+                            ignite::compute_next_ignition_due_for_client(&cfg, cid, &ts, reset_5h, now)
+                        } else {
+                            None
+                        };
+                        label_map.insert(
+                            sub_gkey.clone(),
+                            (cred.provider.clone(), sub_lbl.clone(), weight),
+                        );
+                        groups.push(MonitoredGroupView {
+                            client_id: cid.clone(),
+                            group_key: sub_gkey,
+                            account_key: cred.account_key.clone(),
+                            provider: cred.provider.clone(),
+                            account_email: cred.email.clone(),
+                            source_kind: cred.source_kind.clone(),
+                            display_label: sub_lbl,
+                            group_title: sg.source_label,
+                            plan_name: plan_name.clone(),
+                            weight,
+                            custom_weight,
+                            effective_proxy: effective_proxy.clone(),
+                            windows: gwins,
+                            ignite_supported: ignite_sup,
+                            ignite_enabled: ignite_allowed,
+                            seven_day_exhausted: seven_exh,
+                            next_ignition_at: next_ig,
+                            last_ignition_at: (ts.last_success_at > 0).then_some(ts.last_success_at),
+                            last_ignition_model: ts.last_model,
+                            paused_reason: (ts.paused_until > now)
+                                .then_some(ts.paused_reason)
+                                .flatten(),
+                            last_updated_at: sg.fetched_at,
+                        });
+                    }
+                    continue;
                 }
             } else if cred.source_kind == "swivox_ag" {
                 let cached_q = crate::antigravity::load_antigravity_state()
@@ -294,7 +373,7 @@ pub fn get_lamplighter_snapshot_for_client(
                             (cred.provider.clone(), sub_lbl.clone(), weight),
                         );
                         groups.push(MonitoredGroupView {
-                            client_id: (*cid).to_string(),
+                            client_id: cid.clone(),
                             group_key: sub_gkey,
                             account_key: cred.account_key.clone(),
                             provider: cred.provider.clone(),
@@ -347,7 +426,7 @@ pub fn get_lamplighter_snapshot_for_client(
                 .unwrap_or(0)
                 .max(cached_fetched_at);
             groups.push(MonitoredGroupView {
-                client_id: (*cid).to_string(),
+                client_id: cid.clone(),
                 group_key: gkey,
                 account_key: cred.account_key.clone(),
                 provider: cred.provider.clone(),
@@ -377,7 +456,7 @@ pub fn get_lamplighter_snapshot_for_client(
     let (history_series, events) = if target_clients.is_empty() {
         (Vec::new(), Vec::new())
     } else if target_clients.len() == 1 {
-        store::query_client_history_and_events(target_clients[0], history_hours, None, &label_map)
+        store::query_client_history_and_events(&target_clients[0], history_hours, None, &label_map)
     } else {
         store::query_history_and_events(history_hours, None, &label_map)
     };
@@ -429,14 +508,15 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
     let client_id = target_cred.client_id.clone();
     let mut state = store::load_client_state(&client_id);
 
-    let group_label = if group_key.ends_with(":claude_gpt") {
+    let group_title = provider_display_title(&target_cred.provider);
+    let group_label: &str = if group_key.ends_with(":claude_gpt") {
         "Claude / GPT"
     } else if group_key.ends_with(":argon") {
         "Gemini 4 Argon"
     } else if is_google_cloudcode_provider(&target_cred.provider) {
         "Gemini"
     } else {
-        provider_display_title(&target_cred.provider)
+        group_title.as_str()
     };
     let display_full_label = if is_google_cloudcode_provider(&target_cred.provider) {
         format!("{disp_label} · {group_label}")
@@ -769,8 +849,9 @@ async fn run_poll_and_ignition_cycle_for_client(
         return Ok(());
     }
 
+    crate::plugin_runner::sync_enabled_plugins_lamplighter_accounts().await;
     let active_clients = active_isolated_client_ids();
-    let target_clients: Vec<&'static str> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
+    let target_clients: Vec<String> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let norm = normalize_client_id(raw);
             if active_clients.contains(&norm) {
@@ -788,11 +869,11 @@ async fn run_poll_and_ignition_cycle_for_client(
     let next_poll = ((now / poll_int) + 1) * poll_int;
     let mut pending_notifications: Vec<notify::OutboundNotification> = Vec::new();
 
-    for cid in target_clients {
+    for cid in &target_clients {
         let mut state = store::load_client_state(cid);
         let client_creds: Vec<_> = all_creds
             .iter()
-            .filter(|(c, _)| c.client_id == cid)
+            .filter(|(c, _)| &c.client_id == cid)
             .cloned()
             .collect();
         let valid_account_keys: std::collections::HashSet<String> = client_creds
@@ -1440,22 +1521,22 @@ fn plan_next_scheduler_wake(
     groups_by_client: &BTreeMap<String, Vec<MonitoredGroupView>>,
     now: i64,
     poll_interval_seconds: u64,
-) -> (u64, Option<&'static str>) {
+) -> (u64, Option<String>) {
     let poll_int = poll_interval_seconds.max(60) as i64;
     let regular_poll = ((now / poll_int) + 1) * poll_int;
 
-    let mut special_events: Vec<(i64, &'static str)> = Vec::new();
+    let mut special_events: Vec<(i64, String)> = Vec::new();
     for (cid, groups) in groups_by_client {
-        let norm_cid = normalize_client_id(cid);
-        if !crate::plugin_registry::is_plugin_enabled(norm_cid) {
+        if groups.is_empty() {
             continue;
         }
+        let norm_cid = normalize_client_id(cid);
         for g in groups {
             if let Some(ig) = g.next_ignition_at
                 && ig > now
                 && ig < regular_poll
             {
-                special_events.push((ig, norm_cid));
+                special_events.push((ig, norm_cid.clone()));
             }
             for w in &g.windows {
                 if let Some(rst) = w.reset_at {
@@ -1464,7 +1545,7 @@ fn plan_next_scheduler_wake(
                         .is_some_and(|ig| ig >= rst && ig <= rst + 60);
                     let probe = rst + 5;
                     if !covered_by_ignition && probe > now && probe < regular_poll {
-                        special_events.push((probe, norm_cid));
+                        special_events.push((probe, norm_cid.clone()));
                     }
                 }
             }
@@ -1483,19 +1564,19 @@ fn plan_next_scheduler_wake(
 
     let coalesce_horizon = (earliest + 8).min(regular_poll);
     let mut wake_at = earliest;
-    let mut due_clients: Vec<&'static str> = Vec::new();
+    let mut due_clients: Vec<String> = Vec::new();
     for (ts, cid) in &special_events {
         if *ts <= coalesce_horizon {
             if *ts > wake_at {
                 wake_at = *ts;
             }
             if !due_clients.contains(cid) {
-                due_clients.push(*cid);
+                due_clients.push(cid.clone());
             }
         }
     }
 
-    let target_client = (due_clients.len() == 1).then_some(due_clients[0]);
+    let target_client = (due_clients.len() == 1).then(|| due_clients[0].clone());
     ((wake_at - now).clamp(10, 300) as u64, target_client)
 }
 
@@ -1541,7 +1622,7 @@ pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
 
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
             if store::load_config().enabled {
-                let _ = run_poll_and_ignition_cycle_for_client(target_client, false).await;
+                let _ = run_poll_and_ignition_cycle_for_client(target_client.as_deref(), false).await;
             }
         }
     });
@@ -1611,7 +1692,7 @@ mod tests {
         let (sleep_secs, target) = plan_next_scheduler_wake(&map, now, 300);
         // 不再在 rst - 30 (now + 87) 唤醒，而是将 now + 120 与 now + 125 聚合到 125s，且仅唤醒 antigravity
         assert_eq!(sleep_secs, 125);
-        assert_eq!(target, Some("antigravity"));
+        assert_eq!(target.as_deref(), Some("antigravity"));
     }
 
     #[test]

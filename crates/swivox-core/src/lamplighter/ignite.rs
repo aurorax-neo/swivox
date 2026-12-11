@@ -77,7 +77,7 @@ pub(crate) fn mark_model_refused_24h(client_id: &str, group_key: &str, model: &s
 fn clear_refused_models_for_group(client_id: &str, group_key: &str) {
     let cid = normalize_client_id(client_id);
     if let Ok(mut map) = refused_models_map().lock() {
-        map.retain(|(c, g, _), _| !(c == cid && g == group_key));
+        map.retain(|(c, g, _), _| !(*c == cid && g == group_key));
     }
 }
 
@@ -596,7 +596,7 @@ pub struct IgnitionExecutionResult {
 }
 
 async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -> anyhow::Result<()> {
-    match cred.source_kind {
+    match cred.source_kind.as_str() {
         "swivox_ag" => {
             let acc = crate::antigravity::ensure_fresh_account_token(&cred.raw_account_id).await?;
             cred.access_token = acc.token.access_token;
@@ -643,7 +643,7 @@ async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -
 }
 
 async fn force_refresh_credential_on_401(cred: &mut UnifiedCredential) -> bool {
-    match cred.source_kind {
+    match cred.source_kind.as_str() {
         "swivox_ag" => {
             if let Ok(acc) =
                 crate::antigravity::force_refresh_account_token(&cred.raw_account_id).await
@@ -675,21 +675,7 @@ async fn force_refresh_credential_on_401(cred: &mut UnifiedCredential) -> bool {
             }
             false
         }
-        "swivox_gemini" => {
-            let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
-            if let Ok(Some(fresh)) = crate::plugin_registry::refresh_external_lamplighter_token(
-                "gemini",
-                &cred.raw_account_id,
-                true,
-                effective_proxy.as_deref(),
-            )
-            .await
-            {
-                cred.access_token = fresh;
-                return true;
-            }
-            false
-        }
+        "swivox_gemini" => false,
         _ => {
             let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
             if super::config::is_google_cloudcode_provider(&cred.provider)
@@ -739,6 +725,26 @@ pub async fn execute_ignition_once(
 ) -> anyhow::Result<IgnitionExecutionResult> {
     if !super::config::provider_supports_ignition(&cred.provider) {
         bail!("当前服务不支持无状态后台自动点火");
+    }
+    if let Some(ref pid) = cred.plugin_id
+        && pid != "codex"
+        && cred.source_kind != "swivox_ag"
+    {
+        let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
+        let res = crate::plugin_runner::execute_plugin_lamplighter_ignition(
+            pid,
+            &cred.raw_account_id,
+            group_key,
+            group_label,
+            last_verified_model,
+            effective_proxy.as_deref(),
+        )
+        .await?;
+        return Ok(IgnitionExecutionResult {
+            model_used: res.model_used,
+            confirmed_reset_at: res.confirmed_reset_at,
+            refreshed_groups: super::providers::standard_groups_to_raw(res.refreshed_groups),
+        });
     }
     ensure_credential_fresh_before_ignition(cred).await?;
 

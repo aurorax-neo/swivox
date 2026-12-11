@@ -1,0 +1,680 @@
+//! `~/.gemini/config/mcp_config.json` 可视化管理与 5 个内置官方 `Contents/Helpers/*_mcp_server` 一键预设挂载视图。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use swivox_backend::i18n::{Language, t};
+use swivox_backend::phase4_rules::matches_management_query;
+use swivox_core::mcp_config::{McpKeyValue, McpTransport};
+use swivox_plugin_gemini::mcp::GeminiMcpServerEntry;
+
+use crate::store::{AppStore, PendingActionConfirm};
+use crate::views::{modal_content_overlay, panel_card};
+use crate::widgets::{AppBadge, AppButton};
+
+pub struct GeminiMcpView {
+    store: Entity<AppStore>,
+    search_input: Entity<InputState>,
+    json_import_textarea: Entity<TextareaState>,
+    applied_seed_seq: u64,
+    editor_is_new: bool,
+    transport: McpTransport,
+    enabled: bool,
+    id_input: Entity<InputState>,
+    command_input: Entity<InputState>,
+    args_input: Entity<InputState>,
+    cwd_input: Entity<InputState>,
+    env_input: Entity<TextareaState>,
+    url_input: Entity<InputState>,
+    headers_input: Entity<TextareaState>,
+}
+
+impl GeminiMcpView {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索 MCP 标识、命令或 URL")));
+        let json_import_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(
+                "{\n  \"mcpServers\": {\n    \"fetch\": { \"command\": \"uvx\", \"args\": [\"mcp-server-fetch\"] }\n  }\n}",
+            )
+        });
+        let id_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("git / context7 / my-mcp"));
+        let command_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("npx / uvx / /path/to/server"));
+        let args_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("空格分隔参数，如：-y @upstash/context7-mcp"))
+        });
+        let cwd_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("可选工作目录")));
+        let env_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("KEY=VALUE（每行一条环境变量，可选）")
+        });
+        let url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/mcp"));
+        let headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Authorization=Bearer xxx（每行一条请求头，可选）")
+        });
+
+        let st_search = store.clone();
+        cx.subscribe(&search_input, move |_, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = inp.read(cx).value().to_string();
+                st_search.update(cx, |s, cx| {
+                    s.gemini_mcp_search_query = q;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+
+        Self {
+            store,
+            search_input,
+            json_import_textarea,
+            applied_seed_seq: 0,
+            editor_is_new: true,
+            transport: McpTransport::Stdio,
+            enabled: true,
+            id_input,
+            command_input,
+            args_input,
+            cwd_input,
+            env_input,
+            url_input,
+            headers_input,
+        }
+    }
+
+    fn apply_seed_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((seq, entry, is_new)) = self.store.read(cx).gemini_mcp_editor_seed.clone() else {
+            return;
+        };
+        if seq == self.applied_seed_seq {
+            return;
+        }
+        self.applied_seed_seq = seq;
+        self.editor_is_new = is_new;
+        self.transport = entry.transport;
+        self.enabled = entry.enabled;
+        self.id_input
+            .update(cx, |st, cx| st.set_value(entry.id, window, cx));
+        self.command_input
+            .update(cx, |st, cx| st.set_value(entry.command, window, cx));
+        self.args_input.update(cx, |st, cx| {
+            st.set_value(entry.args.join(" "), window, cx);
+        });
+        self.cwd_input
+            .update(cx, |st, cx| st.set_value(entry.cwd, window, cx));
+        let env_str = entry
+            .env
+            .iter()
+            .map(|kv| format!("{}={}", kv.key, kv.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.env_input
+            .update(cx, |st, cx| st.set_value(env_str, window, cx));
+        self.url_input
+            .update(cx, |st, cx| st.set_value(entry.url, window, cx));
+        let hdr_str = entry
+            .headers
+            .iter()
+            .map(|kv| format!("{}={}", kv.key, kv.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.headers_input
+            .update(cx, |st, cx| st.set_value(hdr_str, window, cx));
+    }
+
+    fn parse_kv_lines(raw: &str) -> Vec<McpKeyValue> {
+        raw.lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return None;
+                }
+                let (k, v) = trimmed.split_once('=')?;
+                let key = k.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                Some(McpKeyValue {
+                    key: key.to_string(),
+                    value: v.trim().to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn collect_entry(&self, cx: &App) -> GeminiMcpServerEntry {
+        let id = self.id_input.read(cx).value().trim().to_string();
+        let command = self.command_input.read(cx).value().trim().to_string();
+        let args = self
+            .args_input
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        let cwd = self.cwd_input.read(cx).value().trim().to_string();
+        let env = Self::parse_kv_lines(&self.env_input.read(cx).value());
+        let url = self.url_input.read(cx).value().trim().to_string();
+        let headers = Self::parse_kv_lines(&self.headers_input.read(cx).value());
+
+        GeminiMcpServerEntry {
+            id,
+            transport: self.transport,
+            command,
+            args,
+            env,
+            cwd,
+            url,
+            headers,
+            enabled: self.enabled,
+            bundled_helper: false,
+        }
+    }
+
+    fn render_editor_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.store.read(cx).gemini_mcp_editor_open {
+            return None;
+        }
+        let is_stdio = self.transport == McpTransport::Stdio;
+        let st_dismiss = self.store.clone();
+        let st_cancel = self.store.clone();
+        let ent_stdio = cx.entity();
+        let ent_http = cx.entity();
+        let ent_save = cx.entity();
+
+        let content = div()
+            .v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        AppButton::new("gem-mcp-ed-stdio")
+                            .small()
+                            .label("Stdio")
+                            .map(|b| if is_stdio { b.selected(true) } else { b.outline() })
+                            .on_click(move |_, _, cx| {
+                                ent_stdio.update(cx, |v, cx| {
+                                    v.transport = McpTransport::Stdio;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        AppButton::new("gem-mcp-ed-http")
+                            .small()
+                            .label("HTTP / SSE")
+                            .map(|b| if !is_stdio { b.selected(true) } else { b.outline() })
+                            .on_click(move |_, _, cx| {
+                                ent_http.update(cx, |v, cx| {
+                                    v.transport = McpTransport::Http;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(Input::new(&self.id_input))
+            .when(is_stdio, |col| {
+                col.child(Input::new(&self.command_input))
+                    .child(Input::new(&self.args_input))
+                    .child(Input::new(&self.cwd_input))
+                    .child(div().h(px(76.)).child(Textarea::new(&self.env_input)))
+            })
+            .when(!is_stdio, |col| {
+                col.child(Input::new(&self.url_input))
+                    .child(div().h(px(88.)).child(Textarea::new(&self.headers_input)))
+            })
+            .into_any_element();
+
+        Some(modal_content_overlay(
+            cx,
+            "modal-gemini-mcp-editor",
+            if self.editor_is_new {
+                t("新增 MCP Server")
+            } else {
+                t("编辑 MCP Server")
+            },
+            Some(SharedString::from("~/.gemini/config/mcp_config.json")),
+            px(580.),
+            move |_, cx| {
+                st_dismiss.update(cx, |s, cx| {
+                    s.gemini_mcp_editor_open = false;
+                    cx.notify();
+                });
+            },
+            content,
+            vec![
+                AppButton::new("gem-mcp-ed-cancel")
+                    .outline()
+                    .small()
+                    .label(t("取消"))
+                    .on_click(move |_, _, cx| {
+                        st_cancel.update(cx, |s, cx| {
+                            s.gemini_mcp_editor_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+                AppButton::new("gem-mcp-ed-save")
+                    .primary()
+                    .small()
+                    .icon(IconName::Check)
+                    .label(t("保存"))
+                    .on_click(move |_, _, cx| {
+                        ent_save.update(cx, |v, cx| {
+                            let entry = v.collect_entry(cx);
+                            v.store
+                                .update(cx, |s, cx| s.save_gemini_mcp_entry(entry, cx));
+                        });
+                    })
+                    .into_any_element(),
+            ],
+        ))
+    }
+
+    fn render_import_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.store.read(cx).gemini_mcp_import_open {
+            return None;
+        }
+        let st_dismiss = self.store.clone();
+        let st_cancel = self.store.clone();
+        let ent_import = cx.entity();
+
+        let content = div()
+            .v_flex()
+            .w_full()
+            .h(px(210.))
+            .child(Textarea::new(&self.json_import_textarea))
+            .into_any_element();
+
+        Some(modal_content_overlay(
+            cx,
+            "modal-gemini-mcp-import",
+            t("导入 MCP JSON"),
+            Some(SharedString::from(t(
+                "粘贴标准 {\"mcpServers\": { ... }} JSON，将无损合并至 ~/.gemini/config/mcp_config.json",
+            ))),
+            px(600.),
+            move |_, cx| {
+                st_dismiss.update(cx, |s, cx| {
+                    s.gemini_mcp_import_open = false;
+                    cx.notify();
+                });
+            },
+            content,
+            vec![
+                AppButton::new("gem-mcp-imp-cancel")
+                    .outline()
+                    .small()
+                    .label(t("取消"))
+                    .on_click(move |_, _, cx| {
+                        st_cancel.update(cx, |s, cx| {
+                            s.gemini_mcp_import_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+                AppButton::new("gem-mcp-imp-exec")
+                    .primary()
+                    .small()
+                    .icon(IconName::Download)
+                    .label(t("确认导入"))
+                    .on_click(move |_, _, cx| {
+                        ent_import.update(cx, |v, cx| {
+                            let raw = v.json_import_textarea.read(cx).value().to_string();
+                            v.store
+                                .update(cx, |s, cx| s.import_gemini_mcp_json(raw, cx));
+                        });
+                    })
+                    .into_any_element(),
+            ],
+        ))
+    }
+}
+
+impl Render for GeminiMcpView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_seed_if_needed(window, cx);
+        let (snap, query, lang) = {
+            let s = self.store.read(cx);
+            (
+                s.gemini_mcp_snapshot.clone(),
+                s.gemini_mcp_search_query.clone(),
+                s.prefs.language,
+            )
+        };
+
+        let config_path = snap
+            .as_ref()
+            .map(|s| s.config_path.clone())
+            .unwrap_or_else(|| "~/.gemini/config/mcp_config.json".to_string());
+        let presets = snap
+            .as_ref()
+            .map(|s| s.bundled_presets.clone())
+            .unwrap_or_default();
+        let servers: Vec<_> = snap
+            .as_ref()
+            .map(|s| s.servers.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|srv| matches_management_query(&[&srv.id, &srv.command, &srv.url], &query))
+            .collect();
+
+        let preset_cards: Vec<AnyElement> = presets
+            .into_iter()
+            .map(|p| {
+                let desc = if lang == Language::En {
+                    p.description_en
+                } else {
+                    p.description_zh
+                };
+                let pid = p.preset_id.clone();
+                let st_mount = self.store.clone();
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(cx.theme().secondary.opacity(0.24))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child(p.preset_id.clone()),
+                                    )
+                                    .child(AppBadge::secondary(p.binary_name))
+                                    .when(p.available_on_disk, |r| {
+                                        r.child(AppBadge::good(t("本机已检测")))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(desc),
+                            ),
+                    )
+                    .child(if p.installed {
+                        AppBadge::good(t("已挂载")).into_any_element()
+                    } else {
+                        AppButton::new(SharedString::from(format!("gem-mcp-preset-{pid}")))
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t("一键挂载"))
+                            .on_click(move |_, _, cx| {
+                                let id = pid.clone();
+                                st_mount.update(cx, |s, cx| s.mount_gemini_bundled_mcp(id, cx));
+                            })
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        let server_rows: AnyElement = if servers.is_empty() {
+            div()
+                .p_5()
+                .w_full()
+                .rounded(px(10.))
+                .bg(cx.theme().secondary.opacity(0.22))
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("当前 ~/.gemini/config/mcp_config.json 中暂无已配置的 MCP Server。可点击上方「一键挂载」内置预设或「新增 MCP Server」。"))
+                .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = servers
+                .into_iter()
+                .map(|srv| {
+                    let sid_sw = srv.id.clone();
+                    let sid_del = srv.id.clone();
+                    let entry_edit = srv.clone();
+                    let st_sw = self.store.clone();
+                    let st_edit = self.store.clone();
+                    let st_del = self.store.clone();
+                    let summary = match srv.transport {
+                        McpTransport::Stdio => {
+                            if srv.args.is_empty() {
+                                srv.command.clone()
+                            } else {
+                                format!("{} {}", srv.command, srv.args.join(" "))
+                            }
+                        }
+                        McpTransport::Http => srv.url.clone(),
+                    };
+
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .p_3p5()
+                        .rounded(px(10.))
+                        .bg(cx.theme().secondary.opacity(0.26))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child(srv.id.clone()),
+                                        )
+                                        .child(AppBadge::outline(match srv.transport {
+                                            McpTransport::Stdio => "Stdio",
+                                            McpTransport::Http => "HTTP",
+                                        }))
+                                        .when(srv.bundled_helper, |r| {
+                                            r.child(AppBadge::info("Gemini.app Helper"))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Switch::new(SharedString::from(format!(
+                                        "gem-mcp-sw-{}",
+                                        srv.id
+                                    )))
+                                    .checked(srv.enabled)
+                                    .on_change(move |val, _, cx| {
+                                        let id = sid_sw.clone();
+                                        let en = *val;
+                                        st_sw.update(cx, |s, cx| {
+                                            s.toggle_gemini_mcp_entry(id, en, cx)
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    AppButton::new(SharedString::from(format!(
+                                        "gem-mcp-edit-{}",
+                                        srv.id
+                                    )))
+                                    .outline()
+                                    .small()
+                                    .label(t("编辑"))
+                                    .on_click(move |_, _, cx| {
+                                        let e = entry_edit.clone();
+                                        st_edit.update(cx, |s, cx| {
+                                            s.open_edit_gemini_mcp_editor(e, cx)
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    AppButton::new(SharedString::from(format!(
+                                        "gem-mcp-del-{}",
+                                        srv.id
+                                    )))
+                                    .outline()
+                                    .small_icon()
+                                    .icon(IconName::Trash)
+                                    .on_click(move |_, _, cx| {
+                                        let id = sid_del.clone();
+                                        st_del.update(cx, |s, cx| {
+                                            s.request_action_confirm(
+                                                PendingActionConfirm::DeleteGeminiMcpEntry { id },
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div().v_flex().w_full().gap_2p5().children(rows).into_any_element()
+        };
+
+        let st_new = self.store.clone();
+        let st_imp = self.store.clone();
+        let st_ref = self.store.clone();
+        let editor_modal = self.render_editor_modal(cx);
+        let import_modal = self.render_import_modal(cx);
+
+        div()
+            .v_flex()
+            .w_full()
+            .gap_4()
+            .child(panel_card(
+                cx,
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t("内置官方 MCP 预设（Gemini.app/Contents/Helpers）")),
+                            )
+                            .child(AppBadge::secondary(config_path)),
+                    )
+                    .children(preset_cards),
+            ))
+            .child(panel_card(
+                cx,
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.search_input)))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        AppButton::new("gem-mcp-open-import")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Download)
+                                            .label(t("导入 MCP JSON"))
+                                            .on_click(move |_, _, cx| {
+                                                st_imp.update(cx, |s, cx| {
+                                                    s.gemini_mcp_import_open = true;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        AppButton::new("gem-mcp-open-new")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label(t("新增 MCP Server"))
+                                            .on_click(move |_, _, cx| {
+                                                st_new.update(cx, |s, cx| {
+                                                    s.open_new_gemini_mcp_editor(cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        AppButton::new("gem-mcp-refresh")
+                                            .outline()
+                                            .small_icon()
+                                            .icon(IconName::RefreshCw)
+                                            .on_click(move |_, _, cx| {
+                                                st_ref.update(cx, |s, cx| {
+                                                    s.refresh_gemini_mcp_local(cx)
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(server_rows),
+            ))
+            .when_some(editor_modal, |root, m| root.child(m))
+            .when_some(import_modal, |root, m| root.child(m))
+    }
+}

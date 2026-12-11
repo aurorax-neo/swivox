@@ -8,7 +8,7 @@ use anyhow::Context;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::config::{ISOLATED_CLIENT_IDS, LamplighterConfig, normalize_client_id};
+use super::config::{LamplighterConfig, normalize_client_id};
 
 thread_local! {
     static TEST_LAMPLIGHTER_ROOT_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -59,6 +59,7 @@ pub fn key_belongs_to_client(key: &str, client_id: &str) -> bool {
     let cid = normalize_client_id(client_id);
     let trimmed = key.trim();
     match cid {
+        "gemini" => trimmed.starts_with("gemini:") || trimmed.starts_with("swivox_gemini:"),
         "antigravity" => trimmed.starts_with("antigravity:") || trimmed.starts_with("swivox_ag:"),
         _ => trimmed.starts_with("codex:") || trimmed.starts_with("swivox_codex:"),
     }
@@ -526,7 +527,7 @@ pub fn query_client_history_and_events(
     (out_series, events)
 }
 
-/// 读取全客户端聚合的最近事件与指定时间范围（`hours` 小时）的降采样曲线数据（供本地 `/mcp` 全局视图使用）。
+/// 读取全客户端聚合的最近事件与指定时间范围（`hours` 小时）的降采样曲线数据（供本地 `/mcp` 全局视图使用，仅聚合当前开启的服务商插件）。
 pub fn query_history_and_events(
     hours: u64,
     window_filter: Option<&str>,
@@ -534,7 +535,7 @@ pub fn query_history_and_events(
 ) -> (Vec<HistorySeries>, Vec<LamplighterEventRecord>) {
     let mut all_series = Vec::new();
     let mut all_events = Vec::new();
-    for cid in ISOLATED_CLIENT_IDS {
+    for cid in super::config::active_isolated_client_ids() {
         let (s, e) = query_client_history_and_events(cid, hours, window_filter, group_labels);
         all_series.extend(s);
         all_events.extend(e);

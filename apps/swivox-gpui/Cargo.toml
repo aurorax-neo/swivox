@@ -25,6 +25,8 @@ swivox-backend = { path = "../../crates/swivox-backend" }
 swivox-core = { path = "../../crates/swivox-core" }
 swivox-data = { path = "../../crates/swivox-data" }
 swivox-launcher = { path = "../swivox-launcher" }
+swivox-plugin-api = { path = "../../crates/swivox-plugin-api" }
+swivox-plugin-gemini = { path = "../../crates/swivox-plugin-gemini" }
 gpui-kit = { version = "0.10.0", features = ["tree-sitter-toml"] }
 png = "0.17"
 rfd = "0.16"

@@ -86,65 +86,88 @@ impl UnifiedCredential {
 pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCredential, String)> {
     let mut creds: Vec<UnifiedCredential> = Vec::new();
 
-    // 1. Swivox 原生 Codex 官方账号
-    let official_state = crate::official_accounts::load_official_accounts_state();
-    for acc in &official_state.accounts {
-        if acc.tokens.access_token.trim().is_empty()
-            && acc
-                .tokens
-                .refresh_token
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-        {
-            continue;
+    // 1. Swivox 原生 Codex 官方账号（仅在 codex 插件处于 Enabled 时纳入）
+    if crate::plugin_registry::is_plugin_enabled("codex") {
+        let official_state = crate::official_accounts::load_official_accounts_state();
+        for acc in &official_state.accounts {
+            if acc.tokens.access_token.trim().is_empty()
+                && acc
+                    .tokens
+                    .refresh_token
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                continue;
+            }
+            let proxy_spec = crate::official_accounts::effective_proxy_for_account(Some(acc));
+            creds.push(UnifiedCredential {
+                client_id: "codex".to_string(),
+                account_key: format!("swivox_codex:{}", acc.id),
+                provider: "codex".to_string(),
+                email: acc.email.clone(),
+                note_name: acc.label.clone().or_else(|| acc.account_name.clone()),
+                source_kind: "swivox_codex",
+                raw_account_id: acc.id.clone(),
+                access_token: acc.tokens.access_token.clone(),
+                refresh_token: acc.tokens.refresh_token.clone(),
+                chatgpt_account_id: acc.account_id.clone(),
+                google_project_id: None,
+                proxy_spec,
+                cached_plan: acc
+                    .plan_type
+                    .clone()
+                    .or_else(|| acc.quota.as_ref().and_then(|q| q.plan_type.clone())),
+            });
         }
-        let proxy_spec = crate::official_accounts::effective_proxy_for_account(Some(acc));
-        creds.push(UnifiedCredential {
-            client_id: "codex".to_string(),
-            account_key: format!("swivox_codex:{}", acc.id),
-            provider: "codex".to_string(),
-            email: acc.email.clone(),
-            note_name: acc.label.clone().or_else(|| acc.account_name.clone()),
-            source_kind: "swivox_codex",
-            raw_account_id: acc.id.clone(),
-            access_token: acc.tokens.access_token.clone(),
-            refresh_token: acc.tokens.refresh_token.clone(),
-            chatgpt_account_id: acc.account_id.clone(),
-            google_project_id: None,
-            proxy_spec,
-            cached_plan: acc
-                .plan_type
-                .clone()
-                .or_else(|| acc.quota.as_ref().and_then(|q| q.plan_type.clone())),
-        });
     }
 
-    // 2. Swivox 原生 Antigravity 账号
-    let ag_state = crate::antigravity::load_antigravity_state();
-    for acc in &ag_state.accounts {
-        if acc.disabled {
-            continue;
+    // 2. Swivox 原生 Antigravity 账号（仅在 antigravity 插件处于 Enabled 时纳入）
+    if crate::plugin_registry::is_plugin_enabled("antigravity") {
+        let ag_state = crate::antigravity::load_antigravity_state();
+        for acc in &ag_state.accounts {
+            if acc.disabled {
+                continue;
+            }
+            let proxy_spec =
+                crate::antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
+                    .ok()
+                    .flatten();
+            creds.push(UnifiedCredential {
+                client_id: "antigravity".to_string(),
+                account_key: format!("swivox_ag:{}", acc.id),
+                provider: "antigravity".to_string(),
+                email: acc.email.clone(),
+                note_name: acc.label.clone().or_else(|| acc.name.clone()),
+                source_kind: "swivox_ag",
+                raw_account_id: acc.id.clone(),
+                access_token: acc.token.access_token.clone(),
+                refresh_token: Some(acc.token.refresh_token.clone()),
+                chatgpt_account_id: None,
+                google_project_id: acc.token.project_id.clone(),
+                proxy_spec,
+                cached_plan: acc.quota.as_ref().and_then(|q| q.raw_tier_id.clone()),
+            });
         }
-        let proxy_spec =
-            crate::antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
-                .ok()
-                .flatten();
+    }
+
+    // 3. 外部已启用服务商插件（如 Gemini.app 插件）贡献的可监控账号
+    for ext in crate::plugin_registry::collect_enabled_external_lamplighter_accounts() {
         creds.push(UnifiedCredential {
-            client_id: "antigravity".to_string(),
-            account_key: format!("swivox_ag:{}", acc.id),
-            provider: "antigravity".to_string(),
-            email: acc.email.clone(),
-            note_name: acc.label.clone().or_else(|| acc.name.clone()),
-            source_kind: "swivox_ag",
-            raw_account_id: acc.id.clone(),
-            access_token: acc.token.access_token.clone(),
-            refresh_token: Some(acc.token.refresh_token.clone()),
-            chatgpt_account_id: None,
-            google_project_id: acc.token.project_id.clone(),
-            proxy_spec,
-            cached_plan: acc.quota.as_ref().and_then(|q| q.raw_tier_id.clone()),
+            client_id: ext.client_id,
+            account_key: ext.account_key,
+            provider: ext.provider,
+            email: ext.email,
+            note_name: ext.note_name,
+            source_kind: ext.source_kind,
+            raw_account_id: ext.raw_account_id,
+            access_token: ext.access_token,
+            refresh_token: ext.refresh_token,
+            chatgpt_account_id: ext.chatgpt_account_id,
+            google_project_id: ext.google_project_id,
+            proxy_spec: ext.proxy_spec,
+            cached_plan: ext.cached_plan,
         });
     }
 
@@ -294,14 +317,14 @@ fn parse_epoch_or_rfc3339(val: Option<&Value>) -> Option<i64> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
 }
 
-/// 主动查询单个已支持客户端账号的最新额度组列表（Codex 与 Antigravity 支持自动刷新过期 Token）。
+/// 主动查询单个已支持客户端账号的最新额度组列表（Codex、Antigravity 与 Gemini 支持自动刷新过期 Token）。
 pub async fn query_credential_quotas(
     cred: &mut UnifiedCredential,
     timeout_secs: u64,
 ) -> anyhow::Result<Vec<RawQuotaGroup>> {
     match cred.provider.as_str() {
         "codex" => query_codex_quota(cred, timeout_secs).await,
-        "antigravity" => query_antigravity_quota(cred).await,
+        "antigravity" | "gemini" => query_cloudcode_quota(cred).await,
         other => bail!("不支持的额度监控服务: {other}"),
     }
 }
@@ -433,7 +456,8 @@ async fn query_codex_quota(
     bail!("ChatGPT 额度查询重试失败")
 }
 
-async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result<Vec<RawQuotaGroup>> {
+async fn query_cloudcode_quota(cred: &mut UnifiedCredential) -> anyhow::Result<Vec<RawQuotaGroup>> {
+    let effective_proxy = resolve_effective_ignition_proxy_spec(cred);
     let snap = if cred.source_kind == "swivox_ag" {
         let s = crate::antigravity::refresh_account_quota(&cred.raw_account_id).await?;
         // 关键修复：refresh_account_quota 内部可能已使用 refresh_token 刷新了过期 access_token 并落盘，
@@ -451,19 +475,66 @@ async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result
             }
         }
         s
+    } else if cred.source_kind == "swivox_gemini" {
+        if let Ok(Some(fresh_token)) = crate::plugin_registry::refresh_external_lamplighter_token(
+            "gemini",
+            &cred.raw_account_id,
+            false,
+            effective_proxy.as_deref(),
+        )
+        .await
+        {
+            cred.access_token = fresh_token;
+        }
+        let mut s = crate::antigravity::fetch_antigravity_quota(
+            &cred.access_token,
+            cred.google_project_id.as_deref(),
+            effective_proxy.as_deref(),
+        )
+        .await;
+        if s.is_err()
+            && let Ok(Some(forced_token)) =
+                crate::plugin_registry::refresh_external_lamplighter_token(
+                    "gemini",
+                    &cred.raw_account_id,
+                    true,
+                    effective_proxy.as_deref(),
+                )
+                .await
+        {
+            cred.access_token = forced_token;
+            s = crate::antigravity::fetch_antigravity_quota(
+                &cred.access_token,
+                cred.google_project_id.as_deref(),
+                effective_proxy.as_deref(),
+            )
+            .await;
+        }
+        let snap = s?;
+        if let Ok(val) = serde_json::to_value(&snap) {
+            crate::plugin_registry::sync_external_lamplighter_quota_json(
+                "gemini",
+                &cred.raw_account_id,
+                &val,
+            );
+        }
+        snap
     } else {
         if let Some(ref rt) = cred.refresh_token
             && (cred.access_token.trim().is_empty() || rt.len() > 8)
-            && let Ok(refreshed) =
-                crate::antigravity::refresh_google_access_token(rt, None, cred.proxy_spec.as_deref())
-                    .await
+            && let Ok(refreshed) = crate::antigravity::refresh_google_access_token(
+                rt,
+                None,
+                effective_proxy.as_deref(),
+            )
+            .await
         {
             cred.access_token = refreshed.access_token;
         }
         crate::antigravity::fetch_antigravity_quota(
             &cred.access_token,
             cred.google_project_id.as_deref(),
-            cred.proxy_spec.as_deref(),
+            effective_proxy.as_deref(),
         )
         .await?
     };
@@ -472,7 +543,7 @@ async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result
         bail!(
             "{}",
             snap.error
-                .unwrap_or_else(|| "Antigravity 账号访问受限 (403)".to_string())
+                .unwrap_or_else(|| format!("{} 账号访问受限 (403)", provider_display_title(&cred.provider)))
         );
     }
 
@@ -506,7 +577,7 @@ async fn query_antigravity_quota(cred: &mut UnifiedCredential) -> anyhow::Result
             });
         }
         groups.push(RawQuotaGroup {
-            raw_group_key: format!("antigravity:{}", g.group_id),
+            raw_group_key: format!("{}:{}", cred.provider, g.group_id),
             source_label: g.display_name,
             windows,
             detected_plan: snap.raw_tier_id.clone().or(Some(snap.subscription_tier.clone())),

@@ -1,5 +1,6 @@
-//! 全局代理节点列表、Swivox 本程序自身代理与已支持客户端（Codex / Antigravity Desktop / Antigravity IDE）互相隔离的代理分配引擎。
+//! 全局代理节点列表、Swivox 本程序自身代理与各服务商插件客户端（Codex / Antigravity / Gemini 等）互相隔离的代理分配引擎。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -66,6 +67,12 @@ pub struct ClientProxyAssignments {
     pub antigravity_ide: String,
     #[serde(default = "default_system_selection")]
     pub antigravity_ignition: String,
+    #[serde(default = "default_system_selection")]
+    pub gemini_app: String,
+    #[serde(default = "default_system_selection")]
+    pub gemini_ignition: String,
+    #[serde(default, flatten)]
+    pub extra_clients: BTreeMap<String, String>,
 }
 
 impl Default for ClientProxyAssignments {
@@ -76,6 +83,9 @@ impl Default for ClientProxyAssignments {
             antigravity_desktop: default_system_selection(),
             antigravity_ide: default_system_selection(),
             antigravity_ignition: default_system_selection(),
+            gemini_app: default_system_selection(),
+            gemini_ignition: default_system_selection(),
+            extra_clients: BTreeMap::new(),
         }
     }
 }
@@ -114,6 +124,8 @@ pub struct NetworkProxySnapshot {
     pub effective_antigravity_desktop: String,
     pub effective_antigravity_ide: String,
     pub effective_antigravity_ignition: String,
+    pub effective_gemini_app: String,
+    pub effective_gemini_ignition: String,
 }
 
 fn sanitize_selection(raw: &str, allow_app: bool, nodes: &[ProxyNodeEntry]) -> String {
@@ -168,6 +180,13 @@ impl NetworkProxyConfig {
             sanitize_selection(&self.clients.antigravity_ide, true, &self.nodes);
         self.clients.antigravity_ignition =
             sanitize_selection(&self.clients.antigravity_ignition, true, &self.nodes);
+        self.clients.gemini_app =
+            sanitize_selection(&self.clients.gemini_app, true, &self.nodes);
+        self.clients.gemini_ignition =
+            sanitize_selection(&self.clients.gemini_ignition, true, &self.nodes);
+        for val in self.clients.extra_clients.values_mut() {
+            *val = sanitize_selection(val, true, &self.nodes);
+        }
     }
 
     pub fn find_node(&self, node_id: &str) -> Option<&ProxyNodeEntry> {
@@ -176,13 +195,21 @@ impl NetworkProxyConfig {
     }
 
     pub fn client_selection(&self, client_key: &str) -> &str {
-        match client_key.trim().to_ascii_lowercase().as_str() {
+        let key = client_key.trim().to_ascii_lowercase();
+        match key.as_str() {
             "codex" => &self.clients.codex,
             "codex_ignition" => &self.clients.codex_ignition,
             "antigravity" | "antigravity_desktop" | "desktop" => &self.clients.antigravity_desktop,
             "antigravity_ide" | "ide" => &self.clients.antigravity_ide,
             "antigravity_ignition" => &self.clients.antigravity_ignition,
-            _ => &self.clients.codex,
+            "gemini" | "gemini_app" => &self.clients.gemini_app,
+            "gemini_ignition" => &self.clients.gemini_ignition,
+            other => self
+                .clients
+                .extra_clients
+                .get(other)
+                .map(String::as_str)
+                .unwrap_or("system"),
         }
     }
 }
@@ -508,6 +535,8 @@ pub fn get_network_proxy_snapshot() -> NetworkProxySnapshot {
         effective_antigravity_desktop: describe_selection(&cfg, &cfg.clients.antigravity_desktop),
         effective_antigravity_ide: describe_selection(&cfg, &cfg.clients.antigravity_ide),
         effective_antigravity_ignition: describe_selection(&cfg, &cfg.clients.antigravity_ignition),
+        effective_gemini_app: describe_selection(&cfg, &cfg.clients.gemini_app),
+        effective_gemini_ignition: describe_selection(&cfg, &cfg.clients.gemini_ignition),
         config: cfg,
     }
 }
@@ -547,6 +576,9 @@ mod tests {
                 antigravity_desktop: "direct".to_string(),
                 antigravity_ide: format!("node:{jp_id}"),
                 antigravity_ignition: format!("node:{us_id}"),
+                gemini_app: format!("node:{jp_id}"),
+                gemini_ignition: "direct".to_string(),
+                extra_clients: BTreeMap::new(),
             },
         )
         .unwrap();

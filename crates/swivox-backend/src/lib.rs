@@ -1,6 +1,7 @@
 pub mod antigravity_commands;
 pub mod auto_takeover;
 pub mod commands;
+pub mod gemini_commands;
 pub mod i18n;
 mod i18n_en;
 pub mod install;
@@ -9,11 +10,29 @@ pub mod phase2_rules;
 pub mod phase3_rules;
 pub mod phase4_rules;
 pub mod phase5_rules;
+pub mod plugin_commands;
 pub mod runtime_health;
 pub mod ui_prefs;
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 幂等注册内置三大服务商插件（Codex / Antigravity / Gemini）。
+pub fn ensure_builtin_plugins_registered() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        swivox_core::plugin_registry::register_provider_plugin(
+            swivox_plugin_codex::CodexProviderPlugin::arc(),
+        );
+        swivox_core::plugin_registry::register_provider_plugin(
+            swivox_plugin_antigravity::AntigravityProviderPlugin::arc(),
+        );
+        swivox_core::plugin_registry::register_provider_plugin(
+            swivox_plugin_gemini::GeminiProviderPlugin::arc(),
+        );
+    });
+}
 
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
@@ -170,13 +189,19 @@ pub fn install_panic_logger() {
 
 /// 窗口启动前执行的标准初始化动作（日志、清理已下载安装包、官方账号同步、旧包迁移）。
 pub fn run_startup_housekeeping() {
+    // 在任何默认 settings.json 落盘前先注册内置服务商插件并固化首次 registry.json 状态：
+    // 全新安装保持纯空壳（全部 NotInstalled），存量升级用户自动无感推导为 Enabled。
+    ensure_builtin_plugins_registered();
+    let _ = swivox_core::plugin_registry::ensure_plugin_registry_persisted();
+
     // 历史版本以 0644/0755 写下的凭据文件，启动时一次性收紧为 0600/0700。
     swivox_core::settings::tighten_state_permissions();
     let _ = swivox_core::diagnostic_log::append_diagnostic_log(
         "manager.start",
         serde_json::json!({
             "version": swivox_core::version::VERSION,
-            "frontend": "gpui"
+            "frontend": "gpui",
+            "enabled_plugins": swivox_core::plugin_registry::enabled_plugin_ids()
         }),
     );
     let update_download_dir = swivox_core::paths::default_app_state_dir().join("updates");
@@ -191,7 +216,9 @@ pub fn run_startup_housekeeping() {
             }),
         );
     }
-    commands::sync_bound_official_account_on_startup();
+    if swivox_core::plugin_registry::is_plugin_enabled("codex") {
+        commands::sync_bound_official_account_on_startup();
+    }
     #[cfg(target_os = "macos")]
     if let Some(root) = swivox_core::install::default_install_root() {
         match swivox_core::install::macos::migrate_legacy_manager_bundle(&root) {

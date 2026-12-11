@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
+    PluginCenter,
     Overview,
     OfficialAccounts,
     Relay,
@@ -11,6 +12,10 @@ pub enum Route {
     RelayEnvironment,
     AntigravityAccounts,
     AntigravityEnhance,
+    GeminiAccounts,
+    GeminiEnhance,
+    GeminiMcp,
+    GeminiSkills,
     Lamplighter,
     Sessions,
     Context,
@@ -36,12 +41,17 @@ pub struct RouteSpec {
 }
 
 pub const ALL_ROUTES: &[RouteSpec] = &[
+    RouteSpec { id: Route::PluginCenter, tool: None },
     RouteSpec { id: Route::Overview, tool: None },
     RouteSpec { id: Route::OfficialAccounts, tool: Some("codex") },
     RouteSpec { id: Route::Relay, tool: Some("codex") },
     RouteSpec { id: Route::MultiLaunch, tool: Some("codex") },
     RouteSpec { id: Route::AntigravityAccounts, tool: Some("antigravity") },
     RouteSpec { id: Route::AntigravityEnhance, tool: Some("antigravity") },
+    RouteSpec { id: Route::GeminiAccounts, tool: Some("gemini") },
+    RouteSpec { id: Route::GeminiEnhance, tool: Some("gemini") },
+    RouteSpec { id: Route::GeminiMcp, tool: Some("gemini") },
+    RouteSpec { id: Route::GeminiSkills, tool: Some("gemini") },
     RouteSpec { id: Route::Lamplighter, tool: None },
     RouteSpec { id: Route::Sessions, tool: Some("codex") },
     RouteSpec { id: Route::Context, tool: Some("codex") },
@@ -78,13 +88,21 @@ pub const NAVIGATION_SECTIONS: &[NavSection] = &[
             Route::MultiLaunch,
             Route::AntigravityAccounts,
             Route::AntigravityEnhance,
+            Route::GeminiAccounts,
+            Route::GeminiEnhance,
             Route::Lamplighter,
         ],
         placement: SectionPlacement::Top,
     },
     NavSection {
         label_zh: "全局管理",
-        routes: &[Route::Context, Route::Skills, Route::Sessions],
+        routes: &[
+            Route::Context,
+            Route::Skills,
+            Route::Sessions,
+            Route::GeminiMcp,
+            Route::GeminiSkills,
+        ],
         placement: SectionPlacement::Top,
     },
     NavSection {
@@ -101,7 +119,7 @@ pub const NAVIGATION_SECTIONS: &[NavSection] = &[
 
 impl Route {
     pub fn is_global(self) -> bool {
-        GLOBAL_NAVIGATION_ROUTES.contains(&self)
+        self == Route::PluginCenter || GLOBAL_NAVIGATION_ROUTES.contains(&self)
     }
 
     pub fn required_tool(self) -> Option<&'static str> {
@@ -120,6 +138,7 @@ impl Route {
 
     pub fn icon(self) -> IconName {
         match self {
+            Route::PluginCenter => IconName::LayoutGrid,
             Route::Overview => IconName::LayoutDashboard,
             Route::OfficialAccounts => IconName::Users,
             Route::Relay => IconName::KeyRound,
@@ -127,6 +146,10 @@ impl Route {
             Route::RelayEnvironment => IconName::ShieldCheck,
             Route::AntigravityAccounts => IconName::Users,
             Route::AntigravityEnhance => IconName::Hammer,
+            Route::GeminiAccounts => IconName::Users,
+            Route::GeminiEnhance => IconName::Hammer,
+            Route::GeminiMcp => IconName::Network,
+            Route::GeminiSkills => IconName::BookOpen,
             Route::Lamplighter => IconName::Bell,
             Route::Sessions => IconName::MessageCircle,
             Route::Context => IconName::Network,
@@ -143,6 +166,7 @@ impl Route {
 
     pub fn title(self) -> String {
         match self {
+            Route::PluginCenter => t("服务商插件中心"),
             Route::Overview => t("概览"),
             Route::OfficialAccounts => t("官方账号"),
             Route::Relay => t("供应商配置"),
@@ -150,6 +174,10 @@ impl Route {
             Route::RelayEnvironment => t("中转站环境配置检测"),
             Route::AntigravityAccounts => t("Antigravity 账号"),
             Route::AntigravityEnhance => t("Antigravity 增强"),
+            Route::GeminiAccounts => t("Gemini 账号与配额"),
+            Route::GeminiEnhance => t("启动与免 TUN 代理"),
+            Route::GeminiMcp => t("Gemini MCP 服务器"),
+            Route::GeminiSkills => t("Gemini Skills 技能"),
             Route::Lamplighter => t("点灯人监控"),
             Route::Sessions => t("会话管理"),
             Route::Context => "MCP".to_string(),
@@ -166,6 +194,9 @@ impl Route {
 
     pub fn subtitle(self) -> String {
         match self {
+            Route::PluginCenter => {
+                t("按需安装、卸载、开启或关闭各 AI 客户端服务商插件；Swivox 宿主仅作为轻量统一壳层运行")
+            }
             Route::Overview => t("检查问题、启动与快速修复"),
             Route::Relay => t("管理 API 供应商、协议、Key 与配置文件"),
             Route::OfficialAccounts => {
@@ -176,11 +207,21 @@ impl Route {
             Route::AntigravityAccounts => {
                 t("管理 Google / Antigravity 多账号 OAuth、5H 与周配额、无感热切号及专属代理")
             }
-            Route::AntigravityEnhance => {
-                t("免 TUN 代理启动与设备指纹保护")
+            Route::AntigravityEnhance => t("免 TUN 代理启动与设备指纹保护"),
+            Route::GeminiAccounts => {
+                t("Google /Applications/Gemini.app 多账号 OAuth、5h/7d 配额、Code Mode (~/.gemini) 凭据同步与多选导出")
+            }
+            Route::GeminiEnhance => {
+                t("管理 /Applications/Gemini.app 路径、Code Mode (Helpers/agy) 运行态与免 TUN 进程级代理注入")
+            }
+            Route::GeminiMcp => {
+                t("管理 ~/.gemini/config/mcp_config.json 与 5 个 Gemini.app 内置官方 MCP Server 一键挂载")
+            }
+            Route::GeminiSkills => {
+                t("管理 ~/.gemini/config/skills 技能仓库安装、软链启停与本地备份恢复")
             }
             Route::Lamplighter => {
-                t("监控已支持客户端（Codex / Antigravity）账号的 5 小时与 7 天额度、窗口重置自动点火、趋势曲线与 Bark / Webhook 推送")
+                t("监控已开启插件客户端（Codex / Antigravity / Gemini）账号的 5 小时与 7 天额度、窗口重置自动点火与推送")
             }
             Route::Sessions => t("查看、删除和修复 Codex 本地会话"),
             Route::Context => t("独立管理 MCP 服务器与插件"),
@@ -188,7 +229,7 @@ impl Route {
             Route::Enhance => t("管理常用功能、语音输入与下一步建议。"),
             Route::UserScripts => t("内置和用户自定义拓展清单"),
             Route::PluginMarket => t("检索插件，按需下载并安装到 Codex"),
-            Route::AgentCache => t("扫描 Codex 与 Swivox 的已知缓存目录，由你选择清理项目。"),
+            Route::AgentCache => t("扫描已安装服务商插件与 Swivox 的已知缓存目录，由你选择清理项目。"),
             Route::Maintenance => t("快捷方式修复、官方客户端接管与应用路径"),
             Route::About => t("版本信息、项目链接、GitHub Release 更新、日志与诊断"),
             Route::Settings => t("界面主题、语言偏好、开机自启与托盘、代理节点列表"),
@@ -252,6 +293,9 @@ pub fn status_label(status: &str) -> String {
 }
 
 pub fn destination_from_navigation_intent(intent: &ManagerNavigationIntent) -> Route {
+    if intent.page == "pluginCenter" {
+        return Route::PluginCenter;
+    }
     if intent.page == "pluginMarket" {
         return Route::PluginMarket;
     }
@@ -268,7 +312,7 @@ pub fn tool_tooltip(name: &str, home_dir: &str, switchable: bool, relay_count: u
         home_dir.to_string()
     };
     let base = if switchable {
-        tf("{0}｜{1}｜{2} 个供应商", &[name, &dir, &relay_count.to_string()])
+        tf("{0}｜{1}｜{2} 个账号/配置", &[name, &dir, &relay_count.to_string()])
     } else {
         tf("{0}｜{1}｜供应商配置尚未接入", &[name, &dir])
     };
@@ -285,17 +329,21 @@ mod tests {
     use swivox_backend::i18n::{Language, set_language};
 
     #[test]
-    fn route_visibility_filters_codex_only_routes_for_other_tools() {
-        assert_eq!(ALL_ROUTES.len(), 18);
-        assert!(Route::Overview.visible_for_tool("grok"));
-        assert!(Route::Lamplighter.visible_for_tool("antigravity"));
+    fn route_visibility_filters_codex_and_gemini_routes_per_tool() {
+        assert_eq!(ALL_ROUTES.len(), 23);
+        assert!(Route::PluginCenter.is_global());
+        assert!(Route::Overview.visible_for_tool("gemini"));
+        assert!(Route::Lamplighter.visible_for_tool("gemini"));
+        assert!(Route::GeminiAccounts.visible_for_tool("gemini"));
+        assert!(Route::GeminiMcp.visible_for_tool("gemini"));
+        assert!(Route::GeminiSkills.visible_for_tool("gemini"));
+        assert!(!Route::GeminiAccounts.visible_for_tool("codex"));
         assert!(Route::AntigravityAccounts.visible_for_tool("antigravity"));
-        assert!(!Route::AntigravityAccounts.visible_for_tool("codex"));
-        assert!(Route::AgentCache.visible_for_tool("grok"));
-        assert!(Route::About.visible_for_tool("grok"));
-        assert!(Route::Settings.visible_for_tool("grok"));
-        assert!(!Route::Relay.visible_for_tool("grok"));
-        assert!(!Route::OfficialAccounts.visible_for_tool("grok"));
+        assert!(!Route::AntigravityAccounts.visible_for_tool("gemini"));
+        assert!(Route::AgentCache.visible_for_tool("gemini"));
+        assert!(Route::About.visible_for_tool("gemini"));
+        assert!(Route::Settings.visible_for_tool("gemini"));
+        assert!(!Route::Relay.visible_for_tool("gemini"));
         assert!(Route::Relay.visible_for_tool("codex"));
     }
 
@@ -303,6 +351,7 @@ mod tests {
     fn route_titles_and_status_labels_translate_cleanly_in_english() {
         set_language(Language::En);
         assert_eq!(Route::Overview.title(), "Overview");
+        assert_eq!(Route::PluginCenter.title(), "Provider Plugin Center");
         assert_eq!(status_label("running"), "Running");
         assert_eq!(status_label("stopped"), "Not running");
         set_language(Language::Zh);
@@ -315,6 +364,12 @@ mod tests {
 
     #[test]
     fn manager_navigation_intent_maps_to_expected_route() {
+        let center = ManagerNavigationIntent {
+            page: "pluginCenter".to_string(),
+            section: None,
+        };
+        assert_eq!(destination_from_navigation_intent(&center), Route::PluginCenter);
+
         let market = ManagerNavigationIntent {
             page: "pluginMarket".to_string(),
             section: None,

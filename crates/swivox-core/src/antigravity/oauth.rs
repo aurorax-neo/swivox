@@ -784,6 +784,65 @@ pub fn resolve_oauth_clients() -> anyhow::Result<AntigravityOAuthClientPair> {
         return Ok(extracted);
     }
 
+    // 回退路径：当本机仅安装 `/Applications/Gemini.app`（未装 Antigravity.app）时，
+    // 从其内置 Go Agent 二进制 `Contents/Helpers/agy` 直接提取配对的官方 OAuth 客户端参数。
+    let mut gemini_agy_candidates = vec![PathBuf::from("/Applications/Gemini.app/Contents/Helpers/agy")];
+    if let Some(base) = directories::BaseDirs::new() {
+        gemini_agy_candidates.push(base.home_dir().join("Applications/Gemini.app/Contents/Helpers/agy"));
+    }
+    if let Ok(raw) = std::fs::read_to_string(crate::paths::default_gemini_plugin_accounts_path())
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(custom) = val.get("customAppPath").and_then(|x| x.as_str()).map(str::trim)
+        && !custom.is_empty()
+    {
+        gemini_agy_candidates.insert(0, PathBuf::from(custom).join("Contents/Helpers/agy"));
+    }
+    if let Some(agy_path) = gemini_agy_candidates.into_iter().find(|p| p.is_file()) {
+        let fp = file_fingerprint(&agy_path).unwrap_or_default();
+        if let Ok(guard) = oauth_clients_slot().lock()
+            && let Some(ref mem) = *guard
+            && mem.source_fingerprint == fp
+        {
+            return Ok(mem.clone());
+        }
+        if let Some(ref cached) = disk_cached
+            && !fp.is_empty()
+            && cached.source_fingerprint == fp
+            && !cached.personal_client_id.is_empty()
+            && !cached.personal_client_secret.is_empty()
+        {
+            if let Ok(mut guard) = oauth_clients_slot().lock() {
+                *guard = Some(cached.clone());
+            }
+            return Ok(cached.clone());
+        }
+        if let Ok(agy_bytes) = std::fs::read(&agy_path) {
+            let sec_prefix = *b"GOCSPX-";
+            let paired = pair_client_ids_and_secrets_in_binary(&agy_bytes, &sec_prefix, 28);
+            if let Some((first_cid, first_sec)) = paired.iter().next() {
+                let (second_cid, second_sec) = paired
+                    .iter()
+                    .nth(1)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .unwrap_or_else(|| (first_cid.clone(), first_sec.clone()));
+                let extracted = AntigravityOAuthClientPair {
+                    personal_client_id: first_cid.clone(),
+                    personal_client_secret: first_sec.clone(),
+                    gcp_client_id: second_cid,
+                    gcp_client_secret: second_sec,
+                    source_fingerprint: fp,
+                };
+                if let Ok(json_bytes) = serde_json::to_vec_pretty(&extracted) {
+                    let _ = crate::settings::atomic_write(&cache_path, &json_bytes);
+                }
+                if let Ok(mut guard) = oauth_clients_slot().lock() {
+                    *guard = Some(extracted.clone());
+                }
+                return Ok(extracted);
+            }
+        }
+    }
+
     if let Some(cached) = disk_cached
         && !cached.personal_client_id.is_empty()
         && !cached.personal_client_secret.is_empty()
@@ -791,7 +850,7 @@ pub fn resolve_oauth_clients() -> anyhow::Result<AntigravityOAuthClientPair> {
         return Ok(cached);
     }
 
-    bail!("未检测到本机安装的 Antigravity 客户端，请先安装 Antigravity 后重试，或配置环境变量 SWIVOX_AG_OAUTH_CLIENT_ID / SWIVOX_AG_OAUTH_CLIENT_SECRET。")
+    bail!("未检测到本机安装的 Antigravity 或 Gemini.app 客户端，请先安装对应客户端后重试，或配置环境变量 SWIVOX_AG_OAUTH_CLIENT_ID / SWIVOX_AG_OAUTH_CLIENT_SECRET。")
 }
 
 pub fn client_credentials_for(client_key: Option<&str>) -> anyhow::Result<(&'static str, String, String)> {

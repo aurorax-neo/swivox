@@ -134,8 +134,11 @@ fn log_event(event: &str, detail: serde_json::Value) {
     let _ = append_diagnostic_log(event, detail);
 }
 
-/// 当前配置是否开启自动接管。
+/// 当前配置是否开启自动接管（当 Codex 服务商插件未安装或处于关闭状态时自动停用）。
 pub fn is_enabled() -> bool {
+    if !swivox_core::plugin_registry::is_plugin_enabled("codex") {
+        return false;
+    }
     SettingsStore::default()
         .load()
         .map(|settings| settings.codex_app_auto_takeover)

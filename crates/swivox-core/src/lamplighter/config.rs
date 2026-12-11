@@ -5,13 +5,27 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LAMPLIGHTER_MCP_LISTEN: &str = "127.0.0.1:58318";
-pub const ISOLATED_CLIENT_IDS: [&str; 2] = ["codex", "antigravity"];
+pub const ISOLATED_CLIENT_IDS: [&str; 3] = ["codex", "antigravity", "gemini"];
 
-/// 将任意客户端标识归一化为 Swivox 已支持的两大物理隔离客户端域：`"codex"` | `"antigravity"`。
+/// 返回当前处于「已安装且开启」状态的隔离客户端 ID 列表。
+pub fn active_isolated_client_ids() -> Vec<&'static str> {
+    ISOLATED_CLIENT_IDS
+        .iter()
+        .copied()
+        .filter(|cid| crate::plugin_registry::is_plugin_enabled(cid))
+        .collect()
+}
+
+/// 将任意客户端标识归一化为 Swivox 已支持的物理隔离客户端域：`"codex"` | `"antigravity"` | `"gemini"`。
 pub fn normalize_client_id(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "antigravity" | "swivox_ag" | "antigravity_desktop" | "antigravity_ide" | "google"
-        | "gemini" => "antigravity",
+        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini",
+        "antigravity"
+        | "agy"
+        | "swivox_ag"
+        | "antigravity_desktop"
+        | "antigravity_ide"
+        | "google" => "antigravity",
         _ => "codex",
     }
 }
@@ -19,9 +33,11 @@ pub fn normalize_client_id(raw: &str) -> &'static str {
 /// 根据凭据来源与服务类型返回其归属的物理隔离客户端 ID。
 pub fn client_id_for_credential_source(source_kind: &str, provider: &str) -> &'static str {
     match source_kind.trim() {
+        "swivox_gemini" => "gemini",
         "swivox_ag" => "antigravity",
         "swivox_codex" => "codex",
         _ => match canonical_provider_id(provider) {
+            "gemini" => "gemini",
             "antigravity" => "antigravity",
             _ => "codex",
         },
@@ -31,6 +47,7 @@ pub fn client_id_for_credential_source(source_kind: &str, provider: &str) -> &'s
 /// 将 Lamplighter 客户端域映射为 `network_proxies` 的独立点火代理键。
 pub fn proxy_client_key_for_lamplighter_client(client_id: &str) -> &'static str {
     match normalize_client_id(client_id) {
+        "gemini" => "gemini_ignition",
         "antigravity" => "antigravity_ignition",
         _ => "codex_ignition",
     }
@@ -201,6 +218,16 @@ pub fn default_providers_map() -> BTreeMap<String, ProviderRuleConfig> {
             models: BTreeMap::new(),
         },
     );
+    m.insert(
+        "gemini".to_string(),
+        ProviderRuleConfig {
+            monitor: true,
+            ignite: false,
+            model: String::new(),
+            groups: vec!["Gemini".to_string()],
+            models: BTreeMap::new(),
+        },
+    );
     m
 }
 
@@ -262,20 +289,29 @@ fn sanitize_reminder_mode(raw: &str, fallback: &str) -> String {
 
 pub fn canonical_provider_id(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "antigravity" | "google" | "gemini" => "antigravity",
+        "gemini" | "swivox_gemini" | "gemini_app" | "gemini-app" => "gemini",
+        "antigravity" | "agy" | "swivox_ag" | "google" => "antigravity",
         _ => "codex",
     }
 }
 
+pub fn is_google_cloudcode_provider(provider_id: &str) -> bool {
+    matches!(canonical_provider_id(provider_id), "antigravity" | "gemini")
+}
+
 pub fn provider_display_title(provider_id: &str) -> &'static str {
     match canonical_provider_id(provider_id) {
+        "gemini" => "Gemini",
         "antigravity" => "Antigravity",
         _ => "GPT",
     }
 }
 
 pub fn provider_supports_ignition(provider_id: &str) -> bool {
-    matches!(canonical_provider_id(provider_id), "codex" | "antigravity")
+    matches!(
+        canonical_provider_id(provider_id),
+        "codex" | "antigravity" | "gemini"
+    )
 }
 
 impl LamplighterConfig {
@@ -369,7 +405,8 @@ impl LamplighterConfig {
             let trimmed = k.trim().to_ascii_lowercase();
             let cid = match trimmed.as_str() {
                 "codex" | "chatgpt" | "openai" | "gpt" => "codex",
-                "antigravity" | "google" | "gemini" => "antigravity",
+                "gemini" | "swivox_gemini" | "gemini_app" => "gemini",
+                "antigravity" | "google" => "antigravity",
                 _ => continue,
             };
             let mut rule = v;
@@ -411,9 +448,14 @@ impl LamplighterConfig {
         self.client_ignition.entry(cid).or_insert(fallback)
     }
 
-    /// 判断 Antigravity 指定额度组（如 `"Gemini"` 或 `"Claude / GPT"`）是否已开启自动点火。
-    pub fn is_antigravity_group_ignite_enabled(&self, group_display_name: &str) -> bool {
-        let rule = self.provider_rule("antigravity");
+    /// 判断 Google Cloud Code 多额度组客户端（`"antigravity"` / `"gemini"`）指定额度组是否已开启自动点火。
+    pub fn is_cloudcode_group_ignite_enabled(
+        &self,
+        provider_id: &str,
+        group_display_name: &str,
+    ) -> bool {
+        let cid = canonical_provider_id(provider_id);
+        let rule = self.provider_rule(cid);
         if !rule.ignite {
             return false;
         }
@@ -425,15 +467,20 @@ impl LamplighterConfig {
             .any(|g| g.eq_ignore_ascii_case(group_display_name.trim()))
     }
 
-    /// 独立开关 Antigravity 指定额度组（`"Gemini"` / `"Claude / GPT"`）的 5h 窗口自动点火。
-    pub fn set_antigravity_group_ignite(&mut self, group_display_name: &str, enabled: bool) {
+    pub fn set_cloudcode_group_ignite(
+        &mut self,
+        provider_id: &str,
+        group_display_name: &str,
+        enabled: bool,
+    ) {
         let target = group_display_name.trim();
         if target.is_empty() {
             return;
         }
+        let cid = canonical_provider_id(provider_id);
         let entry = self
             .providers
-            .entry("antigravity".to_string())
+            .entry(cid.to_string())
             .or_insert_with(|| ProviderRuleConfig {
                 monitor: true,
                 ignite: false,
@@ -454,6 +501,16 @@ impl LamplighterConfig {
             entry.groups.retain(|g| !g.eq_ignore_ascii_case(target));
         }
         entry.ignite = !entry.groups.is_empty();
+    }
+
+    /// 判断 Antigravity 指定额度组（如 `"Gemini"` 或 `"Claude / GPT"`）是否已开启自动点火。
+    pub fn is_antigravity_group_ignite_enabled(&self, group_display_name: &str) -> bool {
+        self.is_cloudcode_group_ignite_enabled("antigravity", group_display_name)
+    }
+
+    /// 独立开关 Antigravity 指定额度组（`"Gemini"` / `"Claude / GPT"`）的 5h 窗口自动点火。
+    pub fn set_antigravity_group_ignite(&mut self, group_display_name: &str, enabled: bool) {
+        self.set_cloudcode_group_ignite("antigravity", group_display_name, enabled);
     }
 }
 
@@ -493,7 +550,7 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
             "edu_pro" => ("Edu Pro".to_string(), 1.0),
             _ => (raw.to_string(), 1.0),
         },
-        "antigravity" => {
+        "antigravity" | "gemini" => {
             if lower.contains("ultra") || lower.contains("helium") {
                 ("Ultra".to_string(), 1.0)
             } else if lower.contains("pro") || lower.contains("premium") {
@@ -532,13 +589,17 @@ mod tests {
         assert_eq!(cfg.account_weights.get("good"), Some(&5.0));
         assert_eq!(
             cfg.providers.keys().cloned().collect::<Vec<_>>(),
-            vec!["antigravity".to_string(), "codex".to_string()]
+            vec![
+                "antigravity".to_string(),
+                "codex".to_string(),
+                "gemini".to_string()
+            ]
         );
     }
 
     #[test]
     fn maps_codex_and_antigravity_plan_weights() {
-        assert_eq!(ISOLATED_CLIENT_IDS, ["codex", "antigravity"]);
+        assert_eq!(ISOLATED_CLIENT_IDS, ["codex", "antigravity", "gemini"]);
         assert_eq!(
             plan_display_and_default_weight("codex", Some("pro")),
             ("Pro $200".to_string(), 10.0)

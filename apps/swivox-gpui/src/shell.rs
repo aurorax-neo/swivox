@@ -21,6 +21,10 @@ use crate::views;
 use crate::views::antigravity_accounts::AntigravityAccountsView;
 use crate::views::antigravity_enhance::AntigravityEnhanceView;
 use crate::views::enhance::EnhanceView;
+use crate::views::gemini_accounts::GeminiAccountsView;
+use crate::views::gemini_enhance::GeminiEnhanceView;
+use crate::views::gemini_mcp::GeminiMcpView;
+use crate::views::gemini_skills::GeminiSkillsView;
 use crate::views::lamplighter::LamplighterView;
 use crate::views::maintenance::MaintenanceView;
 use crate::views::mcp::McpView;
@@ -34,6 +38,7 @@ use crate::widgets::{AppBadge, AppButton};
 
 const CHATGPT_AGENT_SVG: &[u8] = include_bytes!("../assets/chatgpt.svg");
 const ANTIGRAVITY_AGENT_SVG: &[u8] = include_bytes!("../assets/antigravity.svg");
+const GEMINI_AGENT_SVG: &[u8] = include_bytes!("../assets/gemini.svg");
 
 pub struct ManagerShell {
     store: Entity<AppStore>,
@@ -41,6 +46,10 @@ pub struct ManagerShell {
     official_accounts_view: Entity<OfficialAccountsView>,
     antigravity_accounts_view: Entity<AntigravityAccountsView>,
     antigravity_enhance_view: Entity<AntigravityEnhanceView>,
+    gemini_accounts_view: Entity<GeminiAccountsView>,
+    gemini_enhance_view: Entity<GeminiEnhanceView>,
+    gemini_mcp_view: Entity<GeminiMcpView>,
+    gemini_skills_view: Entity<GeminiSkillsView>,
     lamplighter_view: Entity<LamplighterView>,
     relay_view: Entity<RelayView>,
     mcp_view: Entity<McpView>,
@@ -61,6 +70,12 @@ impl ManagerShell {
             cx.new(|cx| AntigravityAccountsView::new(store.clone(), window, cx));
         let antigravity_enhance_view =
             cx.new(|cx| AntigravityEnhanceView::new(store.clone(), window, cx));
+        let gemini_accounts_view =
+            cx.new(|cx| GeminiAccountsView::new(store.clone(), window, cx));
+        let gemini_enhance_view =
+            cx.new(|cx| GeminiEnhanceView::new(store.clone(), window, cx));
+        let gemini_mcp_view = cx.new(|cx| GeminiMcpView::new(store.clone(), window, cx));
+        let gemini_skills_view = cx.new(|cx| GeminiSkillsView::new(store.clone(), window, cx));
         let lamplighter_view = cx.new(|cx| LamplighterView::new(store.clone(), window, cx));
         let relay_view = cx.new(|cx| RelayView::new(store.clone(), window, cx));
         let mcp_view = cx.new(|cx| McpView::new(store.clone(), window, cx));
@@ -77,6 +92,10 @@ impl ManagerShell {
             official_accounts_view,
             antigravity_accounts_view,
             antigravity_enhance_view,
+            gemini_accounts_view,
+            gemini_enhance_view,
+            gemini_mcp_view,
+            gemini_skills_view,
             lamplighter_view,
             relay_view,
             mcp_view,
@@ -97,6 +116,12 @@ impl ManagerShell {
             cx.new(|cx| AntigravityAccountsView::new(store.clone(), window, cx));
         self.antigravity_enhance_view =
             cx.new(|cx| AntigravityEnhanceView::new(store.clone(), window, cx));
+        self.gemini_accounts_view =
+            cx.new(|cx| GeminiAccountsView::new(store.clone(), window, cx));
+        self.gemini_enhance_view =
+            cx.new(|cx| GeminiEnhanceView::new(store.clone(), window, cx));
+        self.gemini_mcp_view = cx.new(|cx| GeminiMcpView::new(store.clone(), window, cx));
+        self.gemini_skills_view = cx.new(|cx| GeminiSkillsView::new(store.clone(), window, cx));
         self.lamplighter_view = cx.new(|cx| LamplighterView::new(store.clone(), window, cx));
         self.relay_view = cx.new(|cx| RelayView::new(store.clone(), window, cx));
         self.mcp_view = cx.new(|cx| McpView::new(store.clone(), window, cx));
@@ -111,12 +136,33 @@ impl ManagerShell {
     fn render_application_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.store.read(cx);
         let active_tool = data.active_tool.clone();
+        let has_active_tool = !active_tool.is_empty();
         let codex_running = data.codex_app_running();
         let ag_running = data.antigravity_app_running();
+        let gemini_running = data.gemini_app_running();
         let current_route = data.route;
         let show_tool_selection = !current_route.is_global();
         let theme_mode = data.prefs.theme;
         let lang = data.prefs.language;
+
+        let store_plugin_center = self.store.clone();
+        let plugin_center_btn = AppButton::new("rail-plugin-center")
+            .ghost()
+            .rail_icon()
+            .selected(current_route == Route::PluginCenter)
+            .icon(Route::PluginCenter.icon())
+            .tooltip(Route::PluginCenter.title())
+            .on_click(move |_, _, cx| {
+                store_plugin_center.update(cx, |s, cx| {
+                    if s.route == Route::PluginCenter && !s.active_tool.is_empty() {
+                        let back = s.last_workspace_route;
+                        s.navigate(back, cx);
+                    } else {
+                        s.navigate(Route::PluginCenter, cx);
+                    }
+                });
+            })
+            .into_any_element();
 
         let tool_buttons: Vec<AnyElement> = data
             .tool_entries
@@ -125,7 +171,8 @@ impl ManagerShell {
                 let id = tool.id.clone();
                 let selected = show_tool_selection && tool.id == active_tool;
                 let running = (tool.id == "codex" && codex_running)
-                    || (tool.id == "antigravity" && ag_running);
+                    || (tool.id == "antigravity" && ag_running)
+                    || (tool.id == "gemini" && gemini_running);
                 let tip = tool_tooltip(
                     &tool.name,
                     &tool.home_dir,
@@ -140,6 +187,8 @@ impl ManagerShell {
                     Icon::default().data(CHATGPT_AGENT_SVG)
                 } else if tool.id == "antigravity" {
                     Icon::default().data(ANTIGRAVITY_AGENT_SVG)
+                } else if tool.id == "gemini" {
+                    Icon::default().data(GEMINI_AGENT_SVG)
                 } else {
                     Icon::new(IconName::Bot)
                 };
@@ -174,31 +223,55 @@ impl ManagerShell {
             })
             .collect();
 
-        let global_nav_buttons: Vec<AnyElement> = GLOBAL_NAVIGATION_ROUTES
-            .iter()
-            .copied()
-            .map(|route_id| {
-                let selected = current_route == route_id;
-                let store = self.store.clone();
-                AppButton::new(SharedString::from(format!("rail-global-{route_id:?}")))
+        let has_tools = !tool_buttons.is_empty();
+
+        let mut global_nav_buttons: Vec<AnyElement> = Vec::new();
+        if !has_active_tool {
+            let st_lamp = self.store.clone();
+            global_nav_buttons.push(
+                AppButton::new("rail-global-lamplighter-empty")
                     .ghost()
                     .rail_icon()
-                    .selected(selected)
-                    .icon(route_id.icon())
-                    .tooltip(route_id.title())
+                    .selected(current_route == Route::Lamplighter)
+                    .icon(Route::Lamplighter.icon())
+                    .tooltip(Route::Lamplighter.title())
                     .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            if s.route == route_id {
-                                let back = s.last_workspace_route;
-                                s.navigate(back, cx);
+                        st_lamp.update(cx, |s, cx| {
+                            if s.route == Route::Lamplighter {
+                                s.navigate(Route::PluginCenter, cx);
                             } else {
-                                s.navigate(route_id, cx);
+                                s.navigate(Route::Lamplighter, cx);
                             }
                         });
                     })
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
+        global_nav_buttons.extend(GLOBAL_NAVIGATION_ROUTES.iter().copied().map(|route_id| {
+            let selected = current_route == route_id;
+            let store = self.store.clone();
+            AppButton::new(SharedString::from(format!("rail-global-{route_id:?}")))
+                .ghost()
+                .rail_icon()
+                .selected(selected)
+                .icon(route_id.icon())
+                .tooltip(route_id.title())
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| {
+                        if s.route == route_id {
+                            if s.active_tool.is_empty() {
+                                s.navigate(Route::PluginCenter, cx);
+                            } else {
+                                let back = s.last_workspace_route;
+                                s.navigate(back, cx);
+                            }
+                        } else {
+                            s.navigate(route_id, cx);
+                        }
+                    });
+                })
+                .into_any_element()
+        }));
 
         let language_label = if lang == Language::En {
             t("切换到中文")
@@ -230,7 +303,23 @@ impl ManagerShell {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .child(div().v_flex().items_center().gap_2().children(tool_buttons))
+            .child(
+                div()
+                    .v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(plugin_center_btn)
+                    .when(has_tools, |col| {
+                        col.child(
+                            div()
+                                .w(px(28.))
+                                .h(px(1.))
+                                .my_0p5()
+                                .bg(cx.theme().sidebar_border),
+                        )
+                    })
+                    .children(tool_buttons),
+            )
             .child(
                 div()
                     .v_flex()
@@ -394,10 +483,13 @@ impl ManagerShell {
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.store.read(cx);
         let route = data.route;
+        let has_active_tool = !data.active_tool.is_empty();
         let show_codex_controls =
             data.active_tool == "codex" && !route.is_global() && route != Route::Lamplighter;
         let show_ag_controls =
             data.active_tool == "antigravity" && !route.is_global() && route != Route::Lamplighter;
+        let show_gemini_controls =
+            data.active_tool == "gemini" && !route.is_global() && route != Route::Lamplighter;
         let codex_status = data
             .overview
             .as_ref()
@@ -415,6 +507,15 @@ impl ManagerShell {
             .is_some_and(|s| s.ide_install.running);
         let ag_pending = data.ag_launch_pending;
         let ag_conflict = data.ag_launch_conflict;
+        let gemini_running = data
+            .gemini_snapshot
+            .as_ref()
+            .is_some_and(|s| s.installation.running);
+        let gemini_code_mode_running = data
+            .gemini_snapshot
+            .as_ref()
+            .is_some_and(|s| s.installation.code_mode_agy_running);
+        let gemini_pending = data.gemini_launch_pending;
 
         let store_stop = self.store.clone();
         let store_launch = self.store.clone();
@@ -423,6 +524,8 @@ impl ManagerShell {
         let store_ag_ide_stop = self.store.clone();
         let store_ag_ide_launch = self.store.clone();
         let store_ag_clean = self.store.clone();
+        let store_gem_stop = self.store.clone();
+        let store_gem_launch = self.store.clone();
         let store_back_ws = self.store.clone();
 
         div()
@@ -457,7 +560,7 @@ impl ManagerShell {
                             .child(route.subtitle()),
                     ),
             )
-            .when(route.is_global(), |bar| {
+            .when(route.is_global() && has_active_tool, |bar| {
                 bar.child(
                     AppButton::new("topbar-back-workspace")
                         .outline()
@@ -679,6 +782,69 @@ impl ManagerShell {
                                             );
                                         } else {
                                             s.launch_antigravity_by_target("ide", false, cx);
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .when(show_gemini_controls, |bar| {
+                let gem_status_str = if gemini_running { "running" } else { "stopped" };
+                let gem_badge = if gemini_running {
+                    AppBadge::good(format!("Gemini {}", status_label(gem_status_str)))
+                } else {
+                    AppBadge::warn(format!("Gemini {}", status_label(gem_status_str)))
+                };
+
+                bar.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .child(gem_badge)
+                        .when(gemini_code_mode_running, |row| {
+                            row.child(AppBadge::info("Code Mode (agy)"))
+                        })
+                        .when(gemini_running || gemini_code_mode_running, |row| {
+                            row.child(
+                                AppButton::new("topbar-stop-gemini")
+                                    .outline()
+                                    .small()
+                                    .disabled(gemini_pending)
+                                    .icon(IconName::PowerOff)
+                                    .label(t("停止 Gemini"))
+                                    .on_click(move |_, _, cx| {
+                                        store_gem_stop.update(cx, |s, cx| {
+                                            s.request_action_confirm(
+                                                PendingActionConfirm::StopGemini,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            AppButton::new("topbar-launch-gemini")
+                                .primary()
+                                .small()
+                                .disabled(gemini_pending)
+                                .icon(IconName::Rocket)
+                                .label(if gemini_running {
+                                    t("重启 Gemini")
+                                } else {
+                                    t("启动 Gemini")
+                                })
+                                .on_click(move |_, _, cx| {
+                                    store_gem_launch.update(cx, |s, cx| {
+                                        if gemini_running {
+                                            s.request_action_confirm(
+                                                PendingActionConfirm::RestartGemini,
+                                                cx,
+                                            );
+                                        } else {
+                                            s.launch_gemini_app_now(false, cx);
                                         }
                                     });
                                 }),
@@ -1348,6 +1514,114 @@ impl ManagerShell {
             ));
         }
 
+        // 9.5 服务商插件卸载确认弹窗（支持可选清理 ~/.swivox 本地插件数据）
+        if let Some((_, plugin_name)) = data.plugin_uninstall_confirm.clone() {
+            let purge_checked = data.plugin_uninstall_purge_data;
+            let st_dismiss = self.store.clone();
+            let st_cancel = self.store.clone();
+            let st_exec = self.store.clone();
+            let st_chk = self.store.clone();
+            let st_row = self.store.clone();
+
+            let content = div()
+                .v_flex()
+                .w_full()
+                .gap_3p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(px(20.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tf(
+                            "确定从 Swivox 壳子卸载服务商插件「{0}」吗？卸载后该插件将从左侧栏移除，后台轮询与点灯人自动点火也会立即停止。",
+                            &[&plugin_name],
+                        )),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary.opacity(if purge_checked { 0.35 } else { 0.18 }))
+                        .border_1()
+                        .border_color(if purge_checked {
+                            cx.theme().danger.opacity(0.5)
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(
+                            Checkbox::new("plugin-uninstall-purge-chk")
+                                .checked(purge_checked)
+                                .on_change(move |_, _, cx| {
+                                    st_chk.update(cx, |s, cx| {
+                                        s.plugin_uninstall_purge_data =
+                                            !s.plugin_uninstall_purge_data;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("plugin-uninstall-purge-row")
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .text_xs()
+                                .line_height(px(18.))
+                                .text_color(cx.theme().foreground)
+                                .on_click(move |_, _, cx| {
+                                    st_row.update(cx, |s, cx| {
+                                        s.plugin_uninstall_purge_data =
+                                            !s.plugin_uninstall_purge_data;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(
+                                    "同时彻底清理该插件在 ~/.swivox 下的本地账号与状态数据（不会触碰官方客户端自身目录）",
+                                )),
+                        ),
+                )
+                .into_any_element();
+
+            return Some(views::modal_content_overlay(
+                cx,
+                "modal-uninstall-provider-plugin",
+                t("确认卸载服务商插件？"),
+                None,
+                px(540.),
+                move |_, cx| {
+                    st_dismiss.update(cx, |s, cx| s.dismiss_all_confirm_modals(cx));
+                },
+                content,
+                vec![
+                    AppButton::new("plugin-uninstall-cancel")
+                        .outline()
+                        .small()
+                        .label(t("取消"))
+                        .on_click(move |_, _, cx| {
+                            st_cancel.update(cx, |s, cx| {
+                                s.plugin_uninstall_confirm = None;
+                                s.plugin_uninstall_purge_data = false;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    AppButton::new("plugin-uninstall-confirm")
+                        .danger()
+                        .small()
+                        .icon(IconName::Trash)
+                        .label(t("确认卸载"))
+                        .on_click(move |_, _, cx| {
+                            st_exec.update(cx, |s, cx| s.confirm_uninstall_provider_plugin(cx));
+                        })
+                        .into_any_element(),
+                ],
+            ));
+        }
+
         // 10. 通用高影响操作二次确认弹窗（进程停止/重启/接管、配置删除/卸载/清空、指纹与索引重写、手动点火）
         if let Some(action) = data.pending_action_confirm.clone() {
             let st_dismiss = self.store.clone();
@@ -1615,6 +1889,77 @@ impl ManagerShell {
                     false,
                     t("确认重新授权"),
                     IconName::KeyRound,
+                ),
+                PendingActionConfirm::StopGemini => (
+                    t("确认停止 Gemini.app？"),
+                    t("将关闭当前正在运行的 /Applications/Gemini.app 客户端及其 Code Mode (Helpers/agy) 子进程。"),
+                    true,
+                    t("确认停止"),
+                    IconName::PowerOff,
+                ),
+                PendingActionConfirm::RestartGemini => (
+                    t("确认重启 Gemini.app？"),
+                    t("将关闭并按当前免 TUN 隔离代理配置重新拉起 /Applications/Gemini.app。"),
+                    false,
+                    t("确认重启"),
+                    IconName::Rocket,
+                ),
+                PendingActionConfirm::ReauthGeminiAccount { email, .. } => (
+                    t("确认重新授权 Gemini 账号？"),
+                    tf(
+                        "将打开浏览器为 Gemini 账号「{0}」发起 Google OAuth PKCE 重新授权并更新本地令牌与配额（原备注与专属代理保持不变）。",
+                        &[email],
+                    ),
+                    false,
+                    t("确认重新授权"),
+                    IconName::KeyRound,
+                ),
+                PendingActionConfirm::DeleteGeminiMcpEntry { id } => (
+                    t("删除 MCP 服务器"),
+                    tf(
+                        "确定从 ~/.gemini/config/mcp_config.json 移除 MCP 服务器「{0}」吗？",
+                        &[id],
+                    ),
+                    true,
+                    t("确认删除"),
+                    IconName::Trash,
+                ),
+                PendingActionConfirm::UninstallGeminiSkill { name, .. } => (
+                    t("确认卸载 Skill？"),
+                    tf(
+                        "确定从 ~/.gemini/config/skills 卸载技能「{0}」吗？卸载前将自动归档至本地备份区。",
+                        &[name],
+                    ),
+                    true,
+                    t("确认卸载"),
+                    IconName::Trash,
+                ),
+                PendingActionConfirm::DeleteGeminiSkillRepo { key } => (
+                    t("删除 Skill 仓库源"),
+                    tf("确定从 Gemini 技能源列表移除仓库「{0}」吗？", &[key]),
+                    true,
+                    t("确认删除"),
+                    IconName::Trash,
+                ),
+                PendingActionConfirm::RestoreGeminiSkillBackup { label, .. } => (
+                    t("确认从备份恢复 Skill？"),
+                    tf(
+                        "将使用备份「{0}」还原 ~/.gemini/config/skills 目录下的同名技能；若当前存在同名技能将被覆盖。",
+                        &[label],
+                    ),
+                    false,
+                    t("确认恢复"),
+                    IconName::RotateCcw,
+                ),
+                PendingActionConfirm::DeleteGeminiSkillBackup { label, .. } => (
+                    t("彻底删除 Skill 备份"),
+                    tf(
+                        "确定永久删除 Gemini 技能备份「{0}」吗？删除后将无法再恢复该历史归档。",
+                        &[label],
+                    ),
+                    true,
+                    t("彻底删除"),
+                    IconName::Trash,
                 ),
             };
 
@@ -2438,6 +2783,9 @@ impl ManagerShell {
     fn render_active_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let route = self.store.read(cx).route;
         match route {
+            Route::PluginCenter => {
+                views::plugin_center::render_plugin_center(&self.store, cx).into_any_element()
+            }
             Route::Overview => views::overview::render_overview(&self.store, cx).into_any_element(),
             Route::OfficialAccounts => self.official_accounts_view.clone().into_any_element(),
             Route::AntigravityAccounts => {
@@ -2446,6 +2794,10 @@ impl ManagerShell {
             Route::AntigravityEnhance => {
                 self.antigravity_enhance_view.clone().into_any_element()
             }
+            Route::GeminiAccounts => self.gemini_accounts_view.clone().into_any_element(),
+            Route::GeminiEnhance => self.gemini_enhance_view.clone().into_any_element(),
+            Route::GeminiMcp => self.gemini_mcp_view.clone().into_any_element(),
+            Route::GeminiSkills => self.gemini_skills_view.clone().into_any_element(),
             Route::Lamplighter => self.lamplighter_view.clone().into_any_element(),
             Route::Relay => self.relay_view.clone().into_any_element(),
             Route::MultiLaunch => {
@@ -2480,6 +2832,7 @@ impl Render for ManagerShell {
             self.rebuild_localized_views(window, cx);
         }
         let is_global_route = self.store.read(cx).route.is_global();
+        let has_active_tool = !self.store.read(cx).active_tool.is_empty();
         let floating_toast = self.render_floating_toast(cx);
         let confirm_modal = self.render_confirm_modal_overlay(cx);
         let canvas_bg = if cx.theme().is_dark() {
@@ -2495,7 +2848,9 @@ impl Render for ManagerShell {
             .bg(canvas_bg)
             .text_color(cx.theme().foreground)
             .child(self.render_application_rail(cx))
-            .when(!is_global_route, |root| root.child(self.render_sidebar(cx)))
+            .when(!is_global_route && has_active_tool, |root| {
+                root.child(self.render_sidebar(cx))
+            })
             .child(
                 div()
                     .relative()

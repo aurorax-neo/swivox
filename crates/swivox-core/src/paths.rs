@@ -18,6 +18,7 @@ const ANTIGRAVITY_STATE_FILE: &str = "antigravity-accounts.json";
 const ANTIGRAVITY_DEVICE_BASELINE_FILE: &str = "antigravity-device-original.json";
 const ANTIGRAVITY_OAUTH_CLIENTS_CACHE_FILE: &str = "antigravity-oauth-clients.json";
 const LAMPLIGHTER_DIR: &str = "lamplighter";
+const PLUGINS_DIR: &str = "plugins";
 const USER_SCRIPTS_DIR: &str = "user_scripts";
 const USER_SCRIPTS_CONFIG_FILE: &str = "user_scripts.json";
 
@@ -144,6 +145,41 @@ pub fn default_lamplighter_client_dir(client_id: &str) -> PathBuf {
         .collect();
     let folder = if safe.is_empty() { "codex" } else { safe.as_str() };
     default_lamplighter_dir().join("clients").join(folder)
+}
+
+/// 服务商插件状态与隔离工作区根目录（`~/.swivox/plugins`）。
+pub fn default_plugins_dir() -> PathBuf {
+    default_app_state_dir().join(PLUGINS_DIR)
+}
+
+/// 服务商插件生命周期注册表路径（`~/.swivox/plugins/registry.json`）。
+pub fn default_plugin_registry_path() -> PathBuf {
+    default_plugins_dir().join("registry.json")
+}
+
+/// 指定服务商插件的独立工作区目录（`~/.swivox/plugins/<plugin_id>`）。
+pub fn default_plugin_workspace_dir(plugin_id: &str) -> PathBuf {
+    let safe: String = plugin_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let folder = if safe.is_empty() { "unknown" } else { safe.as_str() };
+    default_plugins_dir().join(folder)
+}
+
+/// Gemini 服务商插件账号与设置持久化路径（`~/.swivox/plugins/gemini/accounts.json`）。
+pub fn default_gemini_plugin_accounts_path() -> PathBuf {
+    default_plugin_workspace_dir("gemini").join("accounts.json")
+}
+
+/// 用户本机 `~/.gemini` 目录（供 `/Applications/Gemini.app` 内置 `Helpers/agy` Code Mode 共享凭据、MCP 与 Skills）。
+pub fn default_user_dot_gemini_dir() -> PathBuf {
+    if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+        return home.join(".gemini");
+    }
+    PathBuf::from(".gemini")
 }
 
 fn settings_path_for_tests() -> Option<PathBuf> {

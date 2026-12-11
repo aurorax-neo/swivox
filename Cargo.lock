@@ -7648,6 +7648,10 @@ dependencies = [
  "swivox-core",
  "swivox-data",
  "swivox-launcher",
+ "swivox-plugin-antigravity",
+ "swivox-plugin-api",
+ "swivox-plugin-codex",
+ "swivox-plugin-gemini",
  "tempfile",
  "tokio",
  "toml_edit 0.22.27",
@@ -7672,6 +7676,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sherpa-onnx",
+ "swivox-plugin-api",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -7725,6 +7730,8 @@ dependencies = [
  "swivox-core",
  "swivox-data",
  "swivox-launcher",
+ "swivox-plugin-api",
+ "swivox-plugin-gemini",
  "tempfile",
  "tokio",
  "tray-icon",
@@ -7743,6 +7750,61 @@ dependencies = [
  "swivox-data",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "swivox-plugin-antigravity"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "swivox-core",
+ "swivox-plugin-api",
+ "tokio",
+]
+
+[[package]]
+name = "swivox-plugin-api"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "swivox-plugin-codex"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "swivox-core",
+ "swivox-plugin-api",
+ "tokio",
+]
+
+[[package]]
+name = "swivox-plugin-gemini"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "directories",
+ "serde",
+ "serde_json",
+ "swivox-core",
+ "swivox-plugin-api",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

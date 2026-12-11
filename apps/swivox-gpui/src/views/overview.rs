@@ -3,6 +3,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::*;
 use swivox_backend::commands::OverviewPayload;
+use swivox_backend::gemini_commands::GeminiSnapshot;
 use swivox_backend::i18n::{t, tf};
 use swivox_backend::runtime_health::ServiceState;
 use swivox_core::antigravity::AntigravitySnapshot;
@@ -234,6 +235,101 @@ fn build_antigravity_health_items(snap: Option<&AntigravitySnapshot>) -> Vec<Hea
     vec![desktop_card, ide_card, account_proxy_card, fingerprint_card]
 }
 
+fn build_gemini_health_items(snap: Option<&GeminiSnapshot>) -> Vec<HealthCardData> {
+    let app_card = match snap {
+        Some(s) if s.installation.found => HealthCardData {
+            title: "Google Gemini.app".to_string(),
+            status: if s.installation.running {
+                "running".to_string()
+            } else {
+                "found".to_string()
+            },
+            ok: true,
+            detail: format!(
+                "{}{}",
+                s.installation.bundle_path.clone().unwrap_or_default(),
+                s.installation
+                    .version
+                    .as_ref()
+                    .map(|v| format!(" · v{v}"))
+                    .unwrap_or_default()
+            ),
+        },
+        _ => HealthCardData {
+            title: "Google Gemini.app".to_string(),
+            status: "missing".to_string(),
+            ok: false,
+            detail: t("未检测到 /Applications/Gemini.app 安装路径"),
+        },
+    };
+
+    let code_mode_card = match snap {
+        Some(s) if s.installation.agy_helper_path.is_some() => HealthCardData {
+            title: "Code Mode (Helpers/agy)".to_string(),
+            status: if s.installation.code_mode_agy_running {
+                "running".to_string()
+            } else {
+                "ready".to_string()
+            },
+            ok: true,
+            detail: format!(
+                "{} · {} MCP Helpers",
+                s.dot_gemini_dir,
+                s.installation.bundled_mcp_helpers.len()
+            ),
+        },
+        _ => HealthCardData {
+            title: "Code Mode (Helpers/agy)".to_string(),
+            status: "not_checked".to_string(),
+            ok: false,
+            detail: t("等待探测 Gemini.app/Contents/Helpers/agy"),
+        },
+    };
+
+    let account_proxy_card = match snap {
+        Some(s) => {
+            let has_account = !s.state.accounts.is_empty();
+            let active_email = s
+                .state
+                .active_account_id
+                .as_deref()
+                .and_then(|id| s.state.accounts.iter().find(|a| a.id == id))
+                .or_else(|| s.state.accounts.first())
+                .map(|a| a.email.clone())
+                .unwrap_or_else(|| t("尚未添加 Google 账号"));
+            let px = s
+                .effective_launch_proxy
+                .clone()
+                .unwrap_or_else(|| t("系统直连"));
+            HealthCardData {
+                title: t("账号与免 TUN 隔离代理"),
+                status: if has_account {
+                    "ready".to_string()
+                } else {
+                    "not_checked".to_string()
+                },
+                ok: has_account,
+                detail: format!("{active_email} · {px}"),
+            }
+        }
+        None => HealthCardData {
+            title: t("账号与免 TUN 隔离代理"),
+            status: "not_checked".to_string(),
+            ok: false,
+            detail: t("等待状态检查"),
+        },
+    };
+
+    let mcp_skills_card = HealthCardData {
+        title: "MCP & Skills (~/.gemini/config)".to_string(),
+        status: "ready".to_string(),
+        ok: true,
+        detail: t("支持 ~/.gemini/config/mcp_config.json（5 个官方内置预设）与 skills 软链管理"),
+    };
+
+    vec![app_card, code_mode_card, account_proxy_card, mcp_skills_card]
+}
+
 fn render_2x2_health_panel(
     cx: &App,
     cards: Vec<HealthCardData>,
@@ -311,16 +407,23 @@ fn render_2x2_health_panel(
     )
 }
 
-pub fn render_overview(store: &Entity<AppStore>, cx: &App) -> impl IntoElement {
+pub fn render_overview(store: &Entity<AppStore>, cx: &App) -> AnyElement {
     let data = store.read(cx);
     let active_tool = data.active_tool.clone();
 
+    if active_tool.is_empty() {
+        return crate::views::plugin_center::render_plugin_center(store, cx).into_any_element();
+    }
+
     if active_tool == "codex" {
         let cards = build_codex_health_items(data.overview.as_ref());
-        render_2x2_health_panel(cx, cards, store.clone())
+        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
     } else if active_tool == "antigravity" {
         let cards = build_antigravity_health_items(data.ag_snapshot.as_ref());
-        render_2x2_health_panel(cx, cards, store.clone())
+        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
+    } else if active_tool == "gemini" {
+        let cards = build_gemini_health_items(data.gemini_snapshot.as_ref());
+        render_2x2_health_panel(cx, cards, store.clone()).into_any_element()
     } else {
         let tool = data
             .tool_entries
@@ -385,5 +488,6 @@ pub fn render_overview(store: &Entity<AppStore>, cx: &App) -> impl IntoElement {
                         .child(health_item_row(cx, true, t("配置目录"), home_dir, "ok")),
                 ),
         )
+        .into_any_element()
     }
 }

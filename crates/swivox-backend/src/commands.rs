@@ -522,13 +522,17 @@ pub struct ToolsPayload {
 /// 注意：这里只读，不写盘。切换「当前聚焦的工具」由 save_settings 负责，
 /// 因为那只是 UI 状态，不该触发任何配置文件写入。
 pub fn list_tools() -> CommandResult<ToolsPayload> {
+    crate::ensure_builtin_plugins_registered();
     let settings = SettingsStore::default().load().unwrap_or_default();
     let ag_state = swivox_core::antigravity::load_antigravity_state();
-    let tools = swivox_core::tools::tool_specs()
+    let gemini_state = swivox_plugin_gemini::accounts::load_gemini_state();
+
+    let mut tools: Vec<ToolEntry> = swivox_core::tools::tool_specs()
         .into_iter()
+        .filter(|spec| swivox_core::plugin_registry::is_plugin_enabled(spec.id.as_str()))
         .map(|spec| {
-            let (active_relay_name, relay_count) =
-                if spec.id == swivox_core::tools::ToolId::Antigravity {
+            let (active_relay_name, relay_count) = match spec.id {
+                swivox_core::tools::ToolId::Antigravity => {
                     let active_email = ag_state
                         .active_account_id
                         .as_deref()
@@ -536,7 +540,17 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
                         .or_else(|| ag_state.accounts.first())
                         .map(|a| a.email.clone());
                     (active_email, ag_state.accounts.len())
-                } else {
+                }
+                swivox_core::tools::ToolId::Gemini => {
+                    let active_email = gemini_state
+                        .active_account_id
+                        .as_deref()
+                        .and_then(|aid| gemini_state.accounts.iter().find(|a| a.id == aid))
+                        .or_else(|| gemini_state.accounts.first())
+                        .map(|a| a.email.clone());
+                    (active_email, gemini_state.accounts.len())
+                }
+                swivox_core::tools::ToolId::Codex | swivox_core::tools::ToolId::Unknown(_) => {
                     let config = settings.tool_config(&spec.id);
                     let active_name = config
                         .relay_profiles
@@ -544,22 +558,33 @@ pub fn list_tools() -> CommandResult<ToolsPayload> {
                         .find(|profile| profile.id == config.active_relay_id)
                         .map(|profile| profile.name.clone());
                     (active_name, config.relay_profiles.len())
-                };
+                }
+            };
             ToolEntry {
                 id: spec.id.as_str().to_string(),
                 name: spec.name,
                 home_dir: spec.home_dir,
                 switchable: spec.switchable,
-                active: settings.active_tool == spec.id,
+                active: false,
                 active_relay_name,
                 relay_count,
             }
         })
         .collect();
 
+    let preferred_id = settings.active_tool.as_str();
+    let effective_active_tool = if tools.iter().any(|t| t.id == preferred_id) {
+        preferred_id.to_string()
+    } else {
+        tools.first().map(|t| t.id.clone()).unwrap_or_default()
+    };
+    for entry in &mut tools {
+        entry.active = entry.id == effective_active_tool;
+    }
+
     let payload = ToolsPayload {
         tools,
-        active_tool: settings.active_tool.as_str().to_string(),
+        active_tool: effective_active_tool,
     };
     ok("工具列表已加载。", payload)
 }

@@ -108,7 +108,32 @@ pub fn scan_default() -> Result<CachePlan> {
         .home_dir()
         .canonicalize()?;
     let codex = crate::codex_home::default_codex_home_dir();
-    scan(&home, discover_roots(&home, &codex)?, SystemTime::now())
+    let mut roots = discover_roots(&home, &codex)?;
+    if crate::plugin_registry::has_persisted_plugin_registry()
+        && !crate::plugin_registry::is_plugin_installed("codex")
+    {
+        roots.retain(|r| r.app != "Codex");
+    }
+    #[cfg(target_os = "macos")]
+    if crate::plugin_registry::is_plugin_installed("gemini") {
+        roots.push(CacheRoot {
+            app: "Gemini".into(),
+            kind: "cache",
+            path: home.join("Library/Caches/com.google.GeminiMacOS"),
+            cleanable: true,
+        });
+    }
+    for spec in crate::plugin_registry::collect_installed_external_cache_roots() {
+        if !roots.iter().any(|r| r.path == spec.path) {
+            roots.push(CacheRoot {
+                app: spec.title,
+                kind: "cache",
+                path: spec.path,
+                cleanable: spec.cleanable,
+            });
+        }
+    }
+    scan(&home, roots, SystemTime::now())
 }
 
 fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {

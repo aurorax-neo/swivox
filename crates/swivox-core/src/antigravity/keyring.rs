@@ -144,6 +144,116 @@ fn write_secure_file(path: &std::path::Path, contents: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// 写入 `~/.gemini/` 文件级凭据（`jetski-standalone-oauth-token`、`oauth_creds.json`、`google_accounts.json`）的入参。
+#[derive(Debug, Clone)]
+pub struct DotGeminiCredentialWriteInput<'a> {
+    pub email: &'a str,
+    pub access_token: &'a str,
+    pub refresh_token: &'a str,
+    pub expiry_unix_secs: i64,
+    pub id_token: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+}
+
+/// 仅从指定 `.gemini` 目录读取文件级 OAuth 凭据（不触碰操作系统钥匙串，供 Gemini 插件与测试复用）。
+pub fn read_dot_gemini_credential_files_in(dir: &std::path::Path) -> Option<DiscoveredLocalToken> {
+    let standalone = dir.join("jetski-standalone-oauth-token");
+    if let Ok(raw) = std::fs::read_to_string(&standalone)
+        && let Some(found) = parse_keyring_payload_json(&raw, "jetski-standalone-oauth-token")
+    {
+        return Some(found);
+    }
+    let oauth_creds = dir.join("oauth_creds.json");
+    if let Ok(raw) = std::fs::read_to_string(&oauth_creds)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(rt) = val
+            .get("refresh_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        let active_email = std::fs::read_to_string(dir.join("google_accounts.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("active")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+            });
+        return Some(DiscoveredLocalToken {
+            email: active_email,
+            access_token: val
+                .get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            refresh_token: rt.to_string(),
+            id_token: val
+                .get("id_token")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            project_id: None,
+            is_gcp_tos: false,
+            source: "~/.gemini/oauth_creds.json".to_string(),
+        });
+    }
+    None
+}
+
+/// 仅从本机 `~/.gemini` 读取文件级 OAuth 凭据（不读取系统钥匙串）。
+pub fn read_dot_gemini_credential_files() -> Option<DiscoveredLocalToken> {
+    let dir = gemini_dir()?;
+    read_dot_gemini_credential_files_in(&dir)
+}
+
+/// 仅将账号凭据同步写入指定 `.gemini` 目录下的文件（`0600` 原子写盘，不修改 Antigravity 的系统钥匙串项）。
+pub fn write_dot_gemini_credential_files_in(
+    dir: &std::path::Path,
+    input: &DotGeminiCredentialWriteInput<'_>,
+) -> anyhow::Result<()> {
+    let payload_json = build_keyring_payload_json(
+        input.email,
+        input.access_token,
+        input.refresh_token,
+        input.expiry_unix_secs,
+        input.project_id,
+    )?;
+    let pretty_payload = serde_json::to_string_pretty(
+        &serde_json::from_str::<serde_json::Value>(&payload_json).unwrap_or_default(),
+    )
+    .unwrap_or(payload_json);
+    write_secure_file(&dir.join("jetski-standalone-oauth-token"), &pretty_payload)?;
+
+    let oauth_creds = json!({
+        "access_token": input.access_token,
+        "refresh_token": input.refresh_token,
+        "token_type": "Bearer",
+        "expiry_date": input.expiry_unix_secs.saturating_mul(1000),
+        "id_token": input.id_token.unwrap_or_default(),
+        "scope": "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile"
+    });
+    write_secure_file(
+        &dir.join("oauth_creds.json"),
+        &serde_json::to_string_pretty(&oauth_creds)?,
+    )?;
+
+    let accounts_json = json!({
+        "active": input.email,
+        "old": []
+    });
+    write_secure_file(
+        &dir.join("google_accounts.json"),
+        &serde_json::to_string_pretty(&accounts_json)?,
+    )?;
+    Ok(())
+}
+
+/// 仅将账号凭据同步写入本机 `~/.gemini/`（供 `Gemini.app` 内置 Code Mode `Helpers/agy` 共享，不触碰系统钥匙串）。
+pub fn write_dot_gemini_credential_files(
+    input: &DotGeminiCredentialWriteInput<'_>,
+) -> anyhow::Result<()> {
+    let dir = gemini_dir().ok_or_else(|| anyhow::anyhow!("无法定位本机 ~/.gemini 目录"))?;
+    write_dot_gemini_credential_files_in(&dir, input)
+}
+
 /// 读取系统钥匙串及 `~/.gemini/jetski-standalone-oauth-token` 中的当前桌面版登录凭据。
 pub fn read_system_keyring_or_fallback_token() -> Option<DiscoveredLocalToken> {
     #[cfg(target_os = "macos")]
@@ -189,45 +299,10 @@ pub fn read_system_keyring_or_fallback_token() -> Option<DiscoveredLocalToken> {
     }
 
     // 文件级回退：`~/.gemini/jetski-standalone-oauth-token` 与 `~/.gemini/oauth_creds.json`
-    if let Some(dir) = gemini_dir() {
-        let standalone = dir.join("jetski-standalone-oauth-token");
-        if let Ok(raw) = std::fs::read_to_string(&standalone)
-            && let Some(found) = parse_keyring_payload_json(&raw, "jetski-standalone-oauth-token")
-        {
-            return Some(found);
-        }
-        let oauth_creds = dir.join("oauth_creds.json");
-        if let Ok(raw) = std::fs::read_to_string(&oauth_creds)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(rt) = val
-                .get("refresh_token")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        {
-            let active_email = std::fs::read_to_string(dir.join("google_accounts.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| {
-                    v.get("active")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string)
-                });
-            return Some(DiscoveredLocalToken {
-                email: active_email,
-                access_token: val
-                    .get("access_token")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string),
-                refresh_token: rt.to_string(),
-                id_token: val
-                    .get("id_token")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string),
-                project_id: None,
-                is_gcp_tos: false,
-                source: "~/.gemini/oauth_creds.json".to_string(),
-            });
-        }
+    if let Some(dir) = gemini_dir()
+        && let Some(found) = read_dot_gemini_credential_files_in(&dir)
+    {
+        return Some(found);
     }
 
     None
@@ -331,35 +406,17 @@ pub fn write_system_keyring_and_gemini_files(
 
     let mut file_fallback_ok = false;
     if let Some(dir) = gemini_dir() {
-        let pretty_payload = serde_json::to_string_pretty(
-            &serde_json::from_str::<serde_json::Value>(&payload_json).unwrap_or_default(),
-        )
-        .unwrap_or_else(|_| payload_json.clone());
-        if write_secure_file(&dir.join("jetski-standalone-oauth-token"), &pretty_payload).is_ok() {
+        let input = DotGeminiCredentialWriteInput {
+            email,
+            access_token,
+            refresh_token,
+            expiry_unix_secs,
+            id_token,
+            project_id,
+        };
+        if write_dot_gemini_credential_files_in(&dir, &input).is_ok() {
             file_fallback_ok = true;
         }
-
-        let oauth_creds = json!({
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "token_type": "Bearer",
-            "expiry_date": expiry_unix_secs.saturating_mul(1000),
-            "id_token": id_token.unwrap_or_default(),
-            "scope": "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile"
-        });
-        let _ = write_secure_file(
-            &dir.join("oauth_creds.json"),
-            &serde_json::to_string_pretty(&oauth_creds)?,
-        );
-
-        let accounts_json = json!({
-            "active": email,
-            "old": []
-        });
-        let _ = write_secure_file(
-            &dir.join("google_accounts.json"),
-            &serde_json::to_string_pretty(&accounts_json)?,
-        );
     }
 
     match write_os_keyring_secret(&encoded_secret) {

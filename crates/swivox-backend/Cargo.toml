@@ -10,6 +10,10 @@ anyhow.workspace = true
 swivox-core = { path = "../swivox-core" }
 swivox-data = { path = "../swivox-data" }
 swivox-launcher = { path = "../../apps/swivox-launcher" }
+swivox-plugin-antigravity = { path = "../swivox-plugin-antigravity" }
+swivox-plugin-api = { path = "../swivox-plugin-api" }
+swivox-plugin-codex = { path = "../swivox-plugin-codex" }
+swivox-plugin-gemini = { path = "../swivox-plugin-gemini" }
 chrono = "0.4"
 directories.workspace = true
 regex = "1"

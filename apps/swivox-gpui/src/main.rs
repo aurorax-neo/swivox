@@ -121,17 +121,18 @@ fn main() {
         }
     });
 
-    // 恢复已有 Codex 会话并在完成后通知刷新健康度
-    let resume_tx = wake_tx.clone();
-    swivox_backend::commands::resume_existing_codex_background(move || {
-        let _ = resume_tx.send(ExternalWakeEvent::RuntimeHealthChanged);
-    });
+    // 仅在对应服务商插件处于 Enabled 状态时恢复/启动后台守护，纯壳模式零驻留开销
+    if swivox_core::plugin_registry::is_plugin_enabled("codex") {
+        let resume_tx = wake_tx.clone();
+        swivox_backend::commands::resume_existing_codex_background(move || {
+            let _ = resume_tx.send(ExternalWakeEvent::RuntimeHealthChanged);
+        });
+        swivox_backend::auto_takeover::start_supervisor();
+    }
 
-    // 自动接管官方 App 守护（内部根据开关决定是否启动）
-    swivox_backend::auto_takeover::start_supervisor();
-
-    // 启动 Antigravity CDP 动态增强守护与 Lamplighter 后台监控/自动点火守护
-    swivox_core::antigravity::ensure_background_enhance_supervisor(tokio_handle.clone());
+    if swivox_core::plugin_registry::is_plugin_enabled("antigravity") {
+        swivox_core::antigravity::ensure_background_enhance_supervisor(tokio_handle.clone());
+    }
     swivox_core::lamplighter::ensure_lamplighter_engine_started(tokio_handle.clone());
 
     let reopen_tx = wake_tx.clone();

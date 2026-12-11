@@ -18,8 +18,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use cdp_enhance::{cleanup_legacy_cdp_enhancements_once, ensure_background_enhance_supervisor};
-pub use db::{AntigravityClientKind, desktop_user_data_dir, ide_user_data_dir, state_vscdb_path, storage_json_path, user_data_dir_for};
+pub use db::{AntigravityClientKind, DiscoveredLocalToken, desktop_user_data_dir, ide_user_data_dir, state_vscdb_path, storage_json_path, user_data_dir_for};
 pub use device::{AntigravityDeviceHistoryEntry, AntigravityDeviceProfile, ensure_device_baseline_saved, generate_device_profile, load_device_baseline, read_device_profile_from_storage_json, write_device_profile_to_storage_json};
+pub use keyring::{
+    DotGeminiCredentialWriteInput, read_dot_gemini_credential_files,
+    read_dot_gemini_credential_files_in, write_dot_gemini_credential_files,
+    write_dot_gemini_credential_files_in,
+};
 pub use oauth::{AntigravityOAuthStartResponse, TOKEN_REFRESH_SKEW_SECONDS, cancel_pending_oauth_session, complete_manual_oauth_callback, refresh_google_access_token, start_oauth_login, start_oauth_login_with_hint, wait_for_oauth_callback};
 pub use process::{
     AntigravityInstallation, AntigravityLaunchOutcome, DEFAULT_ANTIGRAVITY_CDP_PORT,

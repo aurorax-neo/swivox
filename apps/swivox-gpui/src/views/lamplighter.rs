@@ -13,6 +13,7 @@ use swivox_core::lamplighter::{
     HistorySeries, LamplighterConfig, MonitoredGroupView, generate_mcp_bearer_key,
 };
 
+use crate::routes::Route;
 use crate::store::AppStore;
 use crate::views::panel_card;
 use crate::widgets::{AppBadge, AppButton};
@@ -562,21 +563,30 @@ impl LamplighterView {
 
     fn render_settings_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let client_id = self.store.read(cx).active_lamplighter_client_id();
-        let is_ag = client_id == "antigravity";
+        let is_cloudcode = matches!(client_id.as_str(), "antigravity" | "gemini");
+        let cloudcode_title = if client_id == "gemini" {
+            "Gemini.app"
+        } else {
+            "Antigravity"
+        };
         let enabled = self.draft_cfg.enabled;
         let ig_enabled = self.draft_cfg.ignition_for_client(&client_id).enabled;
         let codex_prov_ig = self.draft_cfg.provider_rule("codex").ignite;
-        let ag_gemini_ig = self.draft_cfg.is_antigravity_group_ignite_enabled("Gemini");
-        let ag_claude_gpt_ig = self
+        let cc_gemini_ig = self
             .draft_cfg
-            .is_antigravity_group_ignite_enabled("Claude / GPT");
+            .is_cloudcode_group_ignite_enabled(&client_id, "Gemini");
+        let cc_claude_gpt_ig = self
+            .draft_cfg
+            .is_cloudcode_group_ignite_enabled(&client_id, "Claude / GPT");
         let reset_sig = self.draft_cfg.codex_reset_updates.enabled;
         let mcp_en = self.draft_cfg.mcp_enabled;
         let mcp_key = self.draft_cfg.mcp_key.clone();
         let preset_now = self.draft_cfg.webhook.preset.clone();
         let cid_for_sw = client_id.clone();
+        let cid_cc1 = client_id.clone();
+        let cid_cc2 = client_id.clone();
 
-        let group_switches_section: AnyElement = if is_ag {
+        let group_switches_section: AnyElement = if is_cloudcode {
             div()
                 .v_flex()
                 .w_full()
@@ -603,7 +613,7 @@ impl LamplighterView {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .child(t("Antigravity · Gemini 额度组自动点火")),
+                                        .child(format!("{cloudcode_title} · {}", t("Gemini 额度组自动点火"))),
                                 )
                                 .child(
                                     div()
@@ -614,9 +624,10 @@ impl LamplighterView {
                         )
                         .child(
                             Switch::new("ll-prov-ig-ag-gemini")
-                                .checked(ag_gemini_ig)
-                                .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                    v.draft_cfg.set_antigravity_group_ignite("Gemini", *checked);
+                                .checked(cc_gemini_ig)
+                                .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                                    v.draft_cfg
+                                        .set_cloudcode_group_ignite(&cid_cc1, "Gemini", *checked);
                                     let cfg = v.collect_config_from_inputs(cx);
                                     v.store
                                         .update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
@@ -645,7 +656,10 @@ impl LamplighterView {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .child(t("Antigravity · Claude / GPT 额度组自动点火")),
+                                        .child(format!(
+                                            "{cloudcode_title} · {}",
+                                            t("Claude / GPT 额度组自动点火")
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -656,10 +670,13 @@ impl LamplighterView {
                         )
                         .child(
                             Switch::new("ll-prov-ig-ag-claude-gpt")
-                                .checked(ag_claude_gpt_ig)
-                                .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                    v.draft_cfg
-                                        .set_antigravity_group_ignite("Claude / GPT", *checked);
+                                .checked(cc_claude_gpt_ig)
+                                .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                                    v.draft_cfg.set_cloudcode_group_ignite(
+                                        &cid_cc2,
+                                        "Claude / GPT",
+                                        *checked,
+                                    );
                                     let cfg = v.collect_config_from_inputs(cx);
                                     v.store
                                         .update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
@@ -1091,11 +1108,15 @@ impl LamplighterView {
 
 impl Render for LamplighterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (snap, client_id, tab, hours, win_filter, hide_emails, loading) = {
+        let (snap, client_id, enabled_tools, tab, hours, win_filter, hide_emails, loading) = {
             let s = self.store.read(cx);
             (
                 s.lamplighter_snapshot.clone(),
                 s.active_lamplighter_client_id(),
+                s.tool_entries
+                    .iter()
+                    .map(|t| (t.id.clone(), t.name.clone()))
+                    .collect::<Vec<_>>(),
                 s.lamplighter_tab,
                 s.lamplighter_history_hours,
                 s.lamplighter_window_filter,
@@ -1103,6 +1124,49 @@ impl Render for LamplighterView {
                 s.lamplighter_loading,
             )
         };
+
+        if enabled_tools.is_empty() {
+            let st_goto_pc = self.store.clone();
+            return div()
+                .v_flex()
+                .w_full()
+                .gap_4()
+                .child(panel_card(
+                    cx,
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .py_10()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .child(t("当前尚未开启任何服务商插件")),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(560.))
+                                .text_center()
+                                .text_xs()
+                                .line_height(px(19.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("前往「插件中心」按需安装或开启 Codex、Antigravity 或 Gemini 服务商插件后，对应客户端的工作区、后台守护与点灯人额度监控将自动挂载。")),
+                        )
+                        .child(
+                            AppButton::new("ll-empty-goto-plugins")
+                                .primary()
+                                .small()
+                                .icon(IconName::LayoutGrid)
+                                .label(t("前往插件中心"))
+                                .on_click(move |_, _, cx| {
+                                    st_goto_pc
+                                        .update(cx, |s, cx| s.navigate(Route::PluginCenter, cx));
+                                }),
+                        ),
+                ));
+        }
 
         if !self.hydrated
             && let Some(ref sp) = snap {
@@ -1124,16 +1188,38 @@ impl Render for LamplighterView {
             });
         }
 
-        let is_ag = client_id == "antigravity";
-        let client_scope_badge = if is_ag {
-            t("隔离域：Antigravity 客户端")
-        } else {
-            t("隔离域：Codex 客户端")
+        let client_scope_badge = match client_id.as_str() {
+            "antigravity" => t("隔离域：Antigravity 客户端"),
+            "gemini" => t("隔离域：Gemini 客户端"),
+            _ => t("隔离域：Codex 客户端"),
         };
         let eff_client_proxy = snap
             .as_ref()
             .and_then(|s| s.client_effective_proxies.get(&client_id).cloned())
             .unwrap_or_else(|| "system (direct)".to_string());
+        let client_switcher_pills: Vec<AnyElement> = if enabled_tools.len() > 1 {
+            enabled_tools
+                .iter()
+                .map(|(tid, tname)| {
+                    let active = *tid == client_id;
+                    let next_id = tid.clone();
+                    let st = self.store.clone();
+                    AppButton::new(SharedString::from(format!("ll-client-sw-{tid}")))
+                        .small()
+                        .label(tname.clone())
+                        .map(|b| if active { b.selected(true) } else { b.outline() })
+                        .on_click(move |_, _, cx| {
+                            let cid = next_id.clone();
+                            st.update(cx, |s, cx| {
+                                s.set_lamplighter_client_override(cid, cx)
+                            });
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let groups = snap.as_ref().map(|s| s.groups.clone()).unwrap_or_default();
         let events = snap.as_ref().map(|s| s.events.clone()).unwrap_or_default();
@@ -1260,6 +1346,7 @@ impl Render for LamplighterView {
                                     .items_center()
                                     .gap_2()
                                     .flex_wrap()
+                                    .children(client_switcher_pills)
                                     .child(AppBadge::good(client_scope_badge))
                                     .child(AppBadge::info(format!(
                                         "{}: {eff_client_proxy}",
@@ -1414,10 +1501,10 @@ impl Render for LamplighterView {
                 }
                 "settings" => self.render_settings_tab(cx).into_any_element(),
                 _ => {
-                    let empty_hint = if is_ag {
-                        t("当前 Antigravity 客户端下暂无可监控账号。请先在「账号管理」中添加或扫描导入 Antigravity 账号；各客户端账号与点火数据已物理隔离，互不混排。")
-                    } else {
-                        t("当前 Codex 客户端下暂无可监控账号。请先在「官方账号」中添加或导入 Codex 账号；各客户端账号与点火数据已物理隔离，互不混排。")
+                    let empty_hint = match client_id.as_str() {
+                        "antigravity" => t("当前 Antigravity 客户端下暂无可监控账号。请先在「账号管理」中添加或扫描导入 Antigravity 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
+                        "gemini" => t("当前 Gemini 客户端下暂无可监控账号。请先在「Gemini 账号与配额」中添加、从 ~/.gemini 导入或从 Antigravity 同步账号；各客户端账号与点火数据已物理隔离。"),
+                        _ => t("当前 Codex 客户端下暂无可监控账号。请先在「官方账号」中添加或导入 Codex 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
                     };
 
                     div()

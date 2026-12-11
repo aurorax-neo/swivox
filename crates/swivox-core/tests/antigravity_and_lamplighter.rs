@@ -193,9 +193,12 @@ fn lamplighter_config_normalization_and_passive_header_hooks_work() {
     assert!(generate_mcp_bearer_key().len() >= 32);
 
     assert_eq!(canonical_provider_id("openai"), "codex");
-    assert_eq!(canonical_provider_id("gemini"), "antigravity");
+    assert_eq!(canonical_provider_id("agy"), "antigravity");
+    assert_eq!(canonical_provider_id("gemini"), "gemini");
+    assert_eq!(canonical_provider_id("gemini-app"), "gemini");
     assert!(provider_supports_ignition("codex"));
     assert!(provider_supports_ignition("antigravity"));
+    assert!(provider_supports_ignition("gemini"));
 
     let (default_plan, default_w) = plan_display_and_default_weight("codex", Some("pro"));
     assert_eq!(default_plan, "Pro $200");
@@ -415,6 +418,7 @@ fn network_proxies_and_lamplighter_clients_and_accounts_are_strictly_isolated() 
             antigravity_desktop: format!("node:{ag_desk_node}"),
             antigravity_ide: format!("node:{ag_ide_node}"),
             antigravity_ignition: format!("node:{ag_ig_node}"),
+            ..ClientProxyAssignments::default()
         },
     )
     .unwrap();

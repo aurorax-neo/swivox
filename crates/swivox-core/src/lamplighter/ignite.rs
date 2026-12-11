@@ -482,7 +482,7 @@ async fn discover_codex_available_models(cred: &mut UnifiedCredential) -> Vec<St
     Vec::new()
 }
 
-/// 动态获取当前 Antigravity 账号实时可用的模型列表（若本地快照尚未缓存则即时请求 `fetchAvailableModels`）。
+/// 动态获取当前 Google Cloud Code（Antigravity / Gemini）账号实时可用的模型列表（若本地快照尚未缓存则即时请求 `fetchAvailableModels`）。
 async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> Vec<String> {
     if cred.source_kind == "swivox_ag" {
         let ag_state = crate::antigravity::load_antigravity_state();
@@ -506,17 +506,48 @@ async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> 
             }
             return snap.available_model_ids;
         }
-    } else if let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
-        &cred.access_token,
-        cred.google_project_id.as_deref(),
-        cred.proxy_spec.as_deref(),
-    )
-    .await
-    {
-        if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
-            cred.google_project_id = Some(pid);
+    } else {
+        if cred.source_kind == "swivox_gemini"
+            && let Some(val) = crate::plugin_registry::cached_external_lamplighter_quota_json(
+                "gemini",
+                &cred.raw_account_id,
+            )
+            && let Ok(q) =
+                serde_json::from_value::<crate::antigravity::AntigravityQuotaSnapshot>(val)
+            && !q.available_model_ids.is_empty()
+        {
+            let filtered: Vec<String> = q
+                .available_model_ids
+                .iter()
+                .filter(|m| !is_non_chat_or_disabled_model_id(&m.to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
         }
-        return snap.available_model_ids;
+        let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
+        if let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
+            &cred.access_token,
+            cred.google_project_id.as_deref(),
+            effective_proxy.as_deref(),
+        )
+        .await
+        {
+            if cred.source_kind == "swivox_gemini"
+                && let Ok(val) = serde_json::to_value(&snap)
+            {
+                crate::plugin_registry::sync_external_lamplighter_quota_json(
+                    "gemini",
+                    &cred.raw_account_id,
+                    &val,
+                );
+            }
+            if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
+                cred.google_project_id = Some(pid);
+            }
+            return snap.available_model_ids;
+        }
     }
     Vec::new()
 }
@@ -530,7 +561,7 @@ async fn resolve_ignition_candidates(
 ) -> Vec<String> {
     let now = Utc::now().timestamp();
     let live_ranked = match cred.provider.as_str() {
-        "antigravity" => {
+        "antigravity" | "gemini" => {
             let available = discover_antigravity_available_models(cred).await;
             rank_antigravity_ignition_models(&available, group_label)
         }
@@ -618,6 +649,43 @@ async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -
                 cred.google_project_id = Some(pid);
             }
         }
+        "swivox_gemini" => {
+            let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
+            if let Some(fresh) = crate::plugin_registry::refresh_external_lamplighter_token(
+                "gemini",
+                &cred.raw_account_id,
+                false,
+                effective_proxy.as_deref(),
+            )
+            .await?
+            {
+                cred.access_token = fresh;
+            }
+            if cred
+                .google_project_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                && let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
+                    &cred.access_token,
+                    None,
+                    effective_proxy.as_deref(),
+                )
+                .await
+            {
+                if let Ok(val) = serde_json::to_value(&snap) {
+                    crate::plugin_registry::sync_external_lamplighter_quota_json(
+                        "gemini",
+                        &cred.raw_account_id,
+                        &val,
+                    );
+                }
+                if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
+                    cred.google_project_id = Some(pid);
+                }
+            }
+        }
         "swivox_codex"
             if crate::official_accounts::is_access_token_expired_or_near_expiry(&cred.access_token)
                 && crate::official_accounts::refresh_official_account_quota(&cred.raw_account_id)
@@ -672,14 +740,30 @@ async fn force_refresh_credential_on_401(cred: &mut UnifiedCredential) -> bool {
             }
             false
         }
+        "swivox_gemini" => {
+            let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
+            if let Ok(Some(fresh)) = crate::plugin_registry::refresh_external_lamplighter_token(
+                "gemini",
+                &cred.raw_account_id,
+                true,
+                effective_proxy.as_deref(),
+            )
+            .await
+            {
+                cred.access_token = fresh;
+                return true;
+            }
+            false
+        }
         _ => {
-            if cred.provider == "antigravity"
+            let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
+            if super::config::is_google_cloudcode_provider(&cred.provider)
                 && let Some(ref rt) = cred.refresh_token.clone()
                 && !rt.trim().is_empty()
                 && let Ok(refreshed) = crate::antigravity::refresh_google_access_token(
                     rt,
                     None,
-                    cred.proxy_spec.as_deref(),
+                    effective_proxy.as_deref(),
                 )
                 .await
             {
@@ -770,6 +854,7 @@ pub async fn execute_ignition_once(
         }
 
         // 快速渐进轮询确认该组 5h 窗口真正启动了固定倒计时（规避未计费模型留下的 `now + 18005s` 浮动占位与幽灵重置占位）
+        let is_cloudcode = super::config::is_google_cloudcode_provider(&cred.provider);
         let mut baseline_suspect_rst: Option<i64> = None;
         let mut drifted_placeholder = false;
         let mut seen_inactive_count: u32 = 0;
@@ -782,7 +867,7 @@ pub async fn execute_ignition_once(
             let now = Utc::now().timestamp();
             let win5 = groups
                 .iter()
-                .filter(|grp| cred.provider != "antigravity" || grp.source_label == group_label)
+                .filter(|grp| !is_cloudcode || grp.source_label == group_label)
                 .flat_map(|grp| grp.windows.iter())
                 .find(|w| w.is_five_hour);
             let Some(w) = win5 else {
@@ -792,9 +877,9 @@ pub async fn execute_ignition_once(
                 continue;
             };
 
-            // Antigravity 上游明确给出 5h 激活态时优先使用精确信号：
+            // Cloud Code 上游明确给出 5h 激活态时优先使用精确信号：
             // Some(true) 立即 350ms 确认；Some(false) 绝不误判为已激活，等待落账若仍未激活则切下一模型
-            if cred.provider == "antigravity" {
+            if is_cloudcode {
                 if w.window_active == Some(true) {
                     return Ok(IgnitionExecutionResult {
                         model_used: model.clone(),
@@ -813,7 +898,7 @@ pub async fn execute_ignition_once(
             }
 
             // 剩余额度已小于 100% 或剩余秒数显著小于 5h 浮动占位（< 17985s），说明窗口已真实计时
-            if cred.provider != "antigravity" || w.remaining_percent < 99.99 || rst - now < 17_985 {
+            if !is_cloudcode || w.remaining_percent < 99.99 || rst - now < 17_985 {
                 return Ok(IgnitionExecutionResult {
                     model_used: model.clone(),
                     confirmed_reset_at: rst,
@@ -832,9 +917,7 @@ pub async fn execute_ignition_once(
                         let recheck_now = Utc::now().timestamp();
                         if let Some(w2) = recheck_groups
                             .iter()
-                            .filter(|grp| {
-                                cred.provider != "antigravity" || grp.source_label == group_label
-                            })
+                            .filter(|grp| !is_cloudcode || grp.source_label == group_label)
                             .flat_map(|grp| grp.windows.iter())
                             .find(|w| w.is_five_hour)
                             && let Some(rst2) = w2.reset_at.filter(|r| *r > recheck_now)
@@ -924,7 +1007,7 @@ async fn send_minimal_streaming_prompt(
                 }
                 req.send().await.map_err(|e| (None, e.to_string()))?
             }
-            "antigravity" => {
+            "antigravity" | "gemini" => {
                 let client = build_account_http_client(
                     cred,
                     20,

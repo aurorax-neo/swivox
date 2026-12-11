@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/swivox-plugin-api",
   "crates/swivox-core",
+  "crates/swivox-plugin-codex",
+  "crates/swivox-plugin-antigravity",
+  "crates/swivox-plugin-gemini",
   "crates/swivox-data",
   "crates/swivox-backend",
   "apps/swivox-launcher",

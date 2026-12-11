@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     DEFAULT_LAMPLIGHTER_MCP_LISTEN, ISOLATED_CLIENT_IDS, IgnitionConfig, LamplighterConfig,
-    ProviderRuleConfig, WebhookConfig, WindowModes, canonical_provider_id,
-    client_id_for_credential_source, generate_mcp_bearer_key, normalize_client_id,
-    plan_display_and_default_weight, provider_display_title, provider_supports_ignition,
-    proxy_client_key_for_lamplighter_client,
+    ProviderRuleConfig, WebhookConfig, WindowModes, active_isolated_client_ids,
+    canonical_provider_id, client_id_for_credential_source, generate_mcp_bearer_key,
+    is_google_cloudcode_provider, normalize_client_id, plan_display_and_default_weight,
+    provider_display_title, provider_supports_ignition, proxy_client_key_for_lamplighter_client,
 };
 pub use store::{HistorySamplePoint, HistorySeries, LamplighterEventRecord};
 
@@ -119,19 +119,29 @@ fn build_client_effective_proxies() -> BTreeMap<String, String> {
         "antigravity_ide".to_string(),
         snap.effective_antigravity_ide,
     );
+    map.insert("gemini".to_string(), snap.effective_gemini_ignition);
+    map.insert("gemini_app".to_string(), snap.effective_gemini_app);
     map
 }
 
-/// 根据客户端隔离范围组装即时可读的 `LamplighterSnapshot`（`client_filter = Some("codex")` 或 `Some("antigravity")` 仅返回对应客户端物理隔离的数据）。
+/// 根据客户端隔离范围组装即时可读的 `LamplighterSnapshot`（`client_filter = Some("codex" | "antigravity" | "gemini")` 仅返回对应已启用客户端物理隔离的数据）。
 pub fn get_lamplighter_snapshot_for_client(
     client_filter: Option<&str>,
     history_hours: u64,
 ) -> LamplighterSnapshot {
     let cfg = store::load_config();
     let now = Utc::now().timestamp();
+    let active_clients = active_isolated_client_ids();
     let target_clients: Vec<&'static str> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => vec![normalize_client_id(raw)],
-        None => ISOLATED_CLIENT_IDS.to_vec(),
+        Some(raw) => {
+            let norm = normalize_client_id(raw);
+            if active_clients.contains(&norm) {
+                vec![norm]
+            } else {
+                Vec::new()
+            }
+        }
+        None => active_clients,
     };
 
     let all_creds = providers::collect_unified_credentials(&cfg);
@@ -219,11 +229,22 @@ pub fn get_lamplighter_snapshot_for_client(
                         });
                     }
                 }
-            } else if cred.source_kind == "swivox_ag" {
-                let ag = crate::antigravity::load_antigravity_state();
-                if let Some(acc) = ag.accounts.iter().find(|a| a.id == cred.raw_account_id)
-                    && let Some(ref q) = acc.quota
-                {
+            } else if matches!(cred.source_kind, "swivox_ag" | "swivox_gemini") {
+                let cached_q: Option<crate::antigravity::AntigravityQuotaSnapshot> =
+                    if cred.source_kind == "swivox_ag" {
+                        crate::antigravity::load_antigravity_state()
+                            .accounts
+                            .into_iter()
+                            .find(|a| a.id == cred.raw_account_id)
+                            .and_then(|a| a.quota)
+                    } else {
+                        crate::plugin_registry::cached_external_lamplighter_quota_json(
+                            "gemini",
+                            &cred.raw_account_id,
+                        )
+                        .and_then(|v| serde_json::from_value(v).ok())
+                    };
+                if let Some(ref q) = cached_q {
                     for grp in &q.groups {
                         let mut gwins = Vec::new();
                         if let Some(p5) = grp.five_hour_percentage {
@@ -249,12 +270,12 @@ pub fn get_lamplighter_snapshot_for_client(
                             });
                         }
                         let sub_gkey = format!(
-                            "antigravity:{}:antigravity:{}",
-                            cred.account_key, grp.group_id
+                            "{}:{}:{}:{}",
+                            cred.provider, cred.account_key, cred.provider, grp.group_id
                         );
                         let sub_lbl = format!("{disp_label} · {}", grp.display_name);
-                        let ignite_allowed =
-                            cfg.is_antigravity_group_ignite_enabled(&grp.display_name);
+                        let ignite_allowed = cfg
+                            .is_cloudcode_group_ignite_enabled(&cred.provider, &grp.display_name);
                         let ts = client_state
                             .scheduler
                             .get(&sub_gkey)
@@ -350,7 +371,9 @@ pub fn get_lamplighter_snapshot_for_client(
         }
     }
 
-    let (history_series, events) = if target_clients.len() == 1 {
+    let (history_series, events) = if target_clients.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if target_clients.len() == 1 {
         store::query_client_history_and_events(target_clients[0], history_hours, None, &label_map)
     } else {
         store::query_history_and_events(history_hours, None, &label_map)
@@ -407,12 +430,12 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         "Claude / GPT"
     } else if group_key.ends_with(":argon") {
         "Gemini 4 Argon"
-    } else if target_cred.provider == "antigravity" {
+    } else if is_google_cloudcode_provider(&target_cred.provider) {
         "Gemini"
     } else {
         provider_display_title(&target_cred.provider)
     };
-    let display_full_label = if target_cred.provider == "antigravity" {
+    let display_full_label = if is_google_cloudcode_provider(&target_cred.provider) {
         format!("{disp_label} · {group_label}")
     } else {
         disp_label.clone()
@@ -476,7 +499,7 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
                         "{}:{}:{}",
                         target_cred.provider, target_cred.account_key, rg.raw_group_key
                     );
-                    let rg_full_label = if target_cred.provider == "antigravity" {
+                    let rg_full_label = if is_google_cloudcode_provider(&target_cred.provider) {
                         format!("{disp_label} · {}", rg.source_label)
                     } else {
                         disp_label.clone()
@@ -513,8 +536,11 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
                     let ignite_supported =
                         provider_supports_ignition(&target_cred.provider) && w5.is_some();
                     let ignite_enabled = ignite_supported
-                        && if target_cred.provider == "antigravity" {
-                            cfg.is_antigravity_group_ignite_enabled(&rg.source_label)
+                        && if is_google_cloudcode_provider(&target_cred.provider) {
+                            cfg.is_cloudcode_group_ignite_enabled(
+                                &target_cred.provider,
+                                &rg.source_label,
+                            )
                         } else {
                             rule.ignite
                         };
@@ -740,9 +766,17 @@ async fn run_poll_and_ignition_cycle_for_client(
         return Ok(());
     }
 
+    let active_clients = active_isolated_client_ids();
     let target_clients: Vec<&'static str> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => vec![normalize_client_id(raw)],
-        None => ISOLATED_CLIENT_IDS.to_vec(),
+        Some(raw) => {
+            let norm = normalize_client_id(raw);
+            if active_clients.contains(&norm) {
+                vec![norm]
+            } else {
+                Vec::new()
+            }
+        }
+        None => active_clients,
     };
 
     let all_creds = providers::collect_unified_credentials(&cfg);
@@ -885,7 +919,7 @@ async fn run_poll_and_ignition_cycle_for_client(
                     for rg in raw_groups {
                         let gkey = format!("{}:{}:{}", cred.provider, cred.account_key, rg.raw_group_key);
                         seen_for_acc.insert(gkey.clone());
-                        let full_label = if cred.provider == "antigravity" {
+                        let full_label = if is_google_cloudcode_provider(&cred.provider) {
                             format!("{base_label} · {}", rg.source_label)
                         } else {
                             base_label.clone()
@@ -1061,8 +1095,11 @@ async fn run_poll_and_ignition_cycle_for_client(
                         let ignite_supported =
                             provider_supports_ignition(&cred.provider) && has_five_hour;
                         let ignite_enabled = ignite_supported
-                            && if cred.provider == "antigravity" {
-                                cfg.is_antigravity_group_ignite_enabled(&rg.source_label)
+                            && if is_google_cloudcode_provider(&cred.provider) {
+                                cfg.is_cloudcode_group_ignite_enabled(
+                                    &cred.provider,
+                                    &rg.source_label,
+                                )
                             } else {
                                 rule.ignite
                             };
@@ -1407,6 +1444,9 @@ fn plan_next_scheduler_wake(
     let mut special_events: Vec<(i64, &'static str)> = Vec::new();
     for (cid, groups) in groups_by_client {
         let norm_cid = normalize_client_id(cid);
+        if !crate::plugin_registry::is_plugin_enabled(norm_cid) {
+            continue;
+        }
         for g in groups {
             if let Some(ig) = g.next_ignition_at
                 && ig > now

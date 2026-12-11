@@ -1,4 +1,4 @@
-//! 工具适配层（支持 Codex 与 Antigravity）。
+//! 工具适配层（支持 Codex、Antigravity 与 Gemini）。
 
 use std::path::PathBuf;
 
@@ -14,6 +14,7 @@ pub enum ToolId {
     #[default]
     Codex,
     Antigravity,
+    Gemini,
     Unknown(String),
 }
 
@@ -23,6 +24,7 @@ impl ToolId {
         match self {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
             Self::Unknown(value) => value.as_str(),
         }
     }
@@ -31,6 +33,7 @@ impl ToolId {
         match value.trim() {
             "codex" => Self::Codex,
             "antigravity" => Self::Antigravity,
+            "gemini" => Self::Gemini,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -103,14 +106,16 @@ pub struct ToolSpec {
 
 pub const TOOL_CODEX_NAME: &str = "Codex";
 pub const TOOL_ANTIGRAVITY_NAME: &str = "Antigravity";
+pub const TOOL_GEMINI_NAME: &str = "Gemini";
 
-/// 已注册的工具（Codex 与 Antigravity）。
-pub const REGISTERED_TOOLS: &[ToolId] = &[ToolId::Codex, ToolId::Antigravity];
+/// 已注册的工具（Codex、Antigravity 与 Gemini）。
+pub const REGISTERED_TOOLS: &[ToolId] = &[ToolId::Codex, ToolId::Antigravity, ToolId::Gemini];
 
 pub fn tool_display_name(id: &ToolId) -> &'static str {
     match id {
         ToolId::Codex => TOOL_CODEX_NAME,
         ToolId::Antigravity => TOOL_ANTIGRAVITY_NAME,
+        ToolId::Gemini => TOOL_GEMINI_NAME,
         ToolId::Unknown(_) => "未知工具",
     }
 }
@@ -120,6 +125,7 @@ pub fn tool_home_dir(id: &ToolId) -> PathBuf {
     match id {
         ToolId::Codex => crate::relay_config::default_codex_home_dir(),
         ToolId::Antigravity => crate::antigravity::default_antigravity_home_dir(),
+        ToolId::Gemini => crate::paths::default_user_dot_gemini_dir(),
         // 未注册的工具没有已知 home，退回配置根目录，避免调用方拿到 panic。
         ToolId::Unknown(_) => crate::paths::default_app_state_dir(),
     }
@@ -127,7 +133,7 @@ pub fn tool_home_dir(id: &ToolId) -> PathBuf {
 
 /// 该工具是否已接入管理器切换能力。
 pub fn tool_is_switchable(id: &ToolId) -> bool {
-    matches!(id, ToolId::Codex | ToolId::Antigravity)
+    matches!(id, ToolId::Codex | ToolId::Antigravity | ToolId::Gemini)
 }
 pub fn tool_specs() -> Vec<ToolSpec> {
     REGISTERED_TOOLS
@@ -213,9 +219,9 @@ mod tests {
 
     #[test]
     fn unknown_tool_id_survives_round_trip() {
-        let decoded: ToolId = serde_json::from_str("\"gemini\"").unwrap();
-        assert_eq!(decoded, ToolId::Unknown("gemini".to_string()));
-        assert_eq!(serde_json::to_string(&decoded).unwrap(), "\"gemini\"");
+        let decoded: ToolId = serde_json::from_str("\"custom-agent\"").unwrap();
+        assert_eq!(decoded, ToolId::Unknown("custom-agent".to_string()));
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), "\"custom-agent\"");
     }
 
     #[test]
@@ -254,13 +260,16 @@ mod tests {
     #[test]
     fn tool_specs_expose_registered_tools() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 3);
         assert_eq!(specs[0].id, ToolId::Codex);
         assert_eq!(specs[0].name, TOOL_CODEX_NAME);
         assert!(specs[0].switchable);
         assert_eq!(specs[1].id, ToolId::Antigravity);
         assert_eq!(specs[1].name, TOOL_ANTIGRAVITY_NAME);
         assert!(specs[1].switchable);
+        assert_eq!(specs[2].id, ToolId::Gemini);
+        assert_eq!(specs[2].name, TOOL_GEMINI_NAME);
+        assert!(specs[2].switchable);
         assert!(specs.iter().all(|spec| !spec.home_dir.is_empty()));
     }
 }

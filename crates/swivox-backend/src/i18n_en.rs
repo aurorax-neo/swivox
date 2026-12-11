@@ -2667,6 +2667,23 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("安装第三方插件 / 插件源", "Install 3rd-Party Plugin / Sources"),
     ("刷新仓库插件目录与更新状态", "Refresh Plugin Catalog & Updates"),
     ("请先在「插件中心」下载安装并开启对应服务商插件。", "Please download, install, and enable the corresponding provider plugin in Plugin Center first."),
+    ("主体 v{0}", "Host v{0}"),
+    ("可升级 {0}", "{0} Updatable"),
+    ("一键更新全部 ({0})", "Update All ({0})"),
+    ("正在批量更新…", "Updating All…"),
+    ("需主体 >= v{0}", "Requires Host >= v{0}"),
+    ("兼容主体 <= v{0}", "Max Host <= v{0}"),
+    ("新版 v{0} 需主体 >= v{1}", "New v{0} Requires Host >= v{1}"),
+    ("v{0} 最高支持主体 v{1}", "v{0} Supports Host <= v{1}"),
+    ("v{0} 需插件协议 API v{1}", "v{0} Requires Plugin API v{1}"),
+    ("下载兼容版 v{0}", "Install Compatible v{0}"),
+    ("需先升级 Swivox 主体", "Upgrade Swivox Host First"),
+    ("前往升级主体", "Update Swivox Host"),
+    ("回退至 v{0}", "Rollback to v{0}"),
+    ("正在回退…", "Rolling Back…"),
+    ("确认回退插件版本？", "Rollback Plugin Version?"),
+    ("将把「{0}」回退至上一本地备份版本 v{1}（账号与配置数据保持不变）。", "Roll back \"{0}\" to previous local backup version v{1} (saved accounts and configuration remain intact)."),
+    ("更新说明", "Release Notes"),
 ];
 
 pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[
@@ -2745,4 +2762,9 @@ pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[
     ("^保存代理节点失败：(.+)$", "Failed to save proxy node: $1"),
     ("^删除代理节点失败：(.+)$", "Failed to delete proxy node: $1"),
     ("^保存代理分配失败：(.+)$", "Failed to save proxy assignments: $1"),
+    ("^已将「(.+?)」插件升级至 v(.+?)（保持当前已关闭状态）。$", "Updated plugin \"$1\" to v$2 (kept disabled)."),
+    ("^所有已安装官方插件均已是当前主体兼容的最新版本。$", "All installed official plugins are already up to date for this Swivox host version."),
+    ("^已一键更新 (\\d+) 个官方插件：(.+)。$", "Updated $1 official plugin(s): $2."),
+    ("^批量更新完成（成功 (\\d+) 个，失败 (\\d+) 个）：(.+)$", "Batch update finished ($1 succeeded, $2 failed): $3"),
+    ("^已将「(.+?)」插件回退至上一版本 v(.+?)。$", "Rolled back plugin \"$1\" to previous version v$2."),
 ];

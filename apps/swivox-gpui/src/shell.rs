@@ -1680,6 +1680,20 @@ impl ManagerShell {
                     t("彻底删除"),
                     IconName::Trash,
                 ),
+                PendingActionConfirm::RollbackProviderPlugin {
+                    name,
+                    target_version,
+                    ..
+                } => (
+                    t("确认回退插件版本？"),
+                    tf(
+                        "将把「{0}」回退至上一本地备份版本 v{1}（账号与配置数据保持不变）。",
+                        &[name, target_version],
+                    ),
+                    false,
+                    tf("回退至 v{0}", &[target_version]),
+                    IconName::RotateCcw,
+                ),
             };
 
             let exec_btn = AppButton::new("pending-action-confirm-exec")

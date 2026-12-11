@@ -6701,20 +6701,19 @@ pub fn save_network_proxy_assignments(
 }
 
 #[cfg(test)]
+pub(crate) fn lock_global_state_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static GLOBAL_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GLOBAL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 进程级全局状态的测试锁。
-    ///
-    /// 不止保护 `CODEX_HOME`：`paths::set_settings_path_for_tests`、
-    /// `GROK_HOME` 同样是进程级的，两个测试并行跑就会互相把对方的值冲掉
-    /// （表现为「单独跑过、全量跑挂」）。凡是动这几样的测试都必须先拿这把锁。
-    static GLOBAL_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn lock_codex_home_for_test() -> std::sync::MutexGuard<'static, ()> {
-        GLOBAL_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        super::lock_global_state_for_test()
     }
 
     #[test]

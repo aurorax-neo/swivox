@@ -214,6 +214,11 @@ pub enum PendingActionConfirm {
         backup_id: String,
         label: String,
     },
+    RollbackProviderPlugin {
+        plugin_id: String,
+        name: String,
+        target_version: String,
+    },
 }
 
 pub struct AppStore {
@@ -993,6 +998,9 @@ impl AppStore {
             }
             PendingActionConfirm::DeleteStandardSkillBackup { backup_id, .. } => {
                 self.delete_standard_skill_backup_by_id(backup_id, cx)
+            }
+            PendingActionConfirm::RollbackProviderPlugin { plugin_id, .. } => {
+                self.rollback_provider_plugin(plugin_id, cx)
             }
         }
     }
@@ -3635,6 +3643,47 @@ impl AppStore {
         self.spawn_tokio(
             cx,
             async move { plugin_commands::install_catalog_provider_plugin(plugin_id).await },
+            move |store, res, cx| {
+                store.plugin_installing_id = None;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                let pref = (status == "ok").then_some(pref_id.as_str());
+                store.apply_plugin_catalog_update(res.payload, pref, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
+    }
+
+    pub fn update_all_official_provider_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_installing_id.is_some() || self.plugin_catalog_refreshing {
+            return;
+        }
+        self.plugin_installing_id = Some("__batch_official__".to_string());
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::update_all_compatible_official_plugins().await },
+            |store, res, cx| {
+                store.plugin_installing_id = None;
+                let status = res.status.clone();
+                let msg = res.message.clone();
+                store.apply_plugin_catalog_update(res.payload, None, cx);
+                store.set_notice(t("插件中心"), msg, &status, cx);
+            },
+        );
+    }
+
+    pub fn rollback_provider_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.plugin_installing_id.is_some() {
+            return;
+        }
+        let rb_id = format!("rollback:{plugin_id}");
+        let pref_id = plugin_id.clone();
+        self.plugin_installing_id = Some(rb_id);
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { plugin_commands::rollback_provider_plugin(plugin_id).await },
             move |store, res, cx| {
                 store.plugin_installing_id = None;
                 let status = res.status.clone();

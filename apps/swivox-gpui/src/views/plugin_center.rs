@@ -14,10 +14,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use swivox_backend::i18n::{Language, t, tf};
 use swivox_core::plugin_registry::PluginCatalogItem;
-use swivox_plugin_api::PluginLifecycleState;
+use swivox_plugin_api::{PluginHostCompatibility, PluginLifecycleState};
 
 use crate::routes::Route;
-use crate::store::{AppStore, PendingThirdPartyPluginTrust};
+use crate::store::{AppStore, PendingActionConfirm, PendingThirdPartyPluginTrust};
 use crate::views::{modal_content_overlay, modal_dialog_overlay, panel_card, plugin_svg_icon};
 use crate::widgets::{AppBadge, AppButton};
 
@@ -77,6 +77,10 @@ impl PluginCenterView {
 
         let data = self.store.read(cx);
         let installing_this = data.plugin_installing_id.as_deref() == Some(id.as_str());
+        let rolling_back_this = data
+            .plugin_installing_id
+            .as_deref()
+            == Some(format!("rollback:{id}").as_str());
         let any_busy = data.plugin_installing_id.is_some() || data.plugin_catalog_refreshing;
 
         let state_badge = match item.state {
@@ -121,6 +125,49 @@ impl PluginCenterView {
             .collect();
 
         let platform_label = item.supported_platforms.join(" / ");
+        let mut host_req_parts = vec![format!("{}: {platform_label}", t("支持平台"))];
+        if let Some(ref min_h) = item.min_host_version {
+            host_req_parts.push(tf("需主体 >= v{0}", &[min_h]));
+        }
+        if let Some(ref max_h) = item.max_host_version {
+            host_req_parts.push(tf("兼容主体 <= v{0}", &[max_h]));
+        }
+        let subtitle_meta_line = host_req_parts.join("  ·  ");
+
+        let changelog_text = if lang == Language::En {
+            item.changelog_en
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| item.changelog_zh.as_deref().filter(|s| !s.trim().is_empty()))
+                .map(str::to_string)
+        } else {
+            item.changelog_zh
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| item.changelog_en.as_deref().filter(|s| !s.trim().is_empty()))
+                .map(str::to_string)
+        };
+
+        let blocked_badge_text: Option<String> =
+            item.blocked_latest_version.as_ref().and_then(|bver| {
+                match &item.host_compatibility {
+                    PluginHostCompatibility::Compatible => None,
+                    PluginHostCompatibility::RequiresHostUpgrade { required_min, .. } => {
+                        Some(tf("新版 v{0} 需主体 >= v{1}", &[bver, required_min]))
+                    }
+                    PluginHostCompatibility::ExceedsMaxHost { supported_max, .. } => {
+                        Some(tf("v{0} 最高支持主体 v{1}", &[bver, supported_max]))
+                    }
+                    PluginHostCompatibility::UnsupportedApiVersion { plugin_api, .. } => Some(tf(
+                        "v{0} 需插件协议 API v{1}",
+                        &[bver, &plugin_api.to_string()],
+                    )),
+                }
+            });
+        let needs_host_upgrade = matches!(
+            item.host_compatibility,
+            PluginHostCompatibility::RequiresHostUpgrade { .. }
+        ) && item.blocked_latest_version.is_some();
 
         let st_install = self.store.clone();
         let st_update = self.store.clone();
@@ -128,6 +175,8 @@ impl PluginCenterView {
         let st_enable = self.store.clone();
         let st_disable = self.store.clone();
         let st_uninstall = self.store.clone();
+        let st_rollback = self.store.clone();
+        let st_about = self.store.clone();
 
         let id_install = id.clone();
         let name_install = name.clone();
@@ -144,13 +193,26 @@ impl PluginCenterView {
 
         let update_ver = item.update_available.clone();
         let cur_plat = swivox_plugin_api::current_platform_target();
-        let platform_ok = item.download_available
-            || swivox_plugin_api::platform_list_supports_target(
-                &item.supported_platforms,
-                cur_plat,
-            );
+        let platform_supported = swivox_plugin_api::platform_list_supports_target(
+            &item.supported_platforms,
+            cur_plat,
+        );
+        let platform_ok = item.download_available || platform_supported;
 
         let mut actions: Vec<AnyElement> = Vec::new();
+        if needs_host_upgrade {
+            actions.push(
+                AppButton::new(SharedString::from(format!("plugin-host-upgrade-{id}")))
+                    .outline()
+                    .small()
+                    .icon(IconName::ArrowRight)
+                    .label(t("前往升级主体"))
+                    .on_click(move |_, _, cx| {
+                        st_about.update(cx, |s, cx| s.navigate(Route::About, cx));
+                    })
+                    .into_any_element(),
+            );
+        }
         match item.state {
             PluginLifecycleState::NotInstalled => {
                 if !platform_ok {
@@ -162,18 +224,34 @@ impl PluginCenterView {
                             .label(t("当前平台暂不支持"))
                             .into_any_element(),
                     );
+                } else if !item.host_compatibility.is_compatible()
+                    && item.compatible_install_version.is_none()
+                {
+                    actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-incompat-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(true)
+                            .label(t("需先升级 Swivox 主体"))
+                            .into_any_element(),
+                    );
                 } else {
+                    let install_btn_label = if installing_this {
+                        t("正在下载安装…")
+                    } else if item.blocked_latest_version.is_some()
+                        && let Some(ref compat_v) = item.compatible_install_version
+                    {
+                        tf("下载兼容版 v{0}", &[compat_v])
+                    } else {
+                        t("下载并安装")
+                    };
                     actions.push(
                         AppButton::new(SharedString::from(format!("plugin-install-{id}")))
                             .primary()
                             .small()
                             .disabled(any_busy)
                             .icon(IconName::Download)
-                            .label(if installing_this {
-                                t("正在下载安装…")
-                            } else {
-                                t("下载并安装")
-                            })
+                            .label(install_btn_label)
                             .on_click(move |_, _, cx| {
                                 let pid = id_install.clone();
                                 if is_official {
@@ -237,6 +315,33 @@ impl PluginCenterView {
                                         cx.notify();
                                     });
                                 }
+                            })
+                            .into_any_element(),
+                    );
+                }
+                if let Some(ref rb_ver) = item.rollback_version {
+                    let st_rb = st_rollback.clone();
+                    let pid_rb = id.clone();
+                    let pname_rb = name.clone();
+                    let ver_rb = rb_ver.clone();
+                    actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-rollback-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::RotateCcw)
+                            .label(if rolling_back_this {
+                                t("正在回退…")
+                            } else {
+                                tf("回退至 v{0}", &[rb_ver])
+                            })
+                            .on_click(move |_, _, cx| {
+                                let action = PendingActionConfirm::RollbackProviderPlugin {
+                                    plugin_id: pid_rb.clone(),
+                                    name: pname_rb.clone(),
+                                    target_version: ver_rb.clone(),
+                                };
+                                st_rb.update(cx, |s, cx| s.request_action_confirm(action, cx));
                             })
                             .into_any_element(),
                     );
@@ -326,6 +431,33 @@ impl PluginCenterView {
                                         cx.notify();
                                     });
                                 }
+                            })
+                            .into_any_element(),
+                    );
+                }
+                if let Some(ref rb_ver) = item.rollback_version {
+                    let st_rb = st_rollback.clone();
+                    let pid_rb = id.clone();
+                    let pname_rb = name.clone();
+                    let ver_rb = rb_ver.clone();
+                    actions.push(
+                        AppButton::new(SharedString::from(format!("plugin-rollback-dis-{id}")))
+                            .outline()
+                            .small()
+                            .disabled(any_busy)
+                            .icon(IconName::RotateCcw)
+                            .label(if rolling_back_this {
+                                t("正在回退…")
+                            } else {
+                                tf("回退至 v{0}", &[rb_ver])
+                            })
+                            .on_click(move |_, _, cx| {
+                                let action = PendingActionConfirm::RollbackProviderPlugin {
+                                    plugin_id: pid_rb.clone(),
+                                    name: pname_rb.clone(),
+                                    target_version: ver_rb.clone(),
+                                };
+                                st_rb.update(cx, |s, cx| s.request_action_confirm(action, cx));
                             })
                             .into_any_element(),
                     );
@@ -433,16 +565,16 @@ impl PluginCenterView {
                                                     "可升级 v{0}",
                                                     &[&rv],
                                                 )))
+                                            })
+                                            .when_some(blocked_badge_text, |r, warn_txt| {
+                                                r.child(AppBadge::warn(warn_txt))
                                             }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{}: {platform_label}",
-                                                t("支持平台")
-                                            )),
+                                            .child(subtitle_meta_line),
                                     ),
                             ),
                     )
@@ -477,6 +609,20 @@ impl PluginCenterView {
                     .gap_1p5()
                     .children(cap_pills),
             )
+            .when_some(changelog_text, |card, log_txt| {
+                card.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(cx.theme().primary.opacity(0.06))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.2))
+                        .text_xs()
+                        .text_color(cx.theme().foreground.opacity(0.88))
+                        .child(format!("{}: {log_txt}", t("更新说明"))),
+                )
+            })
             .when(
                 item.host_client.path.is_some() || item.state.is_installed(),
                 |card| {
@@ -942,12 +1088,13 @@ impl PluginCenterView {
 
 impl Render for PluginCenterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, plugins, refreshing) = {
+        let (lang, plugins, refreshing, installing_id) = {
             let data = self.store.read(cx);
             (
                 data.prefs.language,
                 data.provider_plugins.clone(),
                 data.plugin_catalog_refreshing,
+                data.plugin_installing_id.clone(),
             )
         };
         let total = plugins.len();
@@ -956,7 +1103,19 @@ impl Render for PluginCenterView {
             .filter(|p| p.state == PluginLifecycleState::Enabled)
             .count();
         let installed_cnt = plugins.iter().filter(|p| p.state.is_installed()).count();
+        let any_updatable_cnt = plugins
+            .iter()
+            .filter(|p| p.state.is_installed() && p.update_available.is_some())
+            .count();
+        let official_updatable_cnt = plugins
+            .iter()
+            .filter(|p| p.state.is_installed() && p.official && p.update_available.is_some())
+            .count();
+        let batch_updating = installing_id.as_deref() == Some("__batch_official__");
+        let any_busy = installing_id.is_some() || refreshing;
+        let host_ver = swivox_core::plugin_installer::HOST_VERSION;
 
+        let st_update_all = self.store.clone();
         let st_3p = self.store.clone();
         let st_refresh = self.store.clone();
         let st_ll = self.store.clone();
@@ -1003,6 +1162,10 @@ impl Render for PluginCenterView {
                                             .text_color(cx.theme().foreground)
                                             .child(t("Swivox 宿主壳层 · 插件中心")),
                                     )
+                                    .child(AppBadge::outline(tf(
+                                        "主体 v{0}",
+                                        &[host_ver],
+                                    )))
                                     .child(AppBadge::good(tf(
                                         "已开启 {0} / {1}",
                                         &[&enabled_cnt.to_string(), &total.to_string()],
@@ -1010,7 +1173,13 @@ impl Render for PluginCenterView {
                                     .child(AppBadge::secondary(tf(
                                         "已安装 {0}",
                                         &[&installed_cnt.to_string()],
-                                    ))),
+                                    )))
+                                    .when(any_updatable_cnt > 0, |row| {
+                                        row.child(AppBadge::info(tf(
+                                            "可升级 {0}",
+                                            &[&any_updatable_cnt.to_string()],
+                                        )))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1025,6 +1194,28 @@ impl Render for PluginCenterView {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
+                            .when(official_updatable_cnt > 0 || batch_updating, |bar| {
+                                bar.child(
+                                    AppButton::new("pc-update-all-official")
+                                        .primary()
+                                        .small()
+                                        .disabled(any_busy)
+                                        .icon(IconName::Download)
+                                        .label(if batch_updating {
+                                            t("正在批量更新…")
+                                        } else {
+                                            tf(
+                                                "一键更新全部 ({0})",
+                                                &[&official_updatable_cnt.to_string()],
+                                            )
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_update_all.update(cx, |s, cx| {
+                                                s.update_all_official_provider_plugins(cx)
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
                                 AppButton::new("pc-open-3p-modal")
                                     .secondary()

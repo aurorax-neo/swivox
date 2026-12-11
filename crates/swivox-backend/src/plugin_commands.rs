@@ -8,10 +8,11 @@ use serde::Serialize;
 use swivox_core::plugin_installer::{
     PluginSourceConfig, delete_plugin_source, install_plugin_from_catalog,
     install_plugin_from_local_path, install_plugin_from_url, load_plugin_sources,
-    refresh_remote_plugin_catalog, upsert_plugin_source,
+    refresh_remote_plugin_catalog, rollback_installed_plugin, upsert_plugin_source,
 };
 use swivox_core::plugin_registry::{
-    PluginCatalogItem, inspect_plugin_catalog, set_plugin_enabled, uninstall_plugin,
+    PluginCatalogItem, inspect_plugin_catalog, is_plugin_enabled, set_plugin_enabled,
+    uninstall_plugin,
 };
 use swivox_core::plugin_runner::{sync_all_enabled_plugins_status, sync_single_plugin_caches};
 
@@ -84,14 +85,106 @@ pub async fn install_catalog_provider_plugin(
     let trimmed = plugin_id.trim().to_string();
     match install_plugin_from_catalog(&trimmed, None).await {
         Ok(manifest) => {
-            sync_single_plugin_caches(&manifest.id).await;
-            if manifest.id == "codex" {
-                crate::auto_takeover::apply_enabled(crate::auto_takeover::is_enabled());
+            let enabled = is_plugin_enabled(&manifest.id);
+            if enabled {
+                sync_single_plugin_caches(&manifest.id).await;
+                if manifest.id == "codex" {
+                    crate::auto_takeover::apply_enabled(crate::auto_takeover::is_enabled());
+                }
+            }
+            let payload = build_catalog_payload();
+            let msg = if enabled {
+                format!(
+                    "已下载安装并启用「{}」(v{}) 插件。",
+                    manifest.name, manifest.version
+                )
+            } else {
+                format!(
+                    "已将「{}」插件升级至 v{}（保持当前已关闭状态）。",
+                    manifest.name, manifest.version
+                )
+            };
+            ok(msg, payload)
+        }
+        Err(err) => failed(format!("{err:#}"), build_catalog_payload()),
+    }
+}
+
+/// 一键批量更新所有当前宿主兼容且存在新版本的已安装官方插件（第三方插件保留独立信任确认，不静默批量升级）。
+pub async fn update_all_compatible_official_plugins() -> CommandResult<PluginCatalogPayload> {
+    let candidates: Vec<(String, String)> = inspect_plugin_catalog()
+        .into_iter()
+        .filter(|p| p.state.is_installed() && p.official && p.update_available.is_some())
+        .map(|p| (p.id, p.name))
+        .collect();
+
+    if candidates.is_empty() {
+        return ok(
+            "所有已安装官方插件均已是当前主体兼容的最新版本。",
+            build_catalog_payload(),
+        );
+    }
+
+    let mut updated_labels = Vec::new();
+    let mut errors = Vec::new();
+
+    for (pid, pname) in candidates {
+        match install_plugin_from_catalog(&pid, Some("official")).await {
+            Ok(manifest) => {
+                if is_plugin_enabled(&manifest.id) {
+                    sync_single_plugin_caches(&manifest.id).await;
+                    if manifest.id == "codex" {
+                        crate::auto_takeover::apply_enabled(crate::auto_takeover::is_enabled());
+                    }
+                }
+                updated_labels.push(format!("{} v{}", manifest.name, manifest.version));
+            }
+            Err(err) => {
+                errors.push(format!("{pname}: {err:#}"));
+            }
+        }
+    }
+
+    let payload = build_catalog_payload();
+    if errors.is_empty() {
+        ok(
+            format!(
+                "已一键更新 {} 个官方插件：{}。",
+                updated_labels.len(),
+                updated_labels.join("、")
+            ),
+            payload,
+        )
+    } else {
+        failed(
+            format!(
+                "批量更新完成（成功 {} 个，失败 {} 个）：{}",
+                updated_labels.len(),
+                errors.len(),
+                errors.join("；")
+            ),
+            payload,
+        )
+    }
+}
+
+/// 手动将指定已安装插件回退至本地 `rollback/<id>/` 保存的上一可用版本。
+pub async fn rollback_provider_plugin(
+    plugin_id: String,
+) -> CommandResult<PluginCatalogPayload> {
+    let trimmed = plugin_id.trim().to_string();
+    match rollback_installed_plugin(&trimmed).await {
+        Ok(manifest) => {
+            if is_plugin_enabled(&manifest.id) {
+                sync_single_plugin_caches(&manifest.id).await;
+                if manifest.id == "codex" {
+                    crate::auto_takeover::apply_enabled(crate::auto_takeover::is_enabled());
+                }
             }
             let payload = build_catalog_payload();
             ok(
                 format!(
-                    "已下载安装并启用「{}」(v{}) 插件。",
+                    "已将「{}」插件回退至上一版本 v{}。",
                     manifest.name, manifest.version
                 ),
                 payload,
@@ -242,5 +335,304 @@ pub async fn delete_custom_plugin_source(
             ok("已移除自定义插件仓库源。", build_catalog_payload())
         }
         Err(err) => failed(format!("{err:#}"), build_catalog_payload()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn crc32_bytes(data: &[u8]) -> u32 {
+        let mut c: u32 = 0xffff_ffff;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32_bytes(data);
+            let len = data.len() as u32;
+            let name_b = name.as_bytes();
+            let nlen = name_b.len() as u16;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x5821u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x5821u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&((0o100755u32) << 16).to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn build_mock_plugin_zip(id: &str, ver: &str, min_host: &str) -> Vec<u8> {
+        let manifest = format!(
+            r#"{{
+                "apiVersion": 1,
+                "id": "{id}",
+                "name": "Plugin {id}",
+                "vendor": "Swivox",
+                "version": "{ver}",
+                "minHostVersion": "{min_host}",
+                "entrypoint": {{ "any": "bin/worker.sh" }},
+                "supportedPlatforms": ["macOS", "Linux"],
+                "uiMode": "standard"
+            }}"#
+        );
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$req_id" ] && req_id=1
+  case "$line" in
+    *'"plugin.ping"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"pong":true,"apiVersion":1}}\n' "$req_id"
+      ;;
+    *'"lifecycle.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"shutdown":true}}\n' "$req_id"
+      exit 0
+      ;;
+    *'"host.detect"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"found":true,"running":false}}\n' "$req_id"
+      ;;
+    *'"host.runtime_summary"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountOrProfileCount":0,"homeDir":"/tmp","running":false}}\n' "$req_id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$req_id"
+      ;;
+  esac
+done
+"#;
+        build_stored_zip(&[
+            ("plugin.json", manifest.as_bytes()),
+            ("bin/worker.sh", script.as_bytes()),
+        ])
+    }
+
+    struct ScopedEnv {
+        prev_state: Option<std::ffi::OsString>,
+        prev_idx: Option<std::ffi::OsString>,
+        prev_settings: Option<PathBuf>,
+    }
+
+    impl ScopedEnv {
+        fn enter(state_dir: &Path, idx_path: &Path) -> Self {
+            let prev_state = std::env::var_os("SWIVOX_STATE_DIR");
+            let prev_idx = std::env::var_os("SWIVOX_PLUGIN_INDEX_URL");
+            unsafe {
+                std::env::set_var("SWIVOX_STATE_DIR", state_dir);
+                std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", idx_path);
+            }
+            let prev_settings = swivox_core::paths::set_settings_path_for_tests(Some(
+                state_dir.join("settings.json"),
+            ));
+            Self {
+                prev_state,
+                prev_idx,
+                prev_settings,
+            }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            swivox_core::paths::set_settings_path_for_tests(self.prev_settings.take());
+            unsafe {
+                match &self.prev_state {
+                    Some(v) => std::env::set_var("SWIVOX_STATE_DIR", v),
+                    None => std::env::remove_var("SWIVOX_STATE_DIR"),
+                }
+                match &self.prev_idx {
+                    Some(v) => std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", v),
+                    None => std::env::remove_var("SWIVOX_PLUGIN_INDEX_URL"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_all_compatible_official_plugins_skips_third_party_and_incompatible_entries_and_rollback_restores() {
+        let _lock = crate::commands::lock_global_state_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let feed_dir = temp.path().join("feed");
+        std::fs::create_dir_all(&feed_dir).unwrap();
+
+        let gem_030 = build_mock_plugin_zip("gemini", "0.3.0", "0.2.0");
+        let gem_031 = build_mock_plugin_zip("gemini", "0.3.1", "0.2.0");
+        let agy_030 = build_mock_plugin_zip("antigravity", "0.3.0", "0.2.0");
+        let agy_040_incompat = build_mock_plugin_zip("antigravity", "0.4.0", "99.0.0");
+        let tp_010 = build_mock_plugin_zip("community-tp", "0.1.0", "0.2.0");
+        let tp_020 = build_mock_plugin_zip("community-tp", "0.2.0", "0.2.0");
+
+        std::fs::write(feed_dir.join("gemini-031.zip"), &gem_031).unwrap();
+        std::fs::write(feed_dir.join("agy-040.zip"), &agy_040_incompat).unwrap();
+        std::fs::write(feed_dir.join("tp-020.zip"), &tp_020).unwrap();
+
+        let official_idx = feed_dir.join("official-index.json");
+        std::fs::write(
+            &official_idx,
+            r#"{
+                "schemaVersion": 1,
+                "repository": "aurorax-neo/swivox",
+                "plugins": [
+                    {
+                        "id": "gemini",
+                        "name": "Gemini",
+                        "vendor": "Google",
+                        "version": "0.3.1",
+                        "official": true,
+                        "minHostVersion": "0.2.0",
+                        "packages": { "any": { "url": "gemini-031.zip" } }
+                    },
+                    {
+                        "id": "antigravity",
+                        "name": "Antigravity",
+                        "vendor": "Google DeepMind",
+                        "version": "0.4.0",
+                        "official": true,
+                        "minHostVersion": "99.0.0",
+                        "packages": { "any": { "url": "agy-040.zip" } }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let tp_idx = feed_dir.join("tp-index.json");
+        std::fs::write(
+            &tp_idx,
+            r#"{
+                "schemaVersion": 1,
+                "plugins": [
+                    {
+                        "id": "community-tp",
+                        "name": "Community TP",
+                        "vendor": "3P",
+                        "version": "0.2.0",
+                        "minHostVersion": "0.2.0",
+                        "packages": { "any": { "url": "tp-020.zip" } }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::enter(temp.path(), &official_idx);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            swivox_core::plugin_installer::install_plugin_from_zip_bytes(&gem_030, None, "official")
+                .unwrap();
+            swivox_core::plugin_installer::install_plugin_from_zip_bytes(&agy_030, None, "official")
+                .unwrap();
+            swivox_core::plugin_installer::install_plugin_from_zip_bytes(
+                &tp_010,
+                None,
+                "source:Community",
+            )
+            .unwrap();
+            upsert_plugin_source("Community", &tp_idx.display().to_string()).unwrap();
+            refresh_remote_plugin_catalog(true).await.unwrap();
+
+            // Batch official update: updates gemini (0.3.0 -> 0.3.1), skips antigravity (RequiresHostUpgrade 99.0.0), skips 3p community-tp!
+            let batch_res = update_all_compatible_official_plugins().await;
+            assert_eq!(batch_res.status, "ok", "batch msg: {}", batch_res.message);
+
+            let gem_after = batch_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "gemini")
+                .unwrap();
+            assert_eq!(gem_after.version, "0.3.1");
+            assert_eq!(gem_after.rollback_version.as_deref(), Some("0.3.0"));
+
+            let agy_after = batch_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "antigravity")
+                .unwrap();
+            assert_eq!(agy_after.version, "0.3.0");
+
+            let tp_after = batch_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "community-tp")
+                .unwrap();
+            assert_eq!(
+                tp_after.version, "0.1.0",
+                "3rd-party plugin must not be silently batch-updated without trust dialog"
+            );
+
+            // Rollback command restores gemini back to 0.3.0 and clears rollback_version
+            let rb_res = rollback_provider_plugin("gemini".to_string()).await;
+            assert_eq!(rb_res.status, "ok", "rb msg: {}", rb_res.message);
+            let gem_rb = rb_res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "gemini")
+                .unwrap();
+            assert_eq!(gem_rb.version, "0.3.0");
+            assert_eq!(gem_rb.rollback_version, None);
+
+            swivox_core::plugin_runner::stop_all_plugin_workers().await;
+        });
     }
 }

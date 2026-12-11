@@ -294,4 +294,7 @@ test("CI workflows keep host releases/latest isolated from single-plugin release
   assert.match(pluginWf, /plugins-catalog/);
   assert.match(pluginWf, /--latest=false/);
   assert.doesNotMatch(pluginWf, /--latest(?!=false)/);
+  // Must check `gh release view "$CATALOG_TAG"` first and NOT swallow `gh release download` errors via `if gh release download`
+  assert.doesNotMatch(pluginWf, /if\s+gh\s+release\s+download\s+"\$CATALOG_TAG"/);
+  assert.match(pluginWf, /if\s+gh\s+release\s+view\s+"\$CATALOG_TAG"/);
 });

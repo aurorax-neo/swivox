@@ -496,7 +496,7 @@ pub fn resolve_compatible_remote_release_for_host(
         if !hist_compat.is_compatible() {
             continue;
         }
-        if !hist.packages.is_empty() && hist.resolve_package(platform_target).is_none() {
+        if hist.resolve_package(platform_target).is_none() {
             continue;
         }
         let Some(sem) = SemVer::parse_lenient(&hist.version) else {
@@ -751,13 +751,18 @@ fn smoke_ping_plugin_worker_sync(plugin_id: &str) -> anyhow::Result<()> {
             .build()
             .context("创建插件冒烟自检运行时失败")?;
         rt.block_on(async move {
-            let _: serde_json::Value = crate::plugin_runner::call_plugin_rpc(
-                &id,
-                "plugin.ping",
-                json!({}),
-                Duration::from_secs(5),
-            )
-            .await?;
+            let ping_res: anyhow::Result<serde_json::Value> =
+                crate::plugin_runner::call_plugin_rpc(
+                    &id,
+                    "plugin.ping",
+                    json!({}),
+                    Duration::from_secs(5),
+                )
+                .await;
+            // 必须在当前临时 Runtime 销毁前优雅关闭并从全局 WORKER_POOL 移除冒烟探测进程，
+            // 绝不将绑定在临时 Runtime I/O 驱动上的句柄残留到全局进程池。
+            crate::plugin_runner::stop_plugin_worker(&id).await;
+            ping_res?;
             Ok(())
         })
     })

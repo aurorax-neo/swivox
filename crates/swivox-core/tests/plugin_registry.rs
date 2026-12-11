@@ -67,7 +67,7 @@ fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn fresh_install_starts_as_pure_host_shell_with_zero_installed_plugins() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_scope, state_dir) = ScopedStateDir::new();
 
     assert!(!has_persisted_plugin_registry());
@@ -85,7 +85,7 @@ fn fresh_install_starts_as_pure_host_shell_with_zero_installed_plugins() {
 
 #[test]
 fn rejects_zip_with_path_traversal_or_sha256_mismatch_or_invalid_manifest() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_scope, state_dir) = ScopedStateDir::new();
 
     let valid_manifest = br#"{
@@ -171,7 +171,7 @@ fn rejects_zip_with_path_traversal_or_sha256_mismatch_or_invalid_manifest() {
 
 #[test]
 fn legacy_enabled_registry_without_installed_package_degrades_to_not_installed_with_legacy_data_flag() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_scope, state_dir) = ScopedStateDir::new();
 
     // 模拟从 v0.2.5 升级：已有账号数据 + registry.json 曾记录 Enabled，但尚未下载 installed/<id>/plugin.json
@@ -428,8 +428,22 @@ fn upgrade_creates_rollback_slot_preserves_disabled_state_and_same_version_keeps
             None
         );
 
-        // Upgrade 0.3.0 -> 0.3.1 creates rollback slot 0.3.0
+        // Upgrade 0.3.0 -> 0.3.1 creates rollback slot 0.3.0, cleanly closes the smoke-ping probe (no leaked dead-runtime entry in WORKER_POOL), and leaves live RPC healthy
         install_plugin_from_zip_bytes(&zip_031, None, "official").expect("upgrade 0.3.1");
+        assert_eq!(
+            running_plugin_worker_pid("mock-ver").await,
+            None,
+            "smoke_ping must stop its temporary probe worker instead of leaving a dead-runtime zombie in WORKER_POOL"
+        );
+        let det_after_upgrade: HostClientDetection = call_plugin_rpc(
+            "mock-ver",
+            "host.detect",
+            serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("RPC immediately after local upgrade must succeed without dead-runtime timeout");
+        assert!(det_after_upgrade.found);
         assert_eq!(
             swivox_core::plugin_registry::installed_plugin_manifest("mock-ver")
                 .unwrap()
@@ -590,6 +604,13 @@ fn host_compatibility_falls_back_to_previous_releases_and_flags_blocked_upgrades
                             }}
                         }},
                         "previousReleases": [
+                            {{
+                                "version": "0.3.5",
+                                "apiVersion": 1,
+                                "minHostVersion": "0.2.0",
+                                "releaseTag": "plugin-mock-compat-v0.3.5",
+                                "packages": {{}}
+                            }},
                             {{
                                 "version": "0.3.1",
                                 "apiVersion": 1,

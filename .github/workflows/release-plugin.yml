@@ -238,7 +238,8 @@ jobs:
           set -euo pipefail
           CATALOG_TAG="plugins-catalog"
           mkdir -p catalog-work
-          if gh release download "$CATALOG_TAG" --pattern "plugins-index.json" --dir catalog-work --clobber --repo "$REPO" 2>/dev/null; then
+          if gh release view "$CATALOG_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release download "$CATALOG_TAG" --pattern "plugins-index.json" --dir catalog-work --clobber --repo "$REPO"
             echo "Fetched existing plugins-index.json from $CATALOG_TAG"
           else
             cp plugins/index.json catalog-work/plugins-index.json

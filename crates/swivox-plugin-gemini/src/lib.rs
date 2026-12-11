@@ -1,23 +1,23 @@
 //! Google `/Applications/Gemini.app`（`com.google.GeminiMacOS`）服务商插件实现。
 //!
 //! 能力矩阵：
-//! - 多 Google 账号 OAuth PKCE (`S256`) 登录、重新授权（需二次确认）、弹窗编辑、多选导出（文件 `0600` / 剪贴板）
-//! - Google Cloud Code 5h / 7d 实时配额与点灯人（Lamplighter）`gemini` 隔离客户端监控及 5h 自动点火
-//! - `/Applications/Gemini.app` 免 TUN 隔离代理启动 / 停止 / 重启（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `GRPC_ADDRESS_HTTP_PROXY`）
-//! - 内置 Code Mode（`Contents/Helpers/agy`）共享 `~/.gemini/` 凭据同步（`oauth_creds.json`、`google_accounts.json`、`jetski-standalone-oauth-token`）
+//! - `Gemini.app` 原生 Google OAuth PKCE (`S256`) 多账号登录、重新授权（需二次确认）、弹窗编辑、多选导出（文件 `0600` / 剪贴板）
+//! - `Gemini.app` 独立 5h / 7d 额度与 AI 积分查询（`RobinService/GetUsageInfo`，与 Antigravity `cloudcode-pa` 物理独立）及点灯人（Lamplighter）`gemini` 实时监控
+//! - `/Applications/Gemini.app` 原生 `--refresh_token` 一键账号切换 + 免 TUN 隔离代理启动 / 停止 / 重启
 //! - `~/.gemini/config/mcp_config.json` 可视化 CRUD 与 5 个内置官方 `Contents/Helpers/*_mcp_server` 一键挂载
 //! - `~/.gemini/config/skills/` 技能仓库安装、启停软链与备份恢复
 
 pub mod accounts;
 pub mod mcp;
+pub mod oauth;
 pub mod process;
+pub mod quota;
 pub mod skills;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use swivox_core::antigravity::AntigravityQuotaSnapshot;
 use swivox_plugin_api::{
     HostClientDetection, PluginCacheRootSpec, PluginDescriptor, PluginLamplighterAccount,
     PluginRuntimeSummary, ProviderPlugin,
@@ -28,6 +28,7 @@ use crate::accounts::{
     ensure_fresh_gemini_account_token, load_gemini_state, update_cached_quota_from_lamplighter,
 };
 use crate::process::discover_gemini_installation;
+use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota};
 
 pub struct GeminiProviderPlugin;
 
@@ -45,21 +46,21 @@ impl ProviderPlugin for GeminiProviderPlugin {
             name: "Gemini",
             vendor: "Google",
             version: env!("CARGO_PKG_VERSION"),
-            summary_zh: "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、5h/7d 配额与自动点火、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
-            summary_en: "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) multi-account OAuth, 5h/7d quota & auto-ignition, proxy-free launch, bundled MCP servers & Skills.",
+            summary_zh: "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生一键切号、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
+            summary_en: "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, native account switching, proxy-free launch, bundled MCP servers & Skills.",
             capabilities_zh: &[
-                "Google OAuth PKCE 多账号",
-                "5h / 7d 配额 & 自动点火",
+                "Gemini 原生 OAuth PKCE 多账号",
+                "Gemini 独立 5h / 7d 额度监控",
+                "原生 --refresh_token 一键切号",
                 "Gemini.app 免 TUN 代理启动",
-                "Code Mode (Helpers/agy) 凭据同步",
                 "5 个内置官方 MCP 一键挂载",
                 "~/.gemini/config/skills 管理",
             ],
             capabilities_en: &[
-                "Google OAuth PKCE Accounts",
-                "5h / 7d Quota & Auto-Ignition",
+                "Native Gemini OAuth PKCE Accounts",
+                "Independent 5h / 7d Gemini Quota",
+                "Native --refresh_token Switching",
                 "Proxy-Free Isolated Launch",
-                "Code Mode (Helpers/agy) Sync",
                 "5 Bundled Official MCP Servers",
                 "~/.gemini/config/skills Manager",
             ],
@@ -135,7 +136,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
         let state = load_gemini_state();
         let mut out = Vec::new();
         for acc in &state.accounts {
-            if acc.disabled {
+            if acc.disabled || !acc.is_native_gemini_oauth() {
                 continue;
             }
             let proxy_spec = effective_proxy_for_gemini_account(Some(acc), &state)
@@ -154,7 +155,11 @@ impl ProviderPlugin for GeminiProviderPlugin {
                 chatgpt_account_id: None,
                 google_project_id: acc.token.project_id.clone(),
                 proxy_spec,
-                cached_plan: acc.quota.as_ref().and_then(|q| q.raw_tier_id.clone()),
+                cached_plan: acc
+                    .quota
+                    .as_ref()
+                    .map(|q| q.subscription_tier.clone())
+                    .filter(|s| !s.trim().is_empty()),
             });
         }
         out
@@ -171,6 +176,17 @@ impl ProviderPlugin for GeminiProviderPlugin {
         Ok(Some(updated.token.access_token))
     }
 
+    async fn fetch_lamplighter_quota_json(
+        &self,
+        raw_account_id: &str,
+        access_token: &str,
+        proxy_override: Option<&str>,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let snap = fetch_native_gemini_quota(access_token, proxy_override).await?;
+        update_cached_quota_from_lamplighter(raw_account_id, snap.clone());
+        Ok(Some(serde_json::to_value(snap)?))
+    }
+
     fn cached_lamplighter_quota_json(&self, raw_account_id: &str) -> Option<serde_json::Value> {
         let state = load_gemini_state();
         let quota = state
@@ -182,7 +198,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
     }
 
     fn sync_lamplighter_quota_json(&self, raw_account_id: &str, quota_json: &serde_json::Value) {
-        if let Ok(snap) = serde_json::from_value::<AntigravityQuotaSnapshot>(quota_json.clone()) {
+        if let Ok(snap) = serde_json::from_value::<GeminiQuotaSnapshot>(quota_json.clone()) {
             update_cached_quota_from_lamplighter(raw_account_id, snap);
         }
     }
@@ -218,7 +234,11 @@ mod tests {
         install_bundled_mcp_preset, load_gemini_mcp_snapshot, set_gemini_mcp_config_path_for_tests,
         set_gemini_mcp_server_enabled, upsert_gemini_mcp_server,
     };
-    use crate::process::{GEMINI_MACOS_BUNDLE_ID, inspect_gemini_bundle_at};
+    use crate::oauth::GEMINI_MACOS_CLIENT_KEY;
+    use crate::process::{
+        GEMINI_MACOS_BUNDLE_ID, build_gemini_launch_args, inspect_gemini_bundle_at,
+    };
+    use crate::quota::decode_get_usage_info_response;
     use crate::skills::{load_local_gemini_skills_snapshot, set_gemini_skills_roots_for_tests};
 
     #[test]
@@ -258,6 +278,106 @@ mod tests {
     }
 
     #[test]
+    fn decodes_robin_get_usage_info_protobuf_and_legacy_quota_compat() {
+        fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                if (v & !0x7f) == 0 {
+                    out.push(v as u8);
+                    break;
+                }
+                out.push(((v & 0x7f) as u8) | 0x80);
+                v >>= 7;
+            }
+        }
+        fn push_len_field(out: &mut Vec<u8>, field_num: u64, payload: &[u8]) {
+            push_varint(out, (field_num << 3) | 2);
+            push_varint(out, payload.len() as u64);
+            out.extend_from_slice(payload);
+        }
+        fn encode_timestamp(secs: u64) -> Vec<u8> {
+            let mut ts = Vec::new();
+            push_varint(&mut ts, 1 << 3);
+            push_varint(&mut ts, secs);
+            ts
+        }
+        fn encode_gxu_usage(pool_type: u64, pct_used: f32, reset_secs: u64, title: &str) -> Vec<u8> {
+            let mut gxu = Vec::new();
+            let ts = encode_timestamp(reset_secs);
+            push_len_field(&mut gxu, 1, &ts);
+            // field 2, wire_type 5 (float32)
+            push_varint(&mut gxu, (2 << 3) | 5);
+            gxu.extend_from_slice(&pct_used.to_le_bytes());
+            push_len_field(&mut gxu, 3, title.as_bytes());
+
+            let mut usage = Vec::new();
+            push_varint(&mut usage, 1 << 3);
+            push_varint(&mut usage, pool_type);
+            push_len_field(&mut usage, 2, &gxu);
+            usage
+        }
+
+        let mut resp = Vec::new();
+        // user_tier = 2 (TIER_PRO)
+        push_varint(&mut resp, 2 << 3);
+        push_varint(&mut resp, 2);
+        // GXU_FIVE_HOURLY (1): 25% used => 75% remaining
+        let u5 = encode_gxu_usage(1, 25.0, 1_900_018_000, "5-hour limit");
+        push_len_field(&mut resp, 3, &u5);
+        // GXU_WEEKLY (2): 40% used => 60% remaining
+        let u7 = encode_gxu_usage(2, 40.0, 1_900_600_000, "Weekly limit");
+        push_len_field(&mut resp, 3, &u7);
+        // OVERAGE_CREDITS (3): 850 credits remaining
+        let mut cred_pool = Vec::new();
+        push_varint(&mut cred_pool, 2 << 3);
+        push_varint(&mut cred_pool, 850);
+        push_varint(&mut cred_pool, 3 << 3);
+        push_varint(&mut cred_pool, 1);
+        let mut u_cred = Vec::new();
+        push_varint(&mut u_cred, 1 << 3);
+        push_varint(&mut u_cred, 3);
+        push_len_field(&mut u_cred, 3, &cred_pool);
+        push_len_field(&mut resp, 3, &u_cred);
+
+        let snap = decode_get_usage_info_response(&resp).expect("decode Robin GetUsageInfo");
+        assert_eq!(snap.subscription_tier, "PRO");
+        assert_eq!(snap.raw_tier_name.as_deref(), Some("TIER_PRO"));
+        let w5 = snap.five_hour.expect("5h gxu");
+        assert!((w5.used_percent - 25.0).abs() < 1e-4);
+        assert!((w5.remaining_percent - 75.0).abs() < 1e-4);
+        assert_eq!(w5.reset_at, Some(1_900_018_000));
+        let w7 = snap.weekly.expect("7d gxu");
+        assert!((w7.remaining_percent - 60.0).abs() < 1e-4);
+        let cred = snap.overage_credits.expect("overage credits");
+        assert_eq!(cred.credits_remaining, 850);
+        assert!(cred.use_overage_ai_credits);
+
+        // 旧版误缓存的 Antigravity `groups` JSON 反序列化时自动忽略为 None，不报错、不混显
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "email": "legacy@example.com",
+            "token": {
+                "accessToken": "ya29.old",
+                "refreshToken": "1//old",
+                "expiryTimestamp": 0,
+                "oauthClientKey": "personal"
+            },
+            "quota": {
+                "subscriptionTier": "PRO",
+                "groups": [{"groupId": "claude", "displayName": "Claude / GPT"}]
+            }
+        }"#;
+        let parsed: GeminiAccount = serde_json::from_str(legacy_json).expect("legacy compat");
+        assert!(!parsed.is_native_gemini_oauth());
+        assert!(parsed.quota.is_none());
+
+        assert_eq!(
+            build_gemini_launch_args(Some("1//native_rt")),
+            vec!["--refresh_token=1//native_rt".to_string()]
+        );
+        assert!(build_gemini_launch_args(None).is_empty());
+    }
+
+    #[test]
     fn syncs_dot_gemini_credentials_and_exports_selected_accounts() {
         let tmp = TempDir::new().unwrap();
         let acc_file = tmp.path().join("plugins/gemini/accounts.json");
@@ -277,7 +397,7 @@ mod tests {
                 expiry_timestamp: 1_900_000_000,
                 id_token: Some("eyJ.id".to_string()),
                 project_id: Some("gcp-proj-1".to_string()),
-                oauth_client_key: "personal".to_string(),
+                oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
                 is_gcp_tos: false,
             },
             quota: None,
@@ -301,6 +421,7 @@ mod tests {
         };
         save_gemini_state(&state).unwrap();
         assert_eq!(load_gemini_state().accounts.len(), 2);
+        assert!(acc1.is_native_gemini_oauth());
 
         sync_account_to_dot_gemini_files(&acc1).unwrap();
         assert!(dot_gemini.join("oauth_creds.json").is_file());
@@ -333,7 +454,7 @@ mod tests {
         )
         .unwrap();
 
-        let prev = set_gemini_mcp_config_path_for_tests(Some(mcp_path.clone()));
+        let prev = set_gemini_mcp_config_path_for_tests(Some(mcp_path));
 
         let snap = upsert_gemini_mcp_server(
             GeminiMcpServerEntry {

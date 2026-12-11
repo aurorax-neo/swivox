@@ -180,7 +180,7 @@ pub fn render_multi_launch(store: &Entity<AppStore>, cx: &App) -> impl IntoEleme
                                     "multi-stop-{}",
                                     inst.instance_id
                                 )))
-                                .secondary()
+                                .danger()
                                 .small()
                                 .disabled(!running || pending)
                                 .icon(IconName::PowerOff)

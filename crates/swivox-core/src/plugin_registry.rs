@@ -508,6 +508,21 @@ pub async fn refresh_external_lamplighter_token(
         .await
 }
 
+/// 委托外部扩展插件使用其独立服务端协议（如 `Gemini.app` 原生 `RobinService/GetUsageInfo`）拉取最新配额快照 JSON。
+pub async fn fetch_external_lamplighter_quota_json(
+    plugin_id: &str,
+    raw_account_id: &str,
+    access_token: &str,
+    proxy_override: Option<&str>,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let Some(plugin) = find_registered_plugin(plugin_id) else {
+        return Ok(None);
+    };
+    plugin
+        .fetch_lamplighter_quota_json(raw_account_id, access_token, proxy_override)
+        .await
+}
+
 /// 读取外部扩展插件本地缓存的账号配额快照 JSON。
 pub fn cached_external_lamplighter_quota_json(
     plugin_id: &str,

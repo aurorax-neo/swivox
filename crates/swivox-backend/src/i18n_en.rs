@@ -2523,6 +2523,21 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("暂无匹配的 Gemini Skill。", "No matching Gemini skills found."),
     ("刷新远端清单", "Refresh Remote Catalog"),
     ("本地卸载归档备份", "Local Uninstalled Skill Backups"),
+    ("此账号来自旧版非原生凭据导入，缺少 Gemini.app 独立额度与切号权限。请点击右上角「重新授权」完成 Gemini 原生登录。", "This account was imported from legacy non-native credentials and lacks Gemini.app independent quota and account-switching permissions. Click \"Re-authorize\" to complete native Gemini sign-in."),
+    ("暂无独立额度缓存，点击「刷新配额」拉取 Gemini.app 实时 5h / 7d 额度。", "No independent quota cached yet. Click \"Refresh Quota\" to fetch real-time Gemini.app 5h / 7d limits."),
+    ("当前套餐暂未返回固定 5h / 7d 窗口进度条。", "No fixed 5h / 7d usage progress bar returned for the current plan."),
+    ("Gemini 独立额度", "Gemini Quota"),
+    ("需重新授权", "Re-auth Required"),
+    ("将把「{0}」设为当前激活账号，并通过 Gemini.app 原生 --refresh_token 启动注入机制直接切换主对话窗口与内置 Code Mode (Helpers/agy) 的 Google 登录账号（同时应用该账号专属免 TUN 代理）。", "Set \"{0}\" as the active account and directly switch the signed-in Google account across both Gemini.app's main chat window and bundled Code Mode (Helpers/agy) via native --refresh_token launch injection (applying its TUN-free isolated proxy)."),
+    ("设为默认（下次启动生效）", "Set Default (Next Launch)"),
+    ("暂停此账号参与点灯人独立额度轮询", "Pause Lamplighter independent quota polling for this account"),
+    ("点击上方「OAuth 浏览器登录」授权 Google 账号，即可查询 Gemini.app 独立 5h / 7d 额度并一键切换客户端账号。", "Click \"OAuth Browser Login\" above to authorize a Google account, query independent Gemini.app 5h / 7d quota, and switch client accounts in one click."),
+    ("独立控制 Gemini.app 启动及点灯人额度轮询的网络出口，与 Codex、Antigravity 完全物理隔离", "Independently control egress proxies for Gemini.app launch and Lamplighter quota polling, physically isolated from Codex and Antigravity"),
+    ("Gemini 点灯人独立额度轮询", "Gemini Lamplighter Independent Quota Polling"),
+    ("Gemini.app 独立 5h / 7d 额度实时监控", "Gemini.app Independent 5h / 7d Quota Monitoring"),
+    ("直接轮询 Google Gemini 原生额度接口，与 Antigravity Cloud Code 额度完全物理独立", "Polls Google Gemini's native usage limits endpoint directly, physically separate from Antigravity Cloud Code quotas"),
+    ("独立额度池", "Independent Quota"),
+    ("当前 Gemini 客户端下暂无可监控账号。请先在「Gemini 账号与配额」中完成原生 OAuth 登录（旧导入账号请点击「重新授权」升级）；各客户端额度与监控数据已物理隔离。", "No monitorable Gemini accounts yet. Sign in via native OAuth in \"Gemini Accounts & Quota\" first (click \"Re-authorize\" on legacy imported accounts); each client's quota and monitoring state are physically isolated."),
 ];
 
 pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[

@@ -600,7 +600,7 @@ impl ManagerShell {
                         .when(codex_running, |row| {
                             row.child(
                                 AppButton::new("topbar-stop-codex")
-                                    .secondary()
+                                    .danger()
                                     .small()
                                     .disabled(controls_disabled)
                                     .icon(IconName::PowerOff)
@@ -687,7 +687,7 @@ impl ManagerShell {
                         .when(ag_desktop_running, |row| {
                             row.child(
                                 AppButton::new("topbar-stop-ag-desktop")
-                                    .outline()
+                                    .danger()
                                     .small()
                                     .disabled(ag_pending)
                                     .icon(IconName::PowerOff)
@@ -742,7 +742,7 @@ impl ManagerShell {
                         .when(ag_ide_running, |row| {
                             row.child(
                                 AppButton::new("topbar-stop-ag-ide")
-                                    .outline()
+                                    .danger()
                                     .small()
                                     .disabled(ag_pending)
                                     .icon(IconName::PowerOff)
@@ -810,7 +810,7 @@ impl ManagerShell {
                         .when(gemini_running || gemini_code_mode_running, |row| {
                             row.child(
                                 AppButton::new("topbar-stop-gemini")
-                                    .outline()
+                                    .danger()
                                     .small()
                                     .disabled(gemini_pending)
                                     .icon(IconName::PowerOff)

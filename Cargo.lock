@@ -7795,10 +7795,13 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "chrono",
  "directories",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "swivox-core",
  "swivox-plugin-api",
  "tempfile",

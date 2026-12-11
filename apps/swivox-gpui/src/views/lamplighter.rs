@@ -563,30 +563,25 @@ impl LamplighterView {
 
     fn render_settings_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let client_id = self.store.read(cx).active_lamplighter_client_id();
-        let is_cloudcode = matches!(client_id.as_str(), "antigravity" | "gemini");
-        let cloudcode_title = if client_id == "gemini" {
-            "Gemini.app"
-        } else {
-            "Antigravity"
-        };
+        let is_antigravity = client_id == "antigravity";
+        let is_gemini = client_id == "gemini";
+        let supports_ignition = !is_gemini;
         let enabled = self.draft_cfg.enabled;
         let ig_enabled = self.draft_cfg.ignition_for_client(&client_id).enabled;
         let codex_prov_ig = self.draft_cfg.provider_rule("codex").ignite;
         let cc_gemini_ig = self
             .draft_cfg
-            .is_cloudcode_group_ignite_enabled(&client_id, "Gemini");
+            .is_cloudcode_group_ignite_enabled("antigravity", "Gemini");
         let cc_claude_gpt_ig = self
             .draft_cfg
-            .is_cloudcode_group_ignite_enabled(&client_id, "Claude / GPT");
+            .is_cloudcode_group_ignite_enabled("antigravity", "Claude / GPT");
         let reset_sig = self.draft_cfg.codex_reset_updates.enabled;
         let mcp_en = self.draft_cfg.mcp_enabled;
         let mcp_key = self.draft_cfg.mcp_key.clone();
         let preset_now = self.draft_cfg.webhook.preset.clone();
         let cid_for_sw = client_id.clone();
-        let cid_cc1 = client_id.clone();
-        let cid_cc2 = client_id.clone();
 
-        let group_switches_section: AnyElement = if is_cloudcode {
+        let group_switches_section: AnyElement = if is_antigravity {
             div()
                 .v_flex()
                 .w_full()
@@ -613,7 +608,7 @@ impl LamplighterView {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .child(format!("{cloudcode_title} · {}", t("Gemini 额度组自动点火"))),
+                                        .child(format!("Antigravity · {}", t("Gemini 额度组自动点火"))),
                                 )
                                 .child(
                                     div()
@@ -627,7 +622,7 @@ impl LamplighterView {
                                 .checked(cc_gemini_ig)
                                 .on_click(cx.listener(move |v, checked: &bool, _, cx| {
                                     v.draft_cfg
-                                        .set_cloudcode_group_ignite(&cid_cc1, "Gemini", *checked);
+                                        .set_antigravity_group_ignite("Gemini", *checked);
                                     let cfg = v.collect_config_from_inputs(cx);
                                     v.store
                                         .update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
@@ -657,7 +652,7 @@ impl LamplighterView {
                                         .text_xs()
                                         .font_medium()
                                         .child(format!(
-                                            "{cloudcode_title} · {}",
+                                            "Antigravity · {}",
                                             t("Claude / GPT 额度组自动点火")
                                         )),
                                 )
@@ -672,8 +667,7 @@ impl LamplighterView {
                             Switch::new("ll-prov-ig-ag-claude-gpt")
                                 .checked(cc_claude_gpt_ig)
                                 .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                                    v.draft_cfg.set_cloudcode_group_ignite(
-                                        &cid_cc2,
+                                    v.draft_cfg.set_antigravity_group_ignite(
                                         "Claude / GPT",
                                         *checked,
                                     );
@@ -683,6 +677,39 @@ impl LamplighterView {
                                 })),
                         ),
                 )
+                .into_any_element()
+        } else if is_gemini {
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_3()
+                .rounded(px(8.))
+                .bg(cx.theme().secondary.opacity(0.24))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(t("Gemini.app 独立 5h / 7d 额度实时监控")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("直接轮询 Google Gemini 原生额度接口，与 Antigravity Cloud Code 额度完全物理独立")),
+                        ),
+                )
+                .child(AppBadge::good(t("独立额度池")))
                 .into_any_element()
         } else {
             div()
@@ -786,70 +813,80 @@ impl LamplighterView {
                             .gap_3()
                             .items_center()
                             .flex_wrap()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("自动点火开关：")),
-                                    )
-                                    .child(
-                                        Switch::new("ll-cfg-ig-en")
-                                            .checked(ig_enabled)
-                                            .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                                                v.draft_cfg
-                                                    .ignition_for_client_mut(&cid_for_sw)
-                                                    .enabled = *checked;
-                                                let cfg = v.collect_config_from_inputs(cx);
-                                                v.store.update(cx, |s, cx| {
-                                                    s.save_lamplighter_config(cfg, cx)
-                                                });
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("开始小时：")),
-                                    )
-                                    .child(div().w(px(72.)).child(Input::new(&self.start_hour_input))),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("结束小时：")),
-                                    )
-                                    .child(div().w(px(72.)).child(Input::new(&self.end_hour_input))),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("宽限(分)：")),
-                                    )
-                                    .child(div().w(px(72.)).child(Input::new(&self.end_grace_input))),
-                            )
+                            .when(supports_ignition, |row| {
+                                row.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t("自动点火开关：")),
+                                        )
+                                        .child(
+                                            Switch::new("ll-cfg-ig-en")
+                                                .checked(ig_enabled)
+                                                .on_click(cx.listener(
+                                                    move |v, checked: &bool, _, cx| {
+                                                        v.draft_cfg
+                                                            .ignition_for_client_mut(&cid_for_sw)
+                                                            .enabled = *checked;
+                                                        let cfg = v.collect_config_from_inputs(cx);
+                                                        v.store.update(cx, |s, cx| {
+                                                            s.save_lamplighter_config(cfg, cx)
+                                                        });
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t("开始小时：")),
+                                        )
+                                        .child(
+                                            div().w(px(72.)).child(Input::new(&self.start_hour_input)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t("结束小时：")),
+                                        )
+                                        .child(
+                                            div().w(px(72.)).child(Input::new(&self.end_hour_input)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t("宽限(分)：")),
+                                        )
+                                        .child(
+                                            div().w(px(72.)).child(Input::new(&self.end_grace_input)),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .h_flex()
@@ -1503,7 +1540,7 @@ impl Render for LamplighterView {
                 _ => {
                     let empty_hint = match client_id.as_str() {
                         "antigravity" => t("当前 Antigravity 客户端下暂无可监控账号。请先在「账号管理」中添加或扫描导入 Antigravity 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
-                        "gemini" => t("当前 Gemini 客户端下暂无可监控账号。请先在「Gemini 账号与配额」中添加、从 ~/.gemini 导入或从 Antigravity 同步账号；各客户端账号与点火数据已物理隔离。"),
+                        "gemini" => t("当前 Gemini 客户端下暂无可监控账号。请先在「Gemini 账号与配额」中完成原生 OAuth 登录（旧导入账号请点击「重新授权」升级）；各客户端额度与监控数据已物理隔离。"),
                         _ => t("当前 Codex 客户端下暂无可监控账号。请先在「官方账号」中添加或导入 Codex 账号；各客户端账号与点火数据已物理隔离，互不混排。"),
                     };
 

@@ -86,6 +86,8 @@ pub struct GeminiLaunchOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_applied: Option<String>,
     pub restarted: bool,
+    #[serde(default)]
+    pub account_injected: bool,
 }
 
 fn extract_plist_string_key(raw: &str, key: &str) -> Option<String> {
@@ -338,13 +340,22 @@ pub fn stop_gemini_app(custom_app_path: Option<&str>) -> anyhow::Result<usize> {
     Ok(all_pids.len())
 }
 
-/// 免 TUN 隔离代理启动（或重启）`/Applications/Gemini.app`。
+/// 生成传给 `/Applications/Gemini.app/Contents/MacOS/Gemini` 的原生账号注入参数（`JanusLibWrapperImpl` `--refresh_token=`）。
+pub fn build_gemini_launch_args(active_refresh_token: Option<&str>) -> Vec<String> {
+    match active_refresh_token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rt) => vec![format!("--refresh_token={rt}")],
+        None => Vec::new(),
+    }
+}
+
+/// 免 TUN 隔离代理启动（或重启）`/Applications/Gemini.app`，并可选通过官方内置 `--refresh_token=` 切换激活 Google 账号。
 ///
 /// 通过进程级环境变量同时向 `Contents/MacOS/Gemini` 与其派生的 `Contents/Helpers/agy`
 /// 注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `GRPC_ADDRESS_HTTP_PROXY`，不污染系统全局代理。
 pub fn launch_gemini_app(
     custom_app_path: Option<&str>,
     proxy_spec: Option<&str>,
+    active_refresh_token: Option<&str>,
     restart_if_running: bool,
 ) -> anyhow::Result<GeminiLaunchOutcome> {
     let info = discover_gemini_installation(custom_app_path);
@@ -360,6 +371,9 @@ pub fn launch_gemini_app(
         .clone()
         .context("Gemini.app 可执行文件路径缺失")?;
 
+    let launch_args = build_gemini_launch_args(active_refresh_token);
+    let account_injected = !launch_args.is_empty();
+
     let mut restarted = false;
     if info.running {
         if restart_if_running {
@@ -371,6 +385,7 @@ pub fn launch_gemini_app(
                 executable_path: exe_path,
                 proxy_applied: proxy_spec.map(ToString::to_string),
                 restarted: false,
+                account_injected: false,
             });
         }
     }
@@ -381,6 +396,9 @@ pub fn launch_gemini_app(
     };
 
     let mut cmd = Command::new(&exe_path);
+    if !launch_args.is_empty() {
+        cmd.args(&launch_args);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -431,5 +449,6 @@ pub fn launch_gemini_app(
         executable_path: exe_path,
         proxy_applied: normalized_proxy,
         restarted,
+        account_injected,
     })
 }

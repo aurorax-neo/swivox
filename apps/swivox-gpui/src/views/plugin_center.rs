@@ -121,7 +121,7 @@ fn render_plugin_card(
                 })
                 .into_any_element(),
             AppButton::new(SharedString::from(format!("plugin-disable-{id}")))
-                .outline()
+                .secondary()
                 .small()
                 .icon(IconName::PowerOff)
                 .label(t("关闭插件"))
@@ -131,7 +131,7 @@ fn render_plugin_card(
                 })
                 .into_any_element(),
             AppButton::new(SharedString::from(format!("plugin-uninstall-{id}")))
-                .outline()
+                .danger()
                 .small()
                 .icon(IconName::Trash)
                 .label(t("卸载插件"))
@@ -156,7 +156,7 @@ fn render_plugin_card(
                 })
                 .into_any_element(),
             AppButton::new(SharedString::from(format!("plugin-uninstall-dis-{id}")))
-                .outline()
+                .danger()
                 .small()
                 .icon(IconName::Trash)
                 .label(t("卸载插件"))

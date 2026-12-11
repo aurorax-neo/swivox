@@ -206,40 +206,6 @@ pub fn cancel_gemini_oauth() {
     accounts::cancel_gemini_oauth();
 }
 
-pub async fn import_local_dot_gemini_account() -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::import_from_dot_gemini().await {
-        Ok(acc) => ok(
-            format!("已从 ~/.gemini 导入账号：{}", acc.email),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
-pub fn import_antigravity_accounts_to_gemini() -> CommandResult<GeminiSnapshotPayload> {
-    match accounts::import_from_antigravity_accounts() {
-        Ok(count) => ok(
-            format!("已从 Antigravity 账号池同步导入 {count} 个新 Google 账号（已有同邮箱账号已合并更新）。"),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-        Err(err) => failed(
-            err.to_string(),
-            GeminiSnapshotPayload {
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
-    }
-}
-
 pub async fn import_gemini_accounts_text(raw_text: String) -> CommandResult<GeminiSnapshotPayload> {
     match accounts::import_gemini_tokens_payload(&raw_text).await {
         Ok(list) => ok(
@@ -303,12 +269,12 @@ pub async fn switch_gemini_account(
         Ok(outcome) => {
             let msg = if outcome.restarted_app {
                 format!(
-                    "已切换 Gemini 账号至「{}」并按隔离代理重启 Gemini.app（Code Mode ~/.gemini 凭据已同步）。",
+                    "已切换 Gemini.app 登录账号至「{}」并按隔离代理完成重启。",
                     outcome.account.email
                 )
             } else {
                 format!(
-                    "已切换 Gemini 账号至「{}」（~/.gemini Code Mode 凭据已即时更新）。",
+                    "已将「{}」设为当前默认 Gemini 账号（下次从 Swivox 启动/重启 Gemini.app 时生效）。",
                     outcome.account.email
                 )
             };
@@ -333,7 +299,7 @@ pub async fn refresh_gemini_account_quota(
 ) -> CommandResult<GeminiSnapshotPayload> {
     match accounts::refresh_gemini_account_quota(&account_id).await {
         Ok(_) => ok(
-            "已刷新 Gemini 账号实时配额。",
+            "已刷新 Gemini 独立实时额度。",
             GeminiSnapshotPayload {
                 snapshot: build_gemini_snapshot(),
             },
@@ -351,10 +317,20 @@ pub async fn refresh_all_gemini_quotas() -> CommandResult<GeminiSnapshotPayload>
     let results = accounts::refresh_all_gemini_quotas().await;
     let ok_cnt = results.iter().filter(|(_, r)| r.is_ok()).count();
     let fail_cnt = results.len().saturating_sub(ok_cnt);
-    let msg = if fail_cnt == 0 {
-        format!("已刷新全部 {ok_cnt} 个 Gemini 账号配额。")
-    } else {
-        format!("Gemini 配额刷新完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个。")
+    let first_err = results.iter().find_map(|(_, r)| r.as_ref().err().cloned());
+    if ok_cnt == 0
+        && let Some(err) = first_err
+    {
+        return failed(
+            err,
+            GeminiSnapshotPayload {
+                snapshot: build_gemini_snapshot(),
+            },
+        );
+    }
+    let msg = match first_err {
+        None => format!("已刷新全部 {ok_cnt} 个 Gemini 账号独立额度。"),
+        Some(err) => format!("Gemini 独立额度刷新完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个（{err}）。"),
     };
     ok(
         msg,
@@ -426,39 +402,18 @@ pub fn save_gemini_enhance_settings(
 }
 
 pub async fn launch_gemini_client(restart_if_running: bool) -> CommandResult<GeminiLaunchPayload> {
-    let state = load_gemini_state();
-    let active_acc = state
-        .active_account_id
-        .as_deref()
-        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
-    if let Some(acc) = active_acc {
-        let _ = accounts::sync_account_to_dot_gemini_files(acc);
-    }
-    let proxy = match effective_proxy_for_gemini_account(active_acc, &state) {
-        Ok(p) => p,
-        Err(err) => {
-            return failed(
-                err.to_string(),
-                GeminiLaunchPayload {
-                    outcome: None,
-                    snapshot: build_gemini_snapshot(),
-                },
-            );
-        }
-    };
-    let custom_path = state.custom_app_path.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        process::launch_gemini_app(Some(&custom_path), proxy.as_deref(), restart_if_running)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(outcome)) => {
+    match accounts::launch_active_gemini_client(restart_if_running).await {
+        Ok(outcome) => {
             let proxy_desc = outcome.proxy_applied.as_deref().unwrap_or("system (direct)");
-            let msg = if outcome.restarted {
-                format!("已重启 Gemini.app（代理：{proxy_desc}）。")
+            let acc_suffix = if outcome.account_injected {
+                "，已注入当前激活账号登录态"
             } else {
-                format!("已启动 Gemini.app（代理：{proxy_desc}）。")
+                ""
+            };
+            let msg = if outcome.restarted {
+                format!("已重启 Gemini.app（代理：{proxy_desc}{acc_suffix}）。")
+            } else {
+                format!("已启动 Gemini.app（代理：{proxy_desc}{acc_suffix}）。")
             };
             ok(
                 msg,
@@ -468,13 +423,6 @@ pub async fn launch_gemini_client(restart_if_running: bool) -> CommandResult<Gem
                 },
             )
         }
-        Ok(Err(err)) => failed(
-            err.to_string(),
-            GeminiLaunchPayload {
-                outcome: None,
-                snapshot: build_gemini_snapshot(),
-            },
-        ),
         Err(err) => failed(
             err.to_string(),
             GeminiLaunchPayload {

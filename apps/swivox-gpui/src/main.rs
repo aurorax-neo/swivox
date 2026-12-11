@@ -1258,6 +1258,39 @@ mod visual_audit {
                     });
                 }),
             ),
+            (
+                "23a_plugin_center.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.open_binding_dropdown_for = None;
+                            s.navigate(Route::PluginCenter, cx);
+                        });
+                    });
+                }),
+            ),
+            (
+                "23b_gemini_accounts.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.active_tool = "gemini".to_string();
+                            s.navigate(Route::GeminiAccounts, cx);
+                        });
+                    });
+                }),
+            ),
+            (
+                "23c_gemini_enhance.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.active_tool = "gemini".to_string();
+                            s.navigate(Route::GeminiEnhance, cx);
+                        });
+                    });
+                }),
+            ),
         ];
 
         for (filename, step_fn) in steps {

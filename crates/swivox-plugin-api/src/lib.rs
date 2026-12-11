@@ -160,6 +160,16 @@ pub trait ProviderPlugin: Send + Sync {
         Ok(None)
     }
 
+    /// 点灯人主动配额轮询时，允许插件通过自身独立服务端协议（如 Gemini.app 原生 `RobinService/GetUsageInfo`）拉取最新配额快照 JSON。
+    async fn fetch_lamplighter_quota_json(
+        &self,
+        _raw_account_id: &str,
+        _access_token: &str,
+        _proxy_override: Option<&str>,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
     /// 读取插件本地缓存的配额快照 JSON（供点灯人冷启动尚未完成首轮轮询前即时渲染卡片）。
     fn cached_lamplighter_quota_json(&self, _raw_account_id: &str) -> Option<serde_json::Value> {
         None

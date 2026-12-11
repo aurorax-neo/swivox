@@ -317,16 +317,130 @@ fn parse_epoch_or_rfc3339(val: Option<&Value>) -> Option<i64> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
 }
 
-/// 主动查询单个已支持客户端账号的最新额度组列表（Codex、Antigravity 与 Gemini 支持自动刷新过期 Token）。
+/// 主动查询单个已支持客户端账号的最新额度组列表（Codex、Antigravity 与独立 Gemini.app 均支持自动刷新过期 Token）。
 pub async fn query_credential_quotas(
     cred: &mut UnifiedCredential,
     timeout_secs: u64,
 ) -> anyhow::Result<Vec<RawQuotaGroup>> {
     match cred.provider.as_str() {
         "codex" => query_codex_quota(cred, timeout_secs).await,
-        "antigravity" | "gemini" => query_cloudcode_quota(cred).await,
+        "antigravity" => query_cloudcode_quota(cred).await,
+        "gemini" => query_gemini_native_quota(cred).await,
         other => bail!("不支持的额度监控服务: {other}"),
     }
+}
+
+/// 将 `swivox-plugin-gemini` 产出的独立 `GeminiQuotaSnapshot` JSON 转换为 Lamplighter 单额度组（`5h` + `7d`）。
+pub fn parse_gemini_native_quota_json(val: &Value) -> Option<(RawQuotaGroup, i64)> {
+    // 严格拒绝旧版误混入的 Antigravity `groups` 结构
+    if val.get("groups").is_some()
+        && val.get("fiveHour").is_none()
+        && val.get("weekly").is_none()
+        && val.get("rawTierName").is_none()
+    {
+        return None;
+    }
+
+    let mut windows = Vec::new();
+    if let Some(w5) = val.get("fiveHour")
+        && let Some(rem) = w5.get("remainingPercent").and_then(Value::as_f64)
+    {
+        let reset_at = w5.get("resetAt").and_then(Value::as_i64).filter(|v| *v > 0);
+        windows.push(QuotaWindowReading {
+            id: "five-hour".to_string(),
+            short_label: "5h".to_string(),
+            display_label: "5 小时".to_string(),
+            is_five_hour: true,
+            remaining_percent: rem.clamp(0.0, 100.0),
+            reset_at,
+            window_active: None,
+        });
+    }
+    if let Some(w7) = val.get("weekly")
+        && let Some(rem) = w7.get("remainingPercent").and_then(Value::as_f64)
+    {
+        let reset_at = w7.get("resetAt").and_then(Value::as_i64).filter(|v| *v > 0);
+        windows.push(QuotaWindowReading {
+            id: "seven-day".to_string(),
+            short_label: "7d".to_string(),
+            display_label: "7 天".to_string(),
+            is_five_hour: false,
+            remaining_percent: rem.clamp(0.0, 100.0),
+            reset_at,
+            window_active: None,
+        });
+    }
+
+    let detected_plan = val
+        .get("subscriptionTier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let fetched_at = val.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
+
+    if windows.is_empty() && detected_plan.is_none() {
+        return None;
+    }
+
+    Some((
+        RawQuotaGroup {
+            raw_group_key: "gemini:main".to_string(),
+            source_label: "Gemini".to_string(),
+            windows,
+            detected_plan,
+        },
+        fetched_at,
+    ))
+}
+
+async fn query_gemini_native_quota(
+    cred: &mut UnifiedCredential,
+) -> anyhow::Result<Vec<RawQuotaGroup>> {
+    let effective_proxy = resolve_effective_ignition_proxy_spec(cred);
+    if let Some(fresh_token) = crate::plugin_registry::refresh_external_lamplighter_token(
+        "gemini",
+        &cred.raw_account_id,
+        false,
+        effective_proxy.as_deref(),
+    )
+    .await?
+    {
+        cred.access_token = fresh_token;
+    }
+
+    let mut quota_res = crate::plugin_registry::fetch_external_lamplighter_quota_json(
+        "gemini",
+        &cred.raw_account_id,
+        &cred.access_token,
+        effective_proxy.as_deref(),
+    )
+    .await;
+
+    if quota_res.is_err()
+        && let Ok(Some(forced_token)) =
+            crate::plugin_registry::refresh_external_lamplighter_token(
+                "gemini",
+                &cred.raw_account_id,
+                true,
+                effective_proxy.as_deref(),
+            )
+            .await
+    {
+        cred.access_token = forced_token;
+        quota_res = crate::plugin_registry::fetch_external_lamplighter_quota_json(
+            "gemini",
+            &cred.raw_account_id,
+            &cred.access_token,
+            effective_proxy.as_deref(),
+        )
+        .await;
+    }
+
+    let val = quota_res?.context("Gemini 插件未返回独立额度快照")?;
+    let (group, _) =
+        parse_gemini_native_quota_json(&val).context("解析 Gemini 独立额度快照失败")?;
+    Ok(vec![group])
 }
 
 async fn query_codex_quota(
@@ -475,50 +589,6 @@ async fn query_cloudcode_quota(cred: &mut UnifiedCredential) -> anyhow::Result<V
             }
         }
         s
-    } else if cred.source_kind == "swivox_gemini" {
-        if let Ok(Some(fresh_token)) = crate::plugin_registry::refresh_external_lamplighter_token(
-            "gemini",
-            &cred.raw_account_id,
-            false,
-            effective_proxy.as_deref(),
-        )
-        .await
-        {
-            cred.access_token = fresh_token;
-        }
-        let mut s = crate::antigravity::fetch_antigravity_quota(
-            &cred.access_token,
-            cred.google_project_id.as_deref(),
-            effective_proxy.as_deref(),
-        )
-        .await;
-        if s.is_err()
-            && let Ok(Some(forced_token)) =
-                crate::plugin_registry::refresh_external_lamplighter_token(
-                    "gemini",
-                    &cred.raw_account_id,
-                    true,
-                    effective_proxy.as_deref(),
-                )
-                .await
-        {
-            cred.access_token = forced_token;
-            s = crate::antigravity::fetch_antigravity_quota(
-                &cred.access_token,
-                cred.google_project_id.as_deref(),
-                effective_proxy.as_deref(),
-            )
-            .await;
-        }
-        let snap = s?;
-        if let Ok(val) = serde_json::to_value(&snap) {
-            crate::plugin_registry::sync_external_lamplighter_quota_json(
-                "gemini",
-                &cred.raw_account_id,
-                &val,
-            );
-        }
-        snap
     } else {
         if let Some(ref rt) = cred.refresh_token
             && (cred.access_token.trim().is_empty() || rt.len() > 8)

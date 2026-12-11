@@ -1,6 +1,6 @@
-//! `/Applications/Gemini.app` 多 Google 账号 OAuth PKCE、5h/7d 配额刷新、账号弹窗编辑、多选导出与 `~/.gemini/` Code Mode 凭据同步。
+//! `/Applications/Gemini.app` 多 Google 账号原生 OAuth PKCE、独立 5h/7d 配额刷新、原生 `--refresh_token` 切号、账号弹窗编辑、多选导出与 `~/.gemini/` Code Mode 凭据同步。
 //!
-//! 隔离持久化于 `~/.swivox/plugins/gemini/accounts.json`（与 Antigravity 账号池物理隔离，支持一键互导）。
+//! 隔离持久化于 `~/.swivox/plugins/gemini/accounts.json`（与 Antigravity 账号池物理隔离）。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -10,16 +10,24 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swivox_core::antigravity::{
-    AntigravityOAuthStartResponse, AntigravityQuotaSnapshot, AntigravityTokenData,
-    DotGeminiCredentialWriteInput, TOKEN_REFRESH_SKEW_SECONDS, cancel_pending_oauth_session,
-    complete_manual_oauth_callback, fetch_antigravity_quota,
-    oauth::{ExchangedGoogleTokens, GoogleUserInfo},
-    read_dot_gemini_credential_files_in, refresh_google_access_token, start_oauth_login_with_hint,
-    wait_for_oauth_callback, write_dot_gemini_credential_files_in,
+    AntigravityOAuthStartResponse, AntigravityTokenData, DotGeminiCredentialWriteInput,
+    TOKEN_REFRESH_SKEW_SECONDS, oauth::GoogleUserInfo, oauth::fetch_google_userinfo,
+    write_dot_gemini_credential_files_in,
 };
 use uuid::Uuid;
 
-use crate::process::{discover_gemini_installation, launch_gemini_app, resolve_gemini_launch_proxy, validate_proxy_url};
+use crate::oauth::{
+    GEMINI_MACOS_CLIENT_KEY, NativeGeminiExchangedTokens, cancel_native_gemini_oauth,
+    complete_native_gemini_manual_callback, refresh_native_gemini_access_token,
+    start_native_gemini_oauth_with_hint, wait_native_gemini_oauth_callback,
+};
+use crate::process::{
+    GeminiLaunchOutcome, discover_gemini_installation, launch_gemini_app,
+    resolve_gemini_launch_proxy, validate_proxy_url,
+};
+use crate::quota::{
+    GeminiQuotaSnapshot, deserialize_optional_gemini_quota, fetch_native_gemini_quota,
+};
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -70,8 +78,12 @@ pub struct GeminiAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub token: AntigravityTokenData,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<AntigravityQuotaSnapshot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_gemini_quota"
+    )]
+    pub quota: Option<GeminiQuotaSnapshot>,
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +96,16 @@ pub struct GeminiAccount {
     pub created_at: i64,
     #[serde(default)]
     pub last_used: i64,
+}
+
+impl GeminiAccount {
+    /// 判断该账号是否已使用 `Gemini.app` 原生 OAuth 客户端（`839509190550-...`）签发凭据。
+    pub fn is_native_gemini_oauth(&self) -> bool {
+        self.token
+            .oauth_client_key
+            .trim()
+            .eq_ignore_ascii_case(GEMINI_MACOS_CLIENT_KEY)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,7 +180,7 @@ pub struct ExportedGeminiAccountItem {
 }
 
 fn default_client_key() -> String {
-    "personal".to_string()
+    GEMINI_MACOS_CLIENT_KEY.to_string()
 }
 
 pub fn load_gemini_state() -> GeminiPluginState {
@@ -214,7 +236,7 @@ fn upsert_account_unlocked(
     email: String,
     name: Option<String>,
     token: AntigravityTokenData,
-    quota: Option<AntigravityQuotaSnapshot>,
+    quota: Option<GeminiQuotaSnapshot>,
 ) -> GeminiAccount {
     let now = Utc::now().timestamp();
     let clean_email = email.trim().to_string();
@@ -223,19 +245,17 @@ fn upsert_account_unlocked(
         .iter_mut()
         .find(|a| a.email.eq_ignore_ascii_case(&clean_email))
     {
+        let was_native = existing.is_native_gemini_oauth();
+        let prev_pid = existing.token.project_id.clone();
         existing.email = clean_email;
         if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
             existing.name = Some(n);
         }
-        let prev_pid = existing.token.project_id.clone();
         existing.token = token;
         if existing.token.project_id.is_none() {
-            existing.token.project_id = quota
-                .as_ref()
-                .and_then(|q| q.project_id.clone())
-                .or(prev_pid);
+            existing.token.project_id = prev_pid;
         }
-        if quota.is_some() {
+        if quota.is_some() || !was_native {
             existing.quota = quota;
         }
         existing.disabled = false;
@@ -248,16 +268,12 @@ fn upsert_account_unlocked(
     }
 
     let id = Uuid::new_v4().to_string();
-    let mut tok = token;
-    if tok.project_id.is_none() {
-        tok.project_id = quota.as_ref().and_then(|q| q.project_id.clone());
-    }
     let acc = GeminiAccount {
         id: id.clone(),
         email: clean_email,
         name: name.filter(|s| !s.trim().is_empty()),
         label: None,
-        token: tok,
+        token,
         quota,
         proxy_mode: "inherit".to_string(),
         egress_proxy_url: None,
@@ -273,9 +289,9 @@ fn upsert_account_unlocked(
     acc
 }
 
-/// 启动 Gemini Google OAuth PKCE (`S256`) 登录或指定账号重新授权（自动透传 `login_hint`）。
+/// 启动 `Gemini.app` 原生 Google OAuth PKCE (`S256`) 登录或指定账号重新授权（自动透传 `login_hint`）。
 pub async fn start_gemini_oauth(
-    client_key: Option<&str>,
+    _client_key: Option<&str>,
     reauth_account_id: Option<&str>,
 ) -> anyhow::Result<AntigravityOAuthStartResponse> {
     let state = load_gemini_state();
@@ -284,15 +300,11 @@ pub async fn start_gemini_oauth(
         .filter(|s| !s.is_empty())
         .and_then(|id| state.accounts.iter().find(|a| a.id == id));
     let login_hint = target_acc.map(|a| a.email.as_str());
-    let effective_client_key = client_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| target_acc.map(|a| a.token.oauth_client_key.as_str()));
-    start_oauth_login_with_hint(effective_client_key, login_hint).await
+    start_native_gemini_oauth_with_hint(login_hint).await
 }
 
 async fn finalize_oauth_exchange(
-    tokens: ExchangedGoogleTokens,
+    tokens: NativeGeminiExchangedTokens,
     user: GoogleUserInfo,
 ) -> anyhow::Result<GeminiAccount> {
     let state_snapshot = load_gemini_state();
@@ -301,34 +313,37 @@ async fn finalize_oauth_exchange(
         .iter()
         .find(|a| a.email.eq_ignore_ascii_case(&user.email));
     let proxy = effective_proxy_for_gemini_account(existing, &state_snapshot).unwrap_or(None);
-    let hint_pid = existing.and_then(|a| a.token.project_id.as_deref());
-    let quota = fetch_antigravity_quota(&tokens.access_token, hint_pid, proxy.as_deref())
+    let quota = fetch_native_gemini_quota(&tokens.access_token, proxy.as_deref())
         .await
         .ok();
-    let project_id = quota
-        .as_ref()
-        .and_then(|q| q.project_id.clone())
-        .or_else(|| existing.and_then(|a| a.token.project_id.clone()));
+    let project_id = existing.and_then(|a| a.token.project_id.clone());
     let token = AntigravityTokenData {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
         expiry_timestamp: tokens.expiry_timestamp,
         id_token: tokens.id_token,
         project_id,
-        oauth_client_key: tokens.client_key,
+        oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
         is_gcp_tos: false,
     };
 
-    let _guard = state_lock().lock().ok();
-    let mut state = load_state_unlocked();
-    let saved = upsert_account_unlocked(
-        &mut state,
-        user.email.clone(),
-        user.display_name(),
-        token,
-        quota,
-    );
-    save_state_unlocked(&state)?;
+    let (saved, is_active) = {
+        let _guard = state_lock().lock().ok();
+        let mut state = load_state_unlocked();
+        let saved = upsert_account_unlocked(
+            &mut state,
+            user.email.clone(),
+            user.display_name(),
+            token,
+            quota,
+        );
+        save_state_unlocked(&state)?;
+        let is_active = state.active_account_id.as_deref() == Some(saved.id.as_str());
+        (saved, is_active)
+    };
+    if is_active {
+        let _ = sync_account_to_dot_gemini_files(&saved);
+    }
     Ok(saved)
 }
 
@@ -337,10 +352,9 @@ pub async fn complete_gemini_oauth_wait(
     target_account_id: Option<&str>,
 ) -> anyhow::Result<GeminiAccount> {
     let state = load_gemini_state();
-    let target_acc = target_account_id
-        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+    let target_acc = target_account_id.and_then(|id| state.accounts.iter().find(|a| a.id == id));
     let proxy = effective_proxy_for_gemini_account(target_acc, &state).unwrap_or(None);
-    let (tokens, user) = wait_for_oauth_callback(login_id, proxy.as_deref()).await?;
+    let (tokens, user) = wait_native_gemini_oauth_callback(login_id, proxy.as_deref()).await?;
     finalize_oauth_exchange(tokens, user).await
 }
 
@@ -349,74 +363,21 @@ pub async fn complete_gemini_oauth_manual(
     target_account_id: Option<&str>,
 ) -> anyhow::Result<GeminiAccount> {
     let state = load_gemini_state();
-    let target_acc = target_account_id
-        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+    let target_acc = target_account_id.and_then(|id| state.accounts.iter().find(|a| a.id == id));
     let proxy = effective_proxy_for_gemini_account(target_acc, &state).unwrap_or(None);
     let (tokens, user) =
-        complete_manual_oauth_callback(callback_url_or_code, proxy.as_deref()).await?;
+        complete_native_gemini_manual_callback(callback_url_or_code, proxy.as_deref()).await?;
     finalize_oauth_exchange(tokens, user).await
 }
 
 pub fn cancel_gemini_oauth() {
-    cancel_pending_oauth_session();
-}
-
-/// 从本机 `~/.gemini/`（`jetski-standalone-oauth-token` / `oauth_creds.json`）导入当前登录账号。
-pub async fn import_from_dot_gemini() -> anyhow::Result<GeminiAccount> {
-    let dir = effective_dot_gemini_dir();
-    let found = read_dot_gemini_credential_files_in(&dir)
-        .with_context(|| format!("未在 {} 中检测到有效的 Google OAuth 凭据文件", dir.display()))?;
-    import_single_refresh_token(
-        &found.refresh_token,
-        found.email.as_deref(),
-        found.project_id.as_deref(),
-        None,
-    )
-    .await
-}
-
-/// 一键将本机已登录的 Antigravity Google 账号同步导入到 Gemini 插件独立账号池（零重复浏览器登录）。
-pub fn import_from_antigravity_accounts() -> anyhow::Result<usize> {
-    let ag_state = swivox_core::antigravity::load_antigravity_state();
-    if ag_state.accounts.is_empty() {
-        bail!("当前 Antigravity 账号池为空，无可导入的 Google 账号。");
-    }
-    let _guard = state_lock().lock().ok();
-    let mut state = load_state_unlocked();
-    let mut imported = 0usize;
-    for ag in ag_state.accounts {
-        if ag.token.refresh_token.trim().is_empty() {
-            continue;
-        }
-        let existed = state
-            .accounts
-            .iter()
-            .any(|a| a.email.eq_ignore_ascii_case(&ag.email));
-        let acc = upsert_account_unlocked(
-            &mut state,
-            ag.email,
-            ag.name,
-            ag.token,
-            ag.quota,
-        );
-        if !existed {
-            if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == acc.id) {
-                slot.label = ag.label;
-                slot.proxy_mode = ag.proxy_mode;
-                slot.egress_proxy_url = ag.egress_proxy_url;
-            }
-            imported += 1;
-        }
-    }
-    save_state_unlocked(&state)?;
-    Ok(imported)
+    cancel_native_gemini_oauth();
 }
 
 async fn import_single_refresh_token(
     refresh_token: &str,
     hint_email: Option<&str>,
     hint_project_id: Option<&str>,
-    client_key: Option<&str>,
 ) -> anyhow::Result<GeminiAccount> {
     let rt = refresh_token.trim();
     if rt.is_empty() {
@@ -424,34 +385,27 @@ async fn import_single_refresh_token(
     }
     let state_snapshot = load_gemini_state();
     let proxy = effective_proxy_for_gemini_account(None, &state_snapshot).unwrap_or(None);
-    let refreshed = refresh_google_access_token(rt, client_key, proxy.as_deref()).await?;
+    let refreshed = refresh_native_gemini_access_token(rt, proxy.as_deref()).await?;
 
     let email = match hint_email.map(str::trim).filter(|s| !s.is_empty()) {
         Some(e) => e.to_string(),
         None => {
-            swivox_core::antigravity::oauth::fetch_google_userinfo(
-                &refreshed.access_token,
-                proxy.as_deref(),
-            )
-            .await?
-            .email
+            fetch_google_userinfo(&refreshed.access_token, proxy.as_deref())
+                .await?
+                .email
         }
     };
-    let quota = fetch_antigravity_quota(&refreshed.access_token, hint_project_id, proxy.as_deref())
+    let quota = fetch_native_gemini_quota(&refreshed.access_token, proxy.as_deref())
         .await
         .ok();
-    let project_id = quota
-        .as_ref()
-        .and_then(|q| q.project_id.clone())
-        .or_else(|| hint_project_id.map(ToString::to_string));
 
     let token = AntigravityTokenData {
         access_token: refreshed.access_token,
         refresh_token: refreshed.refresh_token,
         expiry_timestamp: refreshed.expiry_timestamp,
         id_token: refreshed.id_token,
-        project_id,
-        oauth_client_key: refreshed.client_key,
+        project_id: hint_project_id.map(ToString::to_string),
+        oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
         is_gcp_tos: false,
     };
 
@@ -462,13 +416,12 @@ async fn import_single_refresh_token(
     Ok(saved)
 }
 
-/// 导入单条或多条 `refresh_token` / JSON 备份文件文本。
+/// 导入单条或多条 `Gemini.app` 原生 `refresh_token` / JSON 备份文件文本。
 pub async fn import_gemini_tokens_payload(raw: &str) -> anyhow::Result<Vec<GeminiAccount>> {
     struct ImportCandidate {
         refresh_token: String,
         email: Option<String>,
         project_id: Option<String>,
-        client_key: Option<String>,
     }
 
     let trimmed = raw.trim();
@@ -505,17 +458,10 @@ pub async fn import_gemini_tokens_payload(raw: &str) -> anyhow::Result<Vec<Gemin
                     .or_else(|| item.pointer("/token/projectId"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let ckey = item
-                    .get("oauthClientKey")
-                    .or_else(|| item.get("oauth_client_key"))
-                    .or_else(|| item.pointer("/token/oauthClientKey"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
                 candidates.push(ImportCandidate {
                     refresh_token: rt.to_string(),
                     email,
                     project_id: pid,
-                    client_key: ckey,
                 });
             }
         } else if let Some(rt) = val
@@ -532,7 +478,6 @@ pub async fn import_gemini_tokens_payload(raw: &str) -> anyhow::Result<Vec<Gemin
                 refresh_token: rt.trim().to_string(),
                 email,
                 project_id: None,
-                client_key: None,
             });
         }
     } else {
@@ -543,7 +488,6 @@ pub async fn import_gemini_tokens_payload(raw: &str) -> anyhow::Result<Vec<Gemin
                     refresh_token: tok.to_string(),
                     email: None,
                     project_id: None,
-                    client_key: None,
                 });
             }
         }
@@ -560,7 +504,6 @@ pub async fn import_gemini_tokens_payload(raw: &str) -> anyhow::Result<Vec<Gemin
             &item.refresh_token,
             item.email.as_deref(),
             item.project_id.as_deref(),
-            item.client_key.as_deref(),
         )
         .await
         {
@@ -617,7 +560,7 @@ pub fn export_gemini_accounts_to_file(
     Ok(count)
 }
 
-/// 确保指定 Gemini 账号的 Access Token 处于有效期内；若临期或 `force == true`，刷新并落盘。
+/// 确保指定 Gemini 账号使用原生客户端凭据且 Access Token 处于有效期内；若临期或 `force == true`，刷新并落盘。
 pub async fn ensure_fresh_gemini_account_token(
     account_id: &str,
     force: bool,
@@ -631,6 +574,13 @@ pub async fn ensure_fresh_gemini_account_token(
         .cloned()
         .with_context(|| format!("未找到 Gemini 账号: {account_id}"))?;
 
+    if !acc.is_native_gemini_oauth() {
+        bail!(
+            "账号「{}」使用的是旧版非原生凭据，缺少 Gemini.app 独立额度与切号权限；请点击该账号右侧的「重新授权」完成 Gemini 原生登录。",
+            acc.email
+        );
+    }
+
     let now = Utc::now().timestamp();
     let still_fresh = !force
         && !acc.token.access_token.trim().is_empty()
@@ -643,12 +593,9 @@ pub async fn ensure_fresh_gemini_account_token(
         Some(s) => Some(s.to_string()),
         None => effective_proxy_for_gemini_account(Some(&acc), &state_snapshot)?,
     };
-    let refreshed = refresh_google_access_token(
-        &acc.token.refresh_token,
-        Some(&acc.token.oauth_client_key),
-        resolved_proxy.as_deref(),
-    )
-    .await?;
+    let refreshed =
+        refresh_native_gemini_access_token(&acc.token.refresh_token, resolved_proxy.as_deref())
+            .await?;
 
     let _guard = state_lock().lock().ok();
     let mut state = load_state_unlocked();
@@ -663,50 +610,37 @@ pub async fn ensure_fresh_gemini_account_token(
     if refreshed.id_token.is_some() {
         slot.token.id_token = refreshed.id_token;
     }
-    slot.token.oauth_client_key = refreshed.client_key;
+    slot.token.oauth_client_key = GEMINI_MACOS_CLIENT_KEY.to_string();
     let updated = slot.clone();
     save_state_unlocked(&state)?;
     Ok(updated)
 }
 
-/// 刷新单个 Gemini 账号的 5h / 7d Cloud Code 实时配额并落盘。
+/// 刷新单个 Gemini 账号的独立 5h / 7d（`RobinService/GetUsageInfo`）实时额度并落盘。
 pub async fn refresh_gemini_account_quota(
     account_id: &str,
-) -> anyhow::Result<AntigravityQuotaSnapshot> {
+) -> anyhow::Result<GeminiQuotaSnapshot> {
     let mut acc = ensure_fresh_gemini_account_token(account_id, false, None).await?;
     let state_snapshot = load_gemini_state();
     let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_snapshot)?;
 
-    let mut snap_res = fetch_antigravity_quota(
-        &acc.token.access_token,
-        acc.token.project_id.as_deref(),
-        proxy.as_deref(),
-    )
-    .await;
+    let mut snap_res = fetch_native_gemini_quota(&acc.token.access_token, proxy.as_deref()).await;
     if snap_res.is_err() {
         acc = ensure_fresh_gemini_account_token(account_id, true, proxy.as_deref()).await?;
-        snap_res = fetch_antigravity_quota(
-            &acc.token.access_token,
-            acc.token.project_id.as_deref(),
-            proxy.as_deref(),
-        )
-        .await;
+        snap_res = fetch_native_gemini_quota(&acc.token.access_token, proxy.as_deref()).await;
     }
     let snap = snap_res?;
 
     let _guard = state_lock().lock().ok();
     let mut state = load_state_unlocked();
     if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == account_id) {
-        if let Some(ref pid) = snap.project_id {
-            slot.token.project_id = Some(pid.clone());
-        }
         slot.quota = Some(snap.clone());
         save_state_unlocked(&state)?;
     }
     Ok(snap)
 }
 
-pub async fn refresh_all_gemini_quotas() -> Vec<(String, Result<AntigravityQuotaSnapshot, String>)> {
+pub async fn refresh_all_gemini_quotas() -> Vec<(String, Result<GeminiQuotaSnapshot, String>)> {
     let ids: Vec<String> = load_gemini_state()
         .accounts
         .into_iter()
@@ -731,13 +665,10 @@ pub async fn refresh_all_gemini_quotas() -> Vec<(String, Result<AntigravityQuota
     results
 }
 
-pub fn update_cached_quota_from_lamplighter(account_id: &str, snap: AntigravityQuotaSnapshot) {
+pub fn update_cached_quota_from_lamplighter(account_id: &str, snap: GeminiQuotaSnapshot) {
     let _guard = state_lock().lock().ok();
     let mut state = load_state_unlocked();
     if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == account_id) {
-        if let Some(ref pid) = snap.project_id {
-            slot.token.project_id = Some(pid.clone());
-        }
         slot.quota = Some(snap);
         let _ = save_state_unlocked(&state);
     }
@@ -821,7 +752,7 @@ pub fn update_gemini_launch_settings(
     Ok(state)
 }
 
-/// 将指定账号凭据同步写入 `~/.gemini/`（供 `Gemini.app` 内置 Code Mode `Helpers/agy` 立即识别，测试/离线场景跳过网络刷新直接同步）。
+/// 将指定账号凭据同步写入 `~/.gemini/`（供离线 CLI / Code Mode 辅助进程读取）。
 pub fn sync_account_to_dot_gemini_files(account: &GeminiAccount) -> anyhow::Result<PathBuf> {
     let dir = effective_dot_gemini_dir();
     let expiry = if account.token.expiry_timestamp > 0 {
@@ -841,22 +772,81 @@ pub fn sync_account_to_dot_gemini_files(account: &GeminiAccount) -> anyhow::Resu
     Ok(dir)
 }
 
-/// 切换当前激活的 Gemini 账号：
-/// 1. 自动刷新（若即将过期）并将 OAuth 凭据写入 `~/.gemini/{oauth_creds.json, google_accounts.json, jetski-standalone-oauth-token}`；
-/// 2. 更新 `active_account_id`；
-/// 3. 若 `restart_app == true` 且本机已安装 `Gemini.app`，按该账号生效代理重启客户端。
+/// 按当前激活的 Gemini 账号（注入官方内置 `--refresh_token=` 参数与免 TUN 代理）启动或重启 `/Applications/Gemini.app`。
+pub async fn launch_active_gemini_client(
+    restart_if_running: bool,
+) -> anyhow::Result<GeminiLaunchOutcome> {
+    let state = load_gemini_state();
+    let candidate = state
+        .active_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id))
+        .cloned()
+        .or_else(|| {
+            state
+                .accounts
+                .iter()
+                .find(|a| !a.disabled && a.is_native_gemini_oauth())
+                .cloned()
+        });
+
+    let (active_acc, inject_rt) = match candidate {
+        Some(acc) if acc.is_native_gemini_oauth() => {
+            let fresh = ensure_fresh_gemini_account_token(&acc.id, false, None)
+                .await
+                .unwrap_or(acc);
+            let _ = sync_account_to_dot_gemini_files(&fresh);
+            let rt = fresh.token.refresh_token.trim().to_string();
+            let opt_rt = (!rt.is_empty()).then_some(rt);
+            (Some(fresh), opt_rt)
+        }
+        other => (other, None),
+    };
+
+    let state_latest = load_gemini_state();
+    let proxy = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_latest)?;
+    let custom_path = state_latest.custom_app_path.clone();
+
+    tokio::task::spawn_blocking(move || {
+        launch_gemini_app(
+            Some(&custom_path),
+            proxy.as_deref(),
+            inject_rt.as_deref(),
+            restart_if_running,
+        )
+    })
+    .await
+    .context("执行 Gemini.app 启动任务失败")?
+}
+
+/// 切换当前激活的 `Gemini.app` Google 账号：
+/// 1. 校验该账号已通过 `Gemini.app` 原生 OAuth 客户端授权；
+/// 2. 自动刷新（若即将过期）并同步写入 `~/.gemini/`；
+/// 3. 更新 `active_account_id`；
+/// 4. 若 `restart_app == true` 且本机已安装 `Gemini.app`，通过官方内置 `--refresh_token=<token>` + 免 TUN 隔离代理重启 `Gemini.app`，
+///    使主对话窗口与内置 Code Mode (`Helpers/agy`) 立即切换至目标 Google 账号。
 pub async fn switch_gemini_account(
     account_id: &str,
     restart_app: bool,
 ) -> anyhow::Result<GeminiSwitchOutcome> {
-    let acc = match ensure_fresh_gemini_account_token(account_id, false, None).await {
-        Ok(fresh) => fresh,
-        Err(_) => load_gemini_state()
-            .accounts
-            .into_iter()
-            .find(|a| a.id == account_id)
-            .with_context(|| format!("未找到 Gemini 账号: {account_id}"))?,
-    };
+    let snapshot = load_gemini_state();
+    let target = snapshot
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .with_context(|| format!("未找到 Gemini 账号: {account_id}"))?;
+
+    if !target.is_native_gemini_oauth() {
+        bail!(
+            "账号「{}」使用的是旧版非原生凭据，无法用于切换 Gemini.app 登录态；请先点击该账号右侧的「重新授权」完成 Gemini 原生登录。",
+            target.email
+        );
+    }
+
+    let acc = ensure_fresh_gemini_account_token(account_id, false, None)
+        .await
+        .unwrap_or(target);
 
     let synced_dir = sync_account_to_dot_gemini_files(&acc)?;
     let now = Utc::now().timestamp();
@@ -874,22 +864,36 @@ pub async fn switch_gemini_account(
     let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_after)?;
     let mut restarted_app = false;
     if restart_app {
-        let install = discover_gemini_installation(Some(&state_after.custom_app_path));
+        let custom_path = state_after.custom_app_path.clone();
+        let install = discover_gemini_installation(Some(&custom_path));
         if install.found {
-            let outcome = launch_gemini_app(
-                Some(&state_after.custom_app_path),
-                proxy.as_deref(),
-                true,
-            )?;
+            let proxy_clone = proxy.clone();
+            let rt_clone = acc.token.refresh_token.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                launch_gemini_app(
+                    Some(&custom_path),
+                    proxy_clone.as_deref(),
+                    Some(&rt_clone),
+                    true,
+                )
+            })
+            .await
+            .context("重启并切换 Gemini.app 账号任务失败")??;
             restarted_app = outcome.restarted || !install.running;
         }
     }
+
+    let main_window_sso_note = if restarted_app {
+        "已通过 Gemini.app 原生 --refresh_token 注入重启客户端，主对话窗口与内置 Code Mode (Helpers/agy) 均已切换至该 Google 账号。".to_string()
+    } else {
+        "已设为当前默认 Gemini 账号并同步 ~/.gemini/；下次从 Swivox 启动或重启 Gemini.app 时将自动切换至该账号。".to_string()
+    };
 
     Ok(GeminiSwitchOutcome {
         account: acc,
         synced_dot_gemini_dir: synced_dir.display().to_string(),
         restarted_app,
         proxy_applied: proxy,
-        main_window_sso_note: "已同步更新 ~/.gemini/（Code Mode / Helpers/agy 凭据即时生效）；Gemini.app 主对话窗口的网页 SSO 会话受 Apple Team ID 钥匙串隔离保护，如需同步切换主窗口聊天账号请在应用右上角切换 Google 会话。".to_string(),
+        main_window_sso_note,
     })
 }

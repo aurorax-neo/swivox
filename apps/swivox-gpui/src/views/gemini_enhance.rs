@@ -218,10 +218,13 @@ impl Render for GeminiEnhanceView {
                             .child(
                                 div()
                                     .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
                                             .h_flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(
@@ -256,7 +259,7 @@ impl Render for GeminiEnhanceView {
                                     .when(running || agy_running, |r| {
                                         r.child(
                                             AppButton::new("gem-enh-stop")
-                                                .outline()
+                                                .danger()
                                                 .small()
                                                 .disabled(pending)
                                                 .icon(IconName::PowerOff)
@@ -353,6 +356,8 @@ impl Render for GeminiEnhanceView {
                             .child(
                                 div()
                                     .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -364,7 +369,7 @@ impl Render for GeminiEnhanceView {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(t("独立控制 Gemini.app 启动及点灯人自动点火的网络出口，与 Codex、Antigravity 完全物理隔离")),
+                                            .child(t("独立控制 Gemini.app 启动及点灯人额度轮询的网络出口，与 Codex、Antigravity 完全物理隔离")),
                                     ),
                             )
                             .child(
@@ -440,7 +445,7 @@ impl Render for GeminiEnhanceView {
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .child(t("Gemini 点灯人监控与自动点火")),
+                                            .child(t("Gemini 点灯人独立额度轮询")),
                                     )
                                     .child(AppBadge::info(format!(
                                         "{}: {eff_ig_proxy}",

@@ -201,6 +201,7 @@ pub fn get_lamplighter_snapshot_for_client(
             let rule = cfg.provider_rule(&cred.provider);
             let gkey = format!("{}:{}:{}:main", cred.provider, cred.account_key, cred.provider);
             let mut wins = Vec::new();
+            let mut cached_fetched_at = 0i64;
             if cred.source_kind == "swivox_codex" {
                 let official = crate::official_accounts::load_official_accounts_state();
                 if let Some(acc) = official.accounts.iter().find(|a| a.id == cred.raw_account_id)
@@ -229,21 +230,22 @@ pub fn get_lamplighter_snapshot_for_client(
                         });
                     }
                 }
-            } else if matches!(cred.source_kind, "swivox_ag" | "swivox_gemini") {
-                let cached_q: Option<crate::antigravity::AntigravityQuotaSnapshot> =
-                    if cred.source_kind == "swivox_ag" {
-                        crate::antigravity::load_antigravity_state()
-                            .accounts
-                            .into_iter()
-                            .find(|a| a.id == cred.raw_account_id)
-                            .and_then(|a| a.quota)
-                    } else {
-                        crate::plugin_registry::cached_external_lamplighter_quota_json(
-                            "gemini",
-                            &cred.raw_account_id,
-                        )
-                        .and_then(|v| serde_json::from_value(v).ok())
-                    };
+            } else if cred.source_kind == "swivox_gemini" {
+                if let Some(val) = crate::plugin_registry::cached_external_lamplighter_quota_json(
+                    "gemini",
+                    &cred.raw_account_id,
+                )
+                    && let Some((rg, fetched_at)) = providers::parse_gemini_native_quota_json(&val)
+                {
+                    wins = rg.windows;
+                    cached_fetched_at = fetched_at;
+                }
+            } else if cred.source_kind == "swivox_ag" {
+                let cached_q = crate::antigravity::load_antigravity_state()
+                    .accounts
+                    .into_iter()
+                    .find(|a| a.id == cred.raw_account_id)
+                    .and_then(|a| a.quota);
                 if let Some(ref q) = cached_q {
                     for grp in &q.groups {
                         let mut gwins = Vec::new();
@@ -342,7 +344,8 @@ pub fn get_lamplighter_snapshot_for_client(
                 .groups
                 .get(&gkey)
                 .map(|g| g.last_seen)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(cached_fetched_at);
             groups.push(MonitoredGroupView {
                 client_id: (*cid).to_string(),
                 group_key: gkey,

@@ -12,8 +12,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use swivox_backend::commands;
 use swivox_backend::i18n::{t, tf};
-use swivox_core::antigravity::AntigravityGroupQuota;
 use swivox_plugin_gemini::accounts::GeminiAccount;
+use swivox_plugin_gemini::oauth::GEMINI_MACOS_CLIENT_KEY;
+use swivox_plugin_gemini::quota::format_gemini_tier_badge;
 
 use crate::store::{AppStore, PendingActionConfirm};
 use crate::views::{avatar_badge, modal_content_overlay, modal_dialog_overlay, panel_card};
@@ -143,45 +144,89 @@ impl GeminiAccountsView {
             )
     }
 
-    fn render_group_quotas(cx: &App, groups: &[AntigravityGroupQuota]) -> Div {
-        if groups.is_empty() {
+    fn render_gemini_native_quota(cx: &App, acc: &GeminiAccount) -> Div {
+        if !acc.is_native_gemini_oauth() {
+            return div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .p_2p5()
+                .rounded(px(8.))
+                .bg(cx.theme().warning.opacity(0.12))
+                .border_1()
+                .border_color(cx.theme().warning.opacity(0.38))
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .child(t(
+                    "此账号来自旧版非原生凭据导入，缺少 Gemini.app 独立额度与切号权限。请点击右上角「重新授权」完成 Gemini 原生登录。",
+                ));
+        }
+
+        let Some(ref q) = acc.quota else {
             return div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(t("暂无配额缓存，点击「刷新配额」拉取实时 5h / 7d 额度。"));
+                .child(t("暂无独立额度缓存，点击「刷新配额」拉取 Gemini.app 实时 5h / 7d 额度。"));
+        };
+
+        if q.five_hour.is_none() && q.weekly.is_none() {
+            let desc = q
+                .summary_description
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| t("当前套餐暂未返回固定 5h / 7d 窗口进度条。"));
+            let mut row = div().h_flex().flex_wrap().w_full().items_center().gap_2();
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(desc),
+            );
+            if let Some(ref cred) = q.overage_credits
+                && (cred.credits_remaining > 0 || cred.use_overage_ai_credits)
+            {
+                row = row.child(AppBadge::info(format!(
+                    "AI Credits: {}",
+                    cred.credits_remaining
+                )));
+            }
+            return row;
         }
-        let rows: Vec<AnyElement> = groups
-            .iter()
-            .map(|g| {
-                let mut row = div().h_flex().flex_wrap().w_full().items_center().gap_3();
-                row = row.child(
-                    div()
-                        .w(px(110.))
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(g.display_name.clone()),
-                );
-                if let Some(p5) = g.five_hour_percentage {
-                    row = row.child(Self::render_quota_bar(
-                        cx,
-                        "5h".to_string(),
-                        p5,
-                        g.five_hour_reset_time,
-                    ));
-                }
-                if let Some(p7) = g.weekly_percentage {
-                    row = row.child(Self::render_quota_bar(
-                        cx,
-                        "7d".to_string(),
-                        p7,
-                        g.weekly_reset_time,
-                    ));
-                }
-                row.into_any_element()
-            })
-            .collect();
-        div().v_flex().w_full().gap_2().children(rows)
+
+        let mut row = div().h_flex().flex_wrap().w_full().items_center().gap_3();
+        row = row.child(
+            div()
+                .w(px(110.))
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("Gemini 独立额度")),
+        );
+        if let Some(ref w5) = q.five_hour {
+            row = row.child(Self::render_quota_bar(
+                cx,
+                "5h".to_string(),
+                w5.remaining_percent,
+                w5.reset_at,
+            ));
+        }
+        if let Some(ref w7) = q.weekly {
+            row = row.child(Self::render_quota_bar(
+                cx,
+                "7d".to_string(),
+                w7.remaining_percent,
+                w7.reset_at,
+            ));
+        }
+        if let Some(ref cred) = q.overage_credits
+            && (cred.credits_remaining > 0 || cred.use_overage_ai_credits)
+        {
+            row = row.child(AppBadge::info(format!(
+                "AI Credits: {}",
+                cred.credits_remaining
+            )));
+        }
+        div().v_flex().w_full().gap_2().child(row)
     }
 
     fn render_account_card(
@@ -191,22 +236,24 @@ impl GeminiAccountsView {
         active_id: Option<&str>,
     ) -> AnyElement {
         let is_active = active_id == Some(acc.id.as_str());
+        let is_native = acc.is_native_gemini_oauth();
         let data = self.store.read(cx);
         let switching = data.gemini_switching_id.as_deref() == Some(acc.id.as_str());
         let refreshing = data.gemini_refreshing_id.as_deref() == Some(acc.id.as_str());
 
-        let tier = acc
+        let tier_raw = acc
             .quota
             .as_ref()
             .map(|q| q.subscription_tier.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "FREE".to_string());
-        let tier_badge = if tier.eq_ignore_ascii_case("ultra") {
-            AppBadge::good("ULTRA")
-        } else if tier.eq_ignore_ascii_case("pro") {
-            AppBadge::info("PRO")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "BASIC".to_string());
+        let tier_label = format_gemini_tier_badge(&tier_raw);
+        let tier_badge = if tier_raw.eq_ignore_ascii_case("ultra") {
+            AppBadge::good(tier_label)
+        } else if tier_raw.eq_ignore_ascii_case("pro") {
+            AppBadge::info(tier_label)
         } else {
-            AppBadge::secondary(tier)
+            AppBadge::secondary(tier_label)
         };
 
         let proxy_badge = match acc.proxy_mode.as_str() {
@@ -231,7 +278,6 @@ impl GeminiAccountsView {
         let id_refresh = acc.id.clone();
         let id_reauth = acc.id.clone();
         let email_reauth = acc.email.clone();
-        let ckey_reauth = acc.token.oauth_client_key.clone();
         let acc_edit = acc.clone();
         let id_del = acc.id.clone();
 
@@ -242,12 +288,6 @@ impl GeminiAccountsView {
         let lbl_inp = self.edit_label_input.clone();
         let px_inp = self.edit_proxy_input.clone();
         let st_edit = self.store.clone();
-
-        let groups = acc
-            .quota
-            .as_ref()
-            .map(|q| q.groups.as_slice())
-            .unwrap_or(&[]);
 
         div()
             .v_flex()
@@ -295,7 +335,10 @@ impl GeminiAccountsView {
                                                     .font_semibold()
                                                     .child(acc.email.clone()),
                                             )
-                                            .child(tier_badge)
+                                            .when(is_native, |r| r.child(tier_badge))
+                                            .when(!is_native, |r| {
+                                                r.child(AppBadge::warn(t("需重新授权")))
+                                            })
                                             .when_some(acc.label.clone(), |r, lbl| {
                                                 r.child(AppBadge::outline(lbl))
                                             })
@@ -312,15 +355,7 @@ impl GeminiAccountsView {
                                             .flex_wrap()
                                             .items_center()
                                             .gap_2()
-                                            .child(proxy_badge)
-                                            .when_some(acc.token.project_id.clone(), |r, pid| {
-                                                r.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(format!("Project: {pid}")),
-                                                )
-                                            }),
+                                            .child(proxy_badge),
                                     ),
                             ),
                     )
@@ -330,14 +365,13 @@ impl GeminiAccountsView {
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                AppButton::new(SharedString::from(format!(
+                            .child({
+                                let b = AppButton::new(SharedString::from(format!(
                                     "gem-acc-use-{}",
                                     acc.id
                                 )))
-                                .primary()
                                 .small()
-                                .disabled(switching)
+                                .disabled(switching || !is_native)
                                 .icon(IconName::Rocket)
                                 .label(if switching {
                                     t("切换中…")
@@ -345,15 +379,16 @@ impl GeminiAccountsView {
                                     t("重新应用")
                                 } else {
                                     t("切换账号")
-                                })
-                                .on_click(move |_, _, cx| {
+                                });
+                                let b = if is_native { b.primary() } else { b.outline() };
+                                b.on_click(move |_, _, cx| {
                                     let target = acc_switch.clone();
                                     st_switch.update(cx, |s, cx| {
                                         s.gemini_use_confirm_account = Some(target);
                                         cx.notify();
                                     });
-                                }),
-                            )
+                                })
+                            })
                             .child(
                                 AppButton::new(SharedString::from(format!(
                                     "gem-acc-ref-{}",
@@ -361,7 +396,7 @@ impl GeminiAccountsView {
                                 )))
                                 .outline()
                                 .small()
-                                .disabled(refreshing)
+                                .disabled(refreshing || !is_native)
                                 .icon(IconName::RefreshCw)
                                 .label(t("刷新配额"))
                                 .on_click(move |_, _, cx| {
@@ -371,31 +406,30 @@ impl GeminiAccountsView {
                                     });
                                 }),
                             )
-                            .child(
-                                AppButton::new(SharedString::from(format!(
+                            .child({
+                                let b = AppButton::new(SharedString::from(format!(
                                     "gem-acc-reauth-{}",
                                     acc.id
                                 )))
-                                .outline()
                                 .small()
                                 .icon(IconName::KeyRound)
-                                .label(t("重新授权"))
-                                .on_click(move |_, _, cx| {
+                                .label(t("重新授权"));
+                                let b = if is_native { b.outline() } else { b.primary() };
+                                b.on_click(move |_, _, cx| {
                                     let id = id_reauth.clone();
                                     let em = email_reauth.clone();
-                                    let ck = ckey_reauth.clone();
                                     st_reauth.update(cx, |s, cx| {
                                         s.request_action_confirm(
                                             PendingActionConfirm::ReauthGeminiAccount {
                                                 account_id: id,
                                                 email: em,
-                                                client_key: ck,
+                                                client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
                                             },
                                             cx,
                                         );
                                     });
-                                }),
-                            )
+                                })
+                            })
                             .child(
                                 AppButton::new(SharedString::from(format!(
                                     "gem-acc-edit-{}",
@@ -446,7 +480,7 @@ impl GeminiAccountsView {
                             ),
                     ),
             )
-            .child(Self::render_group_quotas(cx, groups))
+            .child(Self::render_gemini_native_quota(cx, acc))
             .into_any_element()
     }
 
@@ -468,7 +502,7 @@ impl GeminiAccountsView {
                 "modal-use-gemini-account",
                 t("切换 Gemini 账号"),
                 tf(
-                    "将把「{0}」的 Google OAuth 凭据写入 ~/.gemini/（Code Mode / Helpers/agy 即时生效）。注意：Gemini.app 主对话窗口的网页 SSO 会话由 Apple Team ID 钥匙串独立隔离管理；若选择重启，将同时按该账号专属免 TUN 代理重新拉起 Gemini.app。",
+                    "将把「{0}」设为当前激活账号，并通过 Gemini.app 原生 --refresh_token 启动注入机制直接切换主对话窗口与内置 Code Mode (Helpers/agy) 的 Google 登录账号（同时应用该账号专属免 TUN 代理）。",
                     &[&email],
                 ),
                 false,
@@ -493,7 +527,7 @@ impl GeminiAccountsView {
                     AppButton::new("gem-use-sync-only")
                         .secondary()
                         .small()
-                        .label(t("仅同步 Code Mode (~/.gemini)"))
+                        .label(t("设为默认（下次启动生效）"))
                         .on_click(move |_, _, cx| {
                             let id = id_sync_only.clone();
                             st_only.update(cx, |s, cx| {
@@ -648,7 +682,7 @@ impl GeminiAccountsView {
                         .child(
                             div()
                                 .text_xs()
-                                .child(t("暂停此账号参与点灯人配额轮询与自动点火")),
+                                .child(t("暂停此账号参与点灯人独立额度轮询")),
                         )
                         .child(
                             Switch::new("gem-ed-disabled-sw")
@@ -931,8 +965,6 @@ impl Render for GeminiAccountsView {
             .collect();
 
         let st_oauth = self.store.clone();
-        let st_imp_local = self.store.clone();
-        let st_sync_ag = self.store.clone();
         let st_imp_open = self.store.clone();
         let st_exp = self.store.clone();
         let st_ref_all = self.store.clone();
@@ -956,7 +988,7 @@ impl Render for GeminiAccountsView {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t("可点击上方「OAuth 浏览器登录」、「从 ~/.gemini 导入」或「从 Antigravity 同步账号」一键添加。")),
+                            .child(t("点击上方「OAuth 浏览器登录」授权 Google 账号，即可查询 Gemini.app 独立 5h / 7d 额度并一键切换客户端账号。")),
                     ),
             )
             .into_any_element()
@@ -1004,32 +1036,10 @@ impl Render for GeminiAccountsView {
                                             .label(t("OAuth 浏览器登录"))
                                             .on_click(move |_, _, cx| {
                                                 st_oauth.update(cx, |s, cx| {
-                                                    s.start_gemini_oauth("personal", cx)
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("gem-acc-imp-dot")
-                                            .outline()
-                                            .small()
-                                            .disabled(loading)
-                                            .icon(IconName::FolderOpen)
-                                            .label(t("从 ~/.gemini 导入"))
-                                            .on_click(move |_, _, cx| {
-                                                st_imp_local.update(cx, |s, cx| {
-                                                    s.import_local_dot_gemini_account(cx)
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("gem-acc-sync-ag")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label(t("从 Antigravity 同步账号"))
-                                            .on_click(move |_, _, cx| {
-                                                st_sync_ag.update(cx, |s, cx| {
-                                                    s.sync_gemini_accounts_from_antigravity(cx)
+                                                    s.start_gemini_oauth(
+                                                        GEMINI_MACOS_CLIENT_KEY,
+                                                        cx,
+                                                    )
                                                 });
                                             }),
                                     )

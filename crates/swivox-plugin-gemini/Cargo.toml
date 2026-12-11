@@ -8,13 +8,16 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait = "0.1"
+base64.workspace = true
 chrono = "0.4"
 directories.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 swivox-core = { path = "../swivox-core" }
 swivox-plugin-api = { path = "../swivox-plugin-api" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync"] }
 url.workspace = true
 uuid.workspace = true
 

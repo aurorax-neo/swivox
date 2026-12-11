@@ -4349,33 +4349,6 @@ impl AppStore {
         );
     }
 
-    pub fn import_local_dot_gemini_account(&mut self, cx: &mut Context<Self>) {
-        if self.gemini_loading {
-            return;
-        }
-        self.gemini_loading = true;
-        cx.notify();
-        self.spawn_tokio(
-            cx,
-            async move { gemini_commands::import_local_dot_gemini_account().await },
-            |store, res, cx| {
-                store.gemini_loading = false;
-                store.gemini_snapshot = Some(res.payload.snapshot);
-                store.tool_entries = commands::list_tools().payload.tools;
-                store.reload_lamplighter_local(cx);
-                store.set_notice(t("从 ~/.gemini 导入"), res.message, &res.status, cx);
-            },
-        );
-    }
-
-    pub fn sync_gemini_accounts_from_antigravity(&mut self, cx: &mut Context<Self>) {
-        let res = gemini_commands::import_antigravity_accounts_to_gemini();
-        self.gemini_snapshot = Some(res.payload.snapshot);
-        self.tool_entries = commands::list_tools().payload.tools;
-        self.reload_lamplighter_local(cx);
-        self.set_notice(t("从 Antigravity 同步账号"), res.message, &res.status, cx);
-    }
-
     pub fn import_gemini_tokens_text(&mut self, raw_text: String, cx: &mut Context<Self>) {
         if self.gemini_loading {
             return;

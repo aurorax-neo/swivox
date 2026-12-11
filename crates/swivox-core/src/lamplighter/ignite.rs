@@ -482,7 +482,7 @@ async fn discover_codex_available_models(cred: &mut UnifiedCredential) -> Vec<St
     Vec::new()
 }
 
-/// 动态获取当前 Google Cloud Code（Antigravity / Gemini）账号实时可用的模型列表（若本地快照尚未缓存则即时请求 `fetchAvailableModels`）。
+/// 动态获取当前 Google Cloud Code（Antigravity）账号实时可用的模型列表（若本地快照尚未缓存则即时请求 `fetchAvailableModels`）。
 async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> Vec<String> {
     if cred.source_kind == "swivox_ag" {
         let ag_state = crate::antigravity::load_antigravity_state();
@@ -507,25 +507,6 @@ async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> 
             return snap.available_model_ids;
         }
     } else {
-        if cred.source_kind == "swivox_gemini"
-            && let Some(val) = crate::plugin_registry::cached_external_lamplighter_quota_json(
-                "gemini",
-                &cred.raw_account_id,
-            )
-            && let Ok(q) =
-                serde_json::from_value::<crate::antigravity::AntigravityQuotaSnapshot>(val)
-            && !q.available_model_ids.is_empty()
-        {
-            let filtered: Vec<String> = q
-                .available_model_ids
-                .iter()
-                .filter(|m| !is_non_chat_or_disabled_model_id(&m.to_ascii_lowercase()))
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                return filtered;
-            }
-        }
         let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
         if let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
             &cred.access_token,
@@ -534,15 +515,6 @@ async fn discover_antigravity_available_models(cred: &mut UnifiedCredential) -> 
         )
         .await
         {
-            if cred.source_kind == "swivox_gemini"
-                && let Ok(val) = serde_json::to_value(&snap)
-            {
-                crate::plugin_registry::sync_external_lamplighter_quota_json(
-                    "gemini",
-                    &cred.raw_account_id,
-                    &val,
-                );
-            }
             if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
                 cred.google_project_id = Some(pid);
             }
@@ -561,7 +533,7 @@ async fn resolve_ignition_candidates(
 ) -> Vec<String> {
     let now = Utc::now().timestamp();
     let live_ranked = match cred.provider.as_str() {
-        "antigravity" | "gemini" => {
+        "antigravity" => {
             let available = discover_antigravity_available_models(cred).await;
             rank_antigravity_ignition_models(&available, group_label)
         }
@@ -647,43 +619,6 @@ async fn ensure_credential_fresh_before_ignition(cred: &mut UnifiedCredential) -
                 && let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty())
             {
                 cred.google_project_id = Some(pid);
-            }
-        }
-        "swivox_gemini" => {
-            let effective_proxy = super::providers::resolve_effective_ignition_proxy_spec(cred);
-            if let Some(fresh) = crate::plugin_registry::refresh_external_lamplighter_token(
-                "gemini",
-                &cred.raw_account_id,
-                false,
-                effective_proxy.as_deref(),
-            )
-            .await?
-            {
-                cred.access_token = fresh;
-            }
-            if cred
-                .google_project_id
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-                && let Ok(snap) = crate::antigravity::fetch_antigravity_quota(
-                    &cred.access_token,
-                    None,
-                    effective_proxy.as_deref(),
-                )
-                .await
-            {
-                if let Ok(val) = serde_json::to_value(&snap) {
-                    crate::plugin_registry::sync_external_lamplighter_quota_json(
-                        "gemini",
-                        &cred.raw_account_id,
-                        &val,
-                    );
-                }
-                if let Some(pid) = snap.project_id.filter(|s| !s.trim().is_empty()) {
-                    cred.google_project_id = Some(pid);
-                }
             }
         }
         "swivox_codex"
@@ -802,6 +737,9 @@ pub async fn execute_ignition_once(
     group_label: &str,
     last_verified_model: Option<&str>,
 ) -> anyhow::Result<IgnitionExecutionResult> {
+    if !super::config::provider_supports_ignition(&cred.provider) {
+        bail!("当前服务不支持无状态后台自动点火");
+    }
     ensure_credential_fresh_before_ignition(cred).await?;
 
     let candidates =

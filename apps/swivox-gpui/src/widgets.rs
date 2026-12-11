@@ -25,11 +25,15 @@ pub fn apply_cjk_typography(cx: &mut App) {
     if is_dark {
         theme.primary = hsla(232.0 / 360.0, 0.86, 0.62, 1.0);
         theme.primary_foreground = hsla(0.0, 0.0, 1.0, 1.0);
-        theme.danger = hsla(0.0, 0.78, 0.56, 1.0);
+        theme.secondary = hsla(224.0 / 360.0, 0.16, 0.22, 1.0);
+        theme.secondary_foreground = hsla(220.0 / 360.0, 0.20, 0.94, 1.0);
+        theme.danger = hsla(0.0, 0.78, 0.54, 1.0);
         theme.danger_foreground = hsla(0.0, 0.0, 1.0, 1.0);
     } else {
         theme.primary = hsla(232.0 / 360.0, 0.82, 0.56, 1.0);
         theme.primary_foreground = hsla(0.0, 0.0, 1.0, 1.0);
+        theme.secondary = hsla(220.0 / 360.0, 0.22, 0.91, 1.0);
+        theme.secondary_foreground = hsla(222.0 / 360.0, 0.28, 0.18, 1.0);
         theme.danger = hsla(0.0, 0.76, 0.52, 1.0);
         theme.danger_foreground = hsla(0.0, 0.0, 1.0, 1.0);
     }
@@ -191,14 +195,22 @@ impl RenderOnce for AppButton {
                 AppButtonVariant::Secondary => (
                     theme.secondary,
                     theme.secondary_foreground,
-                    theme.border.opacity(0.8),
-                    theme.secondary.opacity(0.75),
+                    theme.border,
+                    if theme.is_dark() {
+                        hsla(224.0 / 360.0, 0.18, 0.27, 1.0)
+                    } else {
+                        hsla(220.0 / 360.0, 0.24, 0.86, 1.0)
+                    },
                 ),
                 AppButtonVariant::Outline => (
-                    theme.transparent,
+                    if theme.is_dark() {
+                        hsla(224.0 / 360.0, 0.15, 0.16, 0.92)
+                    } else {
+                        hsla(0.0, 0.0, 1.0, 0.94)
+                    },
                     theme.foreground,
                     theme.border,
-                    theme.accent.opacity(0.6),
+                    theme.accent.opacity(0.72),
                 ),
                 AppButtonVariant::Ghost => (
                     theme.transparent,

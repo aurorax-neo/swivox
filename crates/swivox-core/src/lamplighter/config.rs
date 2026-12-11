@@ -44,7 +44,7 @@ pub fn client_id_for_credential_source(source_kind: &str, provider: &str) -> &'s
     }
 }
 
-/// 将 Lamplighter 客户端域映射为 `network_proxies` 的独立点火代理键。
+/// 将 Lamplighter 客户端域映射为 `network_proxies` 的独立代理键。
 pub fn proxy_client_key_for_lamplighter_client(client_id: &str) -> &'static str {
     match normalize_client_id(client_id) {
         "gemini" => "gemini_ignition",
@@ -296,7 +296,7 @@ pub fn canonical_provider_id(raw: &str) -> &'static str {
 }
 
 pub fn is_google_cloudcode_provider(provider_id: &str) -> bool {
-    matches!(canonical_provider_id(provider_id), "antigravity" | "gemini")
+    canonical_provider_id(provider_id) == "antigravity"
 }
 
 pub fn provider_display_title(provider_id: &str) -> &'static str {
@@ -308,10 +308,7 @@ pub fn provider_display_title(provider_id: &str) -> &'static str {
 }
 
 pub fn provider_supports_ignition(provider_id: &str) -> bool {
-    matches!(
-        canonical_provider_id(provider_id),
-        "codex" | "antigravity" | "gemini"
-    )
+    matches!(canonical_provider_id(provider_id), "codex" | "antigravity")
 }
 
 impl LamplighterConfig {
@@ -550,7 +547,7 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
             "edu_pro" => ("Edu Pro".to_string(), 1.0),
             _ => (raw.to_string(), 1.0),
         },
-        "antigravity" | "gemini" => {
+        "antigravity" => {
             if lower.contains("ultra") || lower.contains("helium") {
                 ("Ultra".to_string(), 1.0)
             } else if lower.contains("pro") || lower.contains("premium") {
@@ -559,6 +556,21 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
                 ("Enterprise".to_string(), 1.0)
             } else {
                 ("Free".to_string(), 1.0)
+            }
+        }
+        "gemini" => {
+            if lower.contains("ultra") {
+                ("Ultra".to_string(), 1.0)
+            } else if lower.contains("pro") {
+                ("Pro".to_string(), 1.0)
+            } else if lower.contains("lite") {
+                ("Lite".to_string(), 1.0)
+            } else if lower.contains("expanded") {
+                ("Expanded".to_string(), 1.0)
+            } else if lower.contains("neon") {
+                ("Neon".to_string(), 1.0)
+            } else {
+                ("Basic".to_string(), 1.0)
             }
         }
         _ => (raw.to_string(), 1.0),

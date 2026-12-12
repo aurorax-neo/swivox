@@ -261,10 +261,7 @@ fn save_state_unlocked(state: &GeminiPluginState) -> anyhow::Result<()> {
         .with_context(|| format!("保存 Gemini 账号状态失败: {}", path.display()))
 }
 
-pub fn effective_proxy_for_gemini_account(
-    account: Option<&GeminiAccount>,
-    state: &GeminiPluginState,
-) -> anyhow::Result<Option<String>> {
+fn resolve_account_explicit_proxy(account: Option<&GeminiAccount>) -> anyhow::Result<Option<String>> {
     if let Some(acc) = account {
         let trimmed_acc_mode = acc.proxy_mode.trim();
         match trimmed_acc_mode.to_ascii_lowercase().as_str() {
@@ -287,6 +284,32 @@ pub fn effective_proxy_for_gemini_account(
             }
             _ => {}
         }
+    }
+    Ok(None)
+}
+
+pub fn effective_proxy_for_gemini_account(
+    account: Option<&GeminiAccount>,
+    state: &GeminiPluginState,
+) -> anyhow::Result<Option<String>> {
+    if let Some(acc_proxy) = resolve_account_explicit_proxy(account)? {
+        return Ok(Some(acc_proxy));
+    }
+    resolve_gemini_launch_proxy(&state.launch_proxy_mode, &state.launch_proxy_url, None)
+}
+
+/// 解析 Gemini 独立额度刷新与点灯人轮询使用的出口代理（单号专属代理 > `gemini_ignition` 额度监控代理槽位 > 客户端启动代理）。
+pub fn effective_quota_proxy_for_gemini_account(
+    account: Option<&GeminiAccount>,
+    state: &GeminiPluginState,
+) -> anyhow::Result<Option<String>> {
+    if let Some(acc_proxy) = resolve_account_explicit_proxy(account)? {
+        return Ok(Some(acc_proxy));
+    }
+    if let Some(ignition_spec) =
+        swivox_core::network_proxies::resolve_client_proxy_spec("gemini_ignition")
+    {
+        return Ok(Some(validate_proxy_url(&ignition_spec)?));
     }
     resolve_gemini_launch_proxy(&state.launch_proxy_mode, &state.launch_proxy_url, None)
 }
@@ -372,7 +395,7 @@ async fn finalize_oauth_exchange(
         .accounts
         .iter()
         .find(|a| a.email.eq_ignore_ascii_case(&user.email));
-    let proxy = effective_proxy_for_gemini_account(existing, &state_snapshot).unwrap_or(None);
+    let proxy = effective_quota_proxy_for_gemini_account(existing, &state_snapshot).unwrap_or(None);
     let quota = fetch_native_gemini_quota(&tokens.access_token, proxy.as_deref())
         .await
         .ok();
@@ -444,7 +467,7 @@ async fn import_single_refresh_token(
         bail!("refresh_token 不能为空");
     }
     let state_snapshot = load_gemini_state();
-    let proxy = effective_proxy_for_gemini_account(None, &state_snapshot).unwrap_or(None);
+    let proxy = effective_quota_proxy_for_gemini_account(None, &state_snapshot).unwrap_or(None);
     let refreshed = refresh_native_gemini_access_token(rt, proxy.as_deref()).await?;
 
     let email = match hint_email.map(str::trim).filter(|s| !s.is_empty()) {
@@ -682,7 +705,7 @@ pub async fn refresh_gemini_account_quota(
 ) -> anyhow::Result<GeminiQuotaSnapshot> {
     let mut acc = ensure_fresh_gemini_account_token(account_id, false, None).await?;
     let state_snapshot = load_gemini_state();
-    let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_snapshot)?;
+    let proxy = effective_quota_proxy_for_gemini_account(Some(&acc), &state_snapshot)?;
 
     let mut snap_res = fetch_native_gemini_quota(&acc.token.access_token, proxy.as_deref()).await;
     if snap_res.is_err() {
@@ -854,17 +877,15 @@ pub async fn launch_active_gemini_client(
                 .cloned()
         });
 
-    let (active_acc, inject_rt) = match candidate {
+    let active_acc = match candidate {
         Some(acc) if acc.is_native_gemini_oauth() => {
             let fresh = ensure_fresh_gemini_account_token(&acc.id, false, None)
                 .await
                 .unwrap_or(acc);
             let _ = sync_account_to_dot_gemini_files(&fresh);
-            let rt = fresh.token.refresh_token.trim().to_string();
-            let opt_rt = (!rt.is_empty()).then_some(rt);
-            (Some(fresh), opt_rt)
+            Some(fresh)
         }
-        other => (other, None),
+        other => other,
     };
 
     let state_latest = load_gemini_state();
@@ -875,7 +896,7 @@ pub async fn launch_active_gemini_client(
         launch_gemini_app(
             Some(&custom_path),
             proxy.as_deref(),
-            inject_rt.as_deref(),
+            None,
             restart_if_running,
         )
     })
@@ -932,25 +953,24 @@ pub async fn switch_gemini_account(
         let install = discover_gemini_installation(Some(&custom_path));
         if install.found {
             let proxy_clone = proxy.clone();
-            let rt_clone = acc.token.refresh_token.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 launch_gemini_app(
                     Some(&custom_path),
                     proxy_clone.as_deref(),
-                    Some(&rt_clone),
+                    None,
                     true,
                 )
             })
             .await
-            .context("重启并切换 Gemini.app 账号任务失败")??;
+            .context("重启 Gemini.app 任务失败")??;
             restarted_app = outcome.restarted || !install.running;
         }
     }
 
     let main_window_sso_note = if restarted_app {
-        "已通过 Gemini.app 原生 --refresh_token 注入重启客户端，主对话窗口与内置 Code Mode (Helpers/agy) 均已切换至该 Google 账号。".to_string()
+        "已同步 ~/.gemini/（Code Mode / CLI 即刻生效）并按免 TUN 隔离代理重启 Gemini.app（注：主窗口网页会话由 Apple Team ID 钥匙串独立管理）。".to_string()
     } else {
-        "已设为当前默认 Gemini 账号并同步 ~/.gemini/；下次从 Swivox 启动或重启 Gemini.app 时将自动切换至该账号。".to_string()
+        "已设为当前默认 Gemini 账号并同步 ~/.gemini/（Code Mode / CLI 即刻生效）。".to_string()
     };
 
     Ok(GeminiSwitchOutcome {

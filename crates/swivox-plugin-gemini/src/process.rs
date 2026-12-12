@@ -350,22 +350,73 @@ pub fn stop_gemini_app(custom_app_path: Option<&str>) -> anyhow::Result<usize> {
     Ok(all_pids.len())
 }
 
-/// 生成传给 `/Applications/Gemini.app/Contents/MacOS/Gemini` 的原生账号注入参数（`JanusLibWrapperImpl` `--refresh_token=`）。
-pub fn build_gemini_launch_args(active_refresh_token: Option<&str>) -> Vec<String> {
-    match active_refresh_token.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rt) => vec![format!("--refresh_token={rt}")],
-        None => Vec::new(),
-    }
+/// 生成传给 `/Applications/Gemini.app/Contents/MacOS/Gemini` 的直接命令行参数。
+///
+/// 注意：正式发行的 `PROD` 版 `Gemini.app`（`channel=PROD`）严禁通过命令行传入 `--refresh_token=`，
+/// 否则会触发内部 `argo_lib.cc:121` 断言 `"Encryption cannot be disabled in PROD builds"` 并调用 `abort()` 崩溃退出。
+pub fn build_gemini_launch_args(_active_refresh_token: Option<&str>) -> Vec<String> {
+    Vec::new()
 }
 
-/// 免 TUN 隔离代理启动（或重启）`/Applications/Gemini.app`，并可选通过官方内置 `--refresh_token=` 切换激活 Google 账号。
+/// 构造 macOS `/usr/bin/open -a <Gemini.app>` 的 LaunchServices 启动参数与进程级免 TUN 代理环境变量。
 ///
-/// 通过进程级环境变量同时向 `Contents/MacOS/Gemini` 与其派生的 `Contents/Helpers/agy`
-/// 注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `GRPC_ADDRESS_HTTP_PROXY`，不污染系统全局代理。
+/// 通过 LaunchServices 启动可确保 `Gemini.app` 运行在自身前台应用 Coalition 下（而非后台子进程），
+/// 同时把 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 干净透传给主程序与内置 `Helpers/agy`。
+pub fn build_macos_open_gemini_args(
+    bundle_path: &str,
+    normalized_proxy: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["-a".to_string(), bundle_path.to_string()];
+    match normalized_proxy {
+        Some("direct") => {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                args.push("--env".to_string());
+                args.push(format!("{key}="));
+            }
+            for key in ["NO_PROXY", "no_proxy"] {
+                args.push("--env".to_string());
+                args.push(format!("{key}=*"));
+            }
+        }
+        Some(url) => {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                args.push("--env".to_string());
+                args.push(format!("{key}={url}"));
+            }
+            let bypass = "127.0.0.1,localhost,::1";
+            for key in ["NO_PROXY", "no_proxy"] {
+                args.push("--env".to_string());
+                args.push(format!("{key}={bypass}"));
+            }
+        }
+        None => {}
+    }
+    args
+}
+
+/// 免 TUN 隔离代理启动（或重启）`/Applications/Gemini.app`。
+///
+/// 在 macOS 上优先通过 `/usr/bin/open -a <bundle> --env ...` 由 LaunchServices 前台拉起，
+/// 向 `Gemini.app` 与其派生的 `Contents/Helpers/agy` 注入进程级代理环境，不污染系统全局代理，
+/// 且绝不向 `PROD` 构建注入会导致 `SIGABRT` 的测试期命令行参数。
 pub fn launch_gemini_app(
     custom_app_path: Option<&str>,
     proxy_spec: Option<&str>,
-    active_refresh_token: Option<&str>,
+    _active_refresh_token: Option<&str>,
     restart_if_running: bool,
 ) -> anyhow::Result<GeminiLaunchOutcome> {
     let info = discover_gemini_installation(custom_app_path);
@@ -380,9 +431,6 @@ pub fn launch_gemini_app(
         .executable_path
         .clone()
         .context("Gemini.app 可执行文件路径缺失")?;
-
-    let launch_args = build_gemini_launch_args(active_refresh_token);
-    let account_injected = !launch_args.is_empty();
 
     let mut restarted = false;
     if info.running {
@@ -405,10 +453,28 @@ pub fn launch_gemini_app(
         None => None,
     };
 
-    let mut cmd = Command::new(&exe_path);
-    if !launch_args.is_empty() {
-        cmd.args(&launch_args);
+    #[cfg(target_os = "macos")]
+    if Path::new("/usr/bin/open").is_file() && Path::new(&bundle_path).is_dir() {
+        let open_args = build_macos_open_gemini_args(&bundle_path, normalized_proxy.as_deref());
+        let output = Command::new("/usr/bin/open")
+            .args(&open_args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("调用 LaunchServices 启动 Gemini.app 失败: {bundle_path}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("启动 Gemini.app 失败 ({}): {stderr}", output.status);
+        }
+        return Ok(GeminiLaunchOutcome {
+            bundle_path,
+            executable_path: exe_path,
+            proxy_applied: normalized_proxy,
+            restarted,
+            account_injected: false,
+        });
     }
+
+    let mut cmd = Command::new(&exe_path);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -422,7 +488,6 @@ pub fn launch_gemini_app(
                 "http_proxy",
                 "https_proxy",
                 "all_proxy",
-                "GRPC_ADDRESS_HTTP_PROXY",
             ] {
                 cmd.env_remove(key);
             }
@@ -439,12 +504,6 @@ pub fn launch_gemini_app(
             ] {
                 cmd.env(key, url);
             }
-            // gRPC C-core / Swift gRPC 在 HTTP CONNECT 代理下读取 GRPC_ADDRESS_HTTP_PROXY / https_proxy
-            if url.starts_with("http://") || url.starts_with("https://") {
-                cmd.env("GRPC_ADDRESS_HTTP_PROXY", url);
-            } else {
-                cmd.env_remove("GRPC_ADDRESS_HTTP_PROXY");
-            }
             let bypass = "127.0.0.1,localhost,::1";
             cmd.env("NO_PROXY", bypass).env("no_proxy", bypass);
         }
@@ -459,6 +518,6 @@ pub fn launch_gemini_app(
         executable_path: exe_path,
         proxy_applied: normalized_proxy,
         restarted,
-        account_injected,
+        account_injected: false,
     })
 }

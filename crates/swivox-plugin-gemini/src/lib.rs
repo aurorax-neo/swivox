@@ -37,7 +37,8 @@ use swivox_plugin_api::{
 use crate::accounts::{
     GeminiAccount, GeminiAccountEditInput, bind_runtime_data_dirs, effective_dot_gemini_dir,
     effective_gemini_accounts_path, effective_proxy_for_gemini_account,
-    ensure_fresh_gemini_account_token, load_gemini_state, update_cached_quota_from_lamplighter,
+    effective_quota_proxy_for_gemini_account, ensure_fresh_gemini_account_token,
+    load_gemini_state, update_cached_quota_from_lamplighter,
 };
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
@@ -69,7 +70,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
             capabilities_zh: &[
                 "Gemini 原生 OAuth PKCE 多账号",
                 "Gemini 独立 5h / 7d 额度监控",
-                "原生 --refresh_token 一键切号",
+                "~/.gemini 凭据同步与隔离重启",
                 "Gemini.app 免 TUN 代理启动",
                 "5 个内置官方 MCP 一键挂载",
                 "~/.gemini/config/skills 管理",
@@ -77,7 +78,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
             capabilities_en: &[
                 "Native Gemini OAuth PKCE Accounts",
                 "Independent 5h / 7d Gemini Quota",
-                "Native --refresh_token Switching",
+                "~/.gemini Sync & Isolated Restart",
                 "Proxy-Free Isolated Launch",
                 "5 Bundled Official MCP Servers",
                 "~/.gemini/config/skills Manager",
@@ -220,7 +221,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
             if acc.disabled || !acc.is_native_gemini_oauth() {
                 continue;
             }
-            let proxy_spec = effective_proxy_for_gemini_account(Some(acc), &state)
+            let proxy_spec = effective_quota_proxy_for_gemini_account(Some(acc), &state)
                 .ok()
                 .flatten();
             out.push(PluginLamplighterAccount {
@@ -301,9 +302,9 @@ impl ProviderPlugin for GeminiProviderPlugin {
 
 fn gemini_tier_tone(tier: &str) -> &'static str {
     match tier.trim().to_ascii_uppercase().as_str() {
-        "ULTRA" => "good",
+        "ULTRA" | "ULTRA_NEON" => "good",
         "PRO" | "EXPANDED" | "NEON" => "info",
-        "LITE" => "warn",
+        "PLUS" | "LITE" => "warn",
         _ => "secondary",
     }
 }
@@ -383,7 +384,7 @@ fn map_gemini_account_to_standard(acc: &GeminiAccount) -> StandardAccountItem {
         disabled_reason: acc.disabled_reason.clone(),
         quota_groups: vec![StandardQuotaGroupBar {
             group_id: "gemini_robin".to_string(),
-            display_name: "Gemini (RobinService)".to_string(),
+            display_name: "Gemini".to_string(),
             windows,
             extra_badges,
             empty_hint_zh,
@@ -813,22 +814,22 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 let (msg_zh, msg_en) = if outcome.restarted_app {
                     (
                         format!(
-                            "已切换 Gemini.app 登录账号至「{}」并按隔离代理完成重启。",
+                            "已将「{}」同步至 ~/.gemini/（Code Mode / CLI 即刻生效），并按免 TUN 隔离代理重启 Gemini.app。",
                             outcome.account.email
                         ),
                         format!(
-                            "Switched Gemini.app account to {} and restarted.",
+                            "Synced {} to ~/.gemini/ (Code Mode / CLI) and restarted Gemini.app with isolated proxy.",
                             outcome.account.email
                         ),
                     )
                 } else {
                     (
                         format!(
-                            "已将「{}」设为当前默认 Gemini 账号（下次从 Swivox 启动/重启时生效）。",
+                            "已将「{}」设为当前激活账号并同步至 ~/.gemini/（Code Mode / CLI 即刻生效）。",
                             outcome.account.email
                         ),
                         format!(
-                            "Set {} as default Gemini account.",
+                            "Set {} as active Gemini account and synced ~/.gemini/.",
                             outcome.account.email
                         ),
                     )
@@ -1248,10 +1249,7 @@ mod tests {
         assert!(!parsed.is_native_gemini_oauth());
         assert!(parsed.quota.is_none());
 
-        assert_eq!(
-            build_gemini_launch_args(Some("1//native_rt")),
-            vec!["--refresh_token=1//native_rt".to_string()]
-        );
+        assert!(build_gemini_launch_args(Some("1//native_rt")).is_empty());
         assert!(build_gemini_launch_args(None).is_empty());
     }
 

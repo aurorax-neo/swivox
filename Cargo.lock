@@ -6653,6 +6653,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -7792,14 +7793,20 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-gemini"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "bytes",
  "chrono",
  "directories",
+ "h2",
+ "http",
  "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7807,8 +7814,10 @@ dependencies = [
  "swivox-plugin-api",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]

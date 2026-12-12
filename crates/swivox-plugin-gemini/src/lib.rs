@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod process;
 pub mod quota;
+pub mod session_vault;
 pub mod skills;
 
 use std::collections::BTreeMap;
@@ -35,14 +36,17 @@ use swivox_plugin_api::{
 };
 
 use crate::accounts::{
-    GeminiAccount, GeminiAccountEditInput, bind_runtime_data_dirs, effective_dot_gemini_dir,
-    effective_gemini_accounts_path, effective_proxy_for_gemini_account,
-    effective_quota_proxy_for_gemini_account, ensure_fresh_gemini_account_token,
-    load_gemini_state, update_cached_quota_from_lamplighter,
+    GeminiAccount, GeminiAccountEditInput, GeminiPluginState, bind_runtime_data_dirs,
+    capture_live_gemini_app_session_now, effective_dot_gemini_dir, effective_gemini_accounts_path,
+    effective_proxy_for_gemini_account, effective_quota_proxy_for_gemini_account,
+    ensure_fresh_gemini_account_token, load_gemini_state, update_cached_quota_from_lamplighter,
 };
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
+use crate::session_vault::{
+    account_has_bound_app_session, effective_app_sessions_root, purge_all_session_vaults,
+};
 use crate::skills::GeminiSkillsSnapshot;
 
 pub fn bind_gemini_runtime_context(ctx: &PluginRuntimeContext) {
@@ -90,8 +94,16 @@ impl ProviderPlugin for GeminiProviderPlugin {
     }
 
     fn detect_host_installation(&self) -> HostClientDetection {
+        capture_live_gemini_app_session_now(false);
         let state = load_gemini_state();
         let install = discover_gemini_installation(Some(&state.custom_app_path));
+        let active_acc = state
+            .active_account_id
+            .as_deref()
+            .and_then(|id| state.accounts.iter().find(|a| a.id == id))
+            .or_else(|| state.accounts.first());
+        let active_session_bound = active_acc
+            .is_some_and(|acc| account_has_bound_app_session(&acc.id, Some(&state)));
         let extra_badge = if install.code_mode_agy_running {
             Some("Code Mode (agy) 运行中".to_string())
         } else if install.agy_helper_path.is_some() {
@@ -150,10 +162,22 @@ impl ProviderPlugin for GeminiProviderPlugin {
             },
             HealthCardItem {
                 id: "gemini-accounts".to_string(),
-                title_zh: "Gemini 原生 Google 账号池".to_string(),
-                title_en: "Gemini Native Google Accounts".to_string(),
-                detail: format!("已配置 {} 个独立账号", state.accounts.len()),
-                status: if state.accounts.is_empty() {
+                title_zh: "Gemini 原生账号与客户端会话".to_string(),
+                title_en: "Gemini Accounts & Client Session".to_string(),
+                detail: if state.accounts.is_empty() {
+                    "尚未添加任何 Gemini 账号".to_string()
+                } else if active_session_bound {
+                    format!(
+                        "已配置 {} 个账号 · Gemini.app 客户端登录态已绑定（支持免登录热切）",
+                        state.accounts.len()
+                    )
+                } else {
+                    format!(
+                        "已配置 {} 个账号 · 首次启动请在 Gemini.app 窗口点击一次「登录」完成会话绑定",
+                        state.accounts.len()
+                    )
+                },
+                status: if state.accounts.is_empty() || !active_session_bound {
                     "warn".to_string()
                 } else {
                     "ok".to_string()
@@ -207,6 +231,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
         if acc_path.is_file() {
             let _ = std::fs::remove_file(&acc_path);
         }
+        purge_all_session_vaults(&effective_app_sessions_root());
         let skills_state = plugin_workspace.join("skills-state.json");
         if skills_state.is_file() {
             let _ = std::fs::remove_file(&skills_state);
@@ -309,8 +334,12 @@ fn gemini_tier_tone(tier: &str) -> &'static str {
     }
 }
 
-fn map_gemini_account_to_standard(acc: &GeminiAccount) -> StandardAccountItem {
+fn map_gemini_account_to_standard(
+    acc: &GeminiAccount,
+    state: &GeminiPluginState,
+) -> StandardAccountItem {
     let is_native = acc.is_native_gemini_oauth();
+    let session_bound = account_has_bound_app_session(&acc.id, Some(state));
     let tier_raw = acc
         .quota
         .as_ref()
@@ -359,6 +388,11 @@ fn map_gemini_account_to_standard(acc: &GeminiAccount) -> StandardAccountItem {
     }
 
     let mut extra_meta = Vec::new();
+    if session_bound {
+        extra_meta.push("Gemini.app 会话：已绑定（免登录热切）".to_string());
+    } else {
+        extra_meta.push("Gemini.app 会话：待首次客户端内登录绑定".to_string());
+    }
     extra_meta.push(format!("~/.gemini: {}", effective_dot_gemini_dir().display()));
 
     StandardAccountItem {
@@ -395,6 +429,7 @@ fn map_gemini_account_to_standard(acc: &GeminiAccount) -> StandardAccountItem {
 }
 
 pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
+    capture_live_gemini_app_session_now(false);
     let state = load_gemini_state();
     let active_acc = state
         .active_account_id
@@ -411,13 +446,15 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
     let mut custom_paths_by_target = BTreeMap::new();
     custom_paths_by_target.insert("main".to_string(), state.custom_app_path.clone());
 
+    let accounts = state
+        .accounts
+        .iter()
+        .map(|acc| map_gemini_account_to_standard(acc, &state))
+        .collect();
+
     StandardAccountsSnapshot {
         active_account_id: state.active_account_id.clone(),
-        accounts: state
-            .accounts
-            .iter()
-            .map(map_gemini_account_to_standard)
-            .collect(),
+        accounts,
         launch_proxy_mode: state.launch_proxy_mode,
         launch_proxy_url: state.launch_proxy_url,
         effective_proxy_by_target,
@@ -623,21 +660,29 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let out = crate::accounts::launch_active_gemini_client(restart).await?;
+                let has_accounts = !load_gemini_state().accounts.is_empty();
                 let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
-                let suffix_zh = if out.account_injected {
-                    "，已注入当前激活账号登录态"
+                let action_zh = if out.restarted { "已重启" } else { "已启动" };
+                let action_en = if out.restarted { "Restarted" } else { "Launched" };
+                let (msg_zh, msg_en) = if out.account_injected {
+                    (
+                        format!("{action_zh} Gemini.app（代理：{proxy_desc}，已恢复当前激活账号原生登录态）。"),
+                        format!("{action_en} Gemini.app (proxy: {proxy_desc}, restored native signed-in session)."),
+                    )
+                } else if has_accounts {
+                    (
+                        format!(
+                            "{action_zh} Gemini.app（代理：{proxy_desc}）：该账号尚未绑定客户端加密会话，请在弹出的「登录 Gemini」窗口点击一次「登录」，Swivox 将自动捕获绑定，后续启动与切号均免登录直达。"
+                        ),
+                        format!(
+                            "{action_en} Gemini.app (proxy: {proxy_desc}): click \"Sign in\" once in the Gemini window to bind its encrypted session; subsequent launches and switches will sign in automatically."
+                        ),
+                    )
                 } else {
-                    ""
-                };
-                let msg_zh = if out.restarted {
-                    format!("已重启 Gemini.app（代理：{proxy_desc}{suffix_zh}）。")
-                } else {
-                    format!("已启动 Gemini.app（代理：{proxy_desc}{suffix_zh}）。")
-                };
-                let msg_en = if out.restarted {
-                    format!("Restarted Gemini.app (proxy: {proxy_desc}).")
-                } else {
-                    format!("Launched Gemini.app (proxy: {proxy_desc}).")
+                    (
+                        format!("{action_zh} Gemini.app（代理：{proxy_desc}）。"),
+                        format!("{action_en} Gemini.app (proxy: {proxy_desc})."),
+                    )
                 };
                 Ok(serde_json::to_value(StandardLaunchOutcome {
                     restarted: out.restarted,
@@ -652,10 +697,11 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     crate::process::stop_gemini_app(Some(&custom_path))
                 })
                 .await??;
+                capture_live_gemini_app_session_now(true);
                 let (msg_zh, msg_en) = if cnt > 0 {
                     (
-                        "已停止 Gemini.app 及内置 Code Mode 进程。".to_string(),
-                        "Stopped Gemini.app and bundled Code Mode processes.".to_string(),
+                        "已停止 Gemini.app 及内置辅助进程，并归档当前登录会话。".to_string(),
+                        "Stopped Gemini.app and archived active client session.".to_string(),
                     )
                 } else {
                     (
@@ -671,6 +717,7 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 })?)
             }
             "lifecycle.purge_data" => {
+                purge_all_session_vaults(&effective_app_sessions_root());
                 let acc_path = effective_gemini_accounts_path();
                 if acc_path.is_file() {
                     let _ = std::fs::remove_file(&acc_path);
@@ -812,22 +859,26 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 let outcome =
                     crate::accounts::switch_gemini_account(account_id, restart_app).await?;
                 let (msg_zh, msg_en) = if outcome.restarted_app {
-                    (
-                        format!(
-                            "已将「{}」同步至 ~/.gemini/（Code Mode / CLI 即刻生效），并按免 TUN 隔离代理重启 Gemini.app。",
-                            outcome.account.email
-                        ),
-                        format!(
-                            "Synced {} to ~/.gemini/ (Code Mode / CLI) and restarted Gemini.app with isolated proxy.",
-                            outcome.account.email
-                        ),
-                    )
+                    if outcome.app_session_restored {
+                        (
+                            outcome.main_window_sso_note.clone(),
+                            format!(
+                                "Restored {} native Gemini.app session, synced ~/.gemini/, and restarted Gemini.app.",
+                                outcome.account.email
+                            ),
+                        )
+                    } else {
+                        (
+                            outcome.main_window_sso_note.clone(),
+                            format!(
+                                "Synced {} to ~/.gemini/ and launched Gemini.app: click \"Sign in\" once in Gemini.app to bind its encrypted session for future 1-click hot switching.",
+                                outcome.account.email
+                            ),
+                        )
+                    }
                 } else {
                     (
-                        format!(
-                            "已将「{}」设为当前激活账号并同步至 ~/.gemini/（Code Mode / CLI 即刻生效）。",
-                            outcome.account.email
-                        ),
+                        outcome.main_window_sso_note.clone(),
                         format!(
                             "Set {} as active Gemini account and synced ~/.gemini/.",
                             outcome.account.email

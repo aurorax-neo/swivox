@@ -304,4 +304,10 @@ fn gemini_launch_never_injects_crashing_refresh_token_flag_and_uses_launchservic
 
     let direct_args = build_macos_open_gemini_args("/Applications/Gemini.app", Some("direct"));
     assert!(direct_args.iter().any(|a| a == "NO_PROXY=*"));
+    let len = proxy_args.len();
+    assert_eq!(
+        &proxy_args[len - 2..],
+        &["--args".to_string(), "--full".to_string()],
+        "must pass --args --full so Gemini.app opens its full main/login window in foreground"
+    );
 }

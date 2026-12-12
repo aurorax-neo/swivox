@@ -10,6 +10,15 @@ use url::Url;
 
 pub const GEMINI_MACOS_BUNDLE_ID: &str = "com.google.GeminiMacOS";
 
+thread_local! {
+    static TEST_FORCE_STOPPED: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn set_force_gemini_stopped_for_tests(stopped: Option<bool>) -> Option<bool> {
+    TEST_FORCE_STOPPED.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), stopped))
+}
+
 /// `/Applications/Gemini.app/Contents/Helpers/` 内置官方 MCP Server 二进制元数据。
 pub const BUNDLED_HELPER_MCP_SPECS: &[(&str, &str, &str, &str)] = &[
     (
@@ -176,6 +185,9 @@ fn candidate_gemini_bundle_paths(custom_app_path: Option<&str>) -> Vec<PathBuf> 
 
 /// 扫描当前正在运行的 `Gemini.app` 主进程 PID 与其拉起的内置 `Contents/Helpers/agy` Code Mode PID。
 pub fn detect_running_gemini_pids(expected_bundle: Option<&str>) -> (Vec<u32>, Vec<u32>) {
+    if TEST_FORCE_STOPPED.with(|slot| *slot.borrow()) == Some(true) {
+        return (Vec::new(), Vec::new());
+    }
     #[cfg(unix)]
     {
         let Ok(out) = Command::new("ps")
@@ -310,12 +322,61 @@ pub fn resolve_gemini_launch_proxy(
     }
 }
 
-/// 优雅停止正在运行的 `Gemini.app` 及其内置 `Helpers/agy` Code Mode 子进程。
+/// 扫描当前正在运行的 `GeminiAppLauncher.app` 菜单栏守护辅助进程 PID。
+pub fn detect_running_gemini_launcher_pids(expected_bundle: Option<&str>) -> Vec<u32> {
+    if TEST_FORCE_STOPPED.with(|slot| *slot.borrow()) == Some(true) {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        let Ok(out) = Command::new("ps").args(["-axo", "pid=,args="]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let self_pid = std::process::id();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let bundle_prefix = expected_bundle
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/Gemini.app");
+        let mut pids = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let Some(Ok(pid)) = parts.next().map(|s| s.trim().parse::<u32>()) else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let args = parts.next().unwrap_or("").trim();
+            if args.contains("GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher")
+                && (args.contains(bundle_prefix) || args.contains("/Gemini.app/Contents/Helpers/"))
+            {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_bundle;
+        Vec::new()
+    }
+}
+
+/// 优雅停止正在运行的 `Gemini.app`、菜单栏 `GeminiAppLauncher.app` 及其内置 `Helpers/agy` Code Mode 子进程。
 pub fn stop_gemini_app(custom_app_path: Option<&str>) -> anyhow::Result<usize> {
     let info = discover_gemini_installation(custom_app_path);
     let (main_pids, agy_pids) = detect_running_gemini_pids(info.bundle_path.as_deref());
+    let launcher_pids = detect_running_gemini_launcher_pids(info.bundle_path.as_deref());
     let mut all_pids = main_pids;
-    for pid in agy_pids {
+    for pid in agy_pids.into_iter().chain(launcher_pids) {
         if !all_pids.contains(&pid) {
             all_pids.push(pid);
         }
@@ -334,12 +395,14 @@ pub fn stop_gemini_app(custom_app_path: Option<&str>) -> anyhow::Result<usize> {
         for _ in 0..15 {
             std::thread::sleep(Duration::from_millis(200));
             let (still_main, still_agy) = detect_running_gemini_pids(info.bundle_path.as_deref());
-            if still_main.is_empty() && still_agy.is_empty() {
+            let still_launcher = detect_running_gemini_launcher_pids(info.bundle_path.as_deref());
+            if still_main.is_empty() && still_agy.is_empty() && still_launcher.is_empty() {
                 return Ok(all_pids.len());
             }
         }
         let (still_main, still_agy) = detect_running_gemini_pids(info.bundle_path.as_deref());
-        for pid in still_main.into_iter().chain(still_agy) {
+        let still_launcher = detect_running_gemini_launcher_pids(info.bundle_path.as_deref());
+        for pid in still_main.into_iter().chain(still_agy).chain(still_launcher) {
             let _ = Command::new("kill")
                 .args(["-KILL", &pid.to_string()])
                 .status();
@@ -405,6 +468,9 @@ pub fn build_macos_open_gemini_args(
         }
         None => {}
     }
+    // 传入官方 AppDelegate 支持的 `--full` 参数，确保主对话/登录窗口在前台完整展开（而非仅驻留状态栏 minichat）
+    args.push("--args".to_string());
+    args.push("--full".to_string());
     args
 }
 
@@ -438,6 +504,13 @@ pub fn launch_gemini_app(
             let _ = stop_gemini_app(custom_app_path)?;
             restarted = true;
         } else {
+            #[cfg(target_os = "macos")]
+            if Path::new("/usr/bin/open").is_file() && Path::new(&bundle_path).is_dir() {
+                let _ = Command::new("/usr/bin/open")
+                    .args(["-a", &bundle_path])
+                    .stdin(Stdio::null())
+                    .output();
+            }
             return Ok(GeminiLaunchOutcome {
                 bundle_path,
                 executable_path: exe_path,
@@ -475,7 +548,8 @@ pub fn launch_gemini_app(
     }
 
     let mut cmd = Command::new(&exe_path);
-    cmd.stdin(Stdio::null())
+    cmd.arg("--full")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 

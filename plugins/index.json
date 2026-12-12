@@ -98,19 +98,19 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.1",
+      "version": "0.3.3",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
-      "releaseTag": "plugin-gemini-v0.3.1",
-      "changelogZh": "修复 Gemini 原生 Google OAuth 登录令牌交换失败、手动回调会话误清理及单号代理池节点解析问题。",
-      "changelogEn": "Fixed Gemini native Google OAuth token exchange failure, premature manual callback session teardown, and per-account proxy pool node resolution.",
-      "summaryZh": "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生一键切号、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
-      "summaryEn": "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, native account switching, proxy-free launch, bundled MCP servers & Skills.",
+      "releaseTag": "plugin-gemini-v0.3.3",
+      "changelogZh": "新增 Gemini.app 原生加密会话保险库（app-sessions）支持客户端登录态自动捕获与多账号免登录热切，启动注入 --full 前台窗口展开并联动停止 GeminiAppLauncher 残留辅助进程。",
+      "changelogEn": "Added native Gemini.app encrypted session vault (app-sessions) for automatic session capture and login-free multi-account hot switching, foreground --full window activation, and clean GeminiAppLauncher teardown.",
+      "summaryZh": "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、~/.gemini 凭据同步、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
+      "summaryEn": "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, ~/.gemini credential sync, proxy-free launch, bundled MCP servers & Skills.",
       "capabilitiesZh": [
         "Gemini 原生 OAuth PKCE 多账号",
         "Gemini 独立 5h / 7d 额度监控",
-        "原生 --refresh_token 一键切号",
+        "~/.gemini 凭据同步与隔离重启",
         "Gemini.app 免 TUN 代理启动",
         "5 个内置官方 MCP 一键挂载",
         "~/.gemini/config/skills 管理"
@@ -118,7 +118,7 @@
       "capabilitiesEn": [
         "Native Gemini OAuth PKCE Accounts",
         "Independent 5h / 7d Gemini Quota",
-        "Native --refresh_token Switching",
+        "~/.gemini Sync & Isolated Restart",
         "Proxy-Free Isolated Launch",
         "5 Bundled Official MCP Servers",
         "~/.gemini/config/skills Manager"
@@ -128,10 +128,10 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.1/swivox-plugin-gemini-v0.3.1-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.3/swivox-plugin-gemini-v0.3.3-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.1/swivox-plugin-gemini-v0.3.1-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.3/swivox-plugin-gemini-v0.3.3-macos-x64.zip"
         }
       }
     }

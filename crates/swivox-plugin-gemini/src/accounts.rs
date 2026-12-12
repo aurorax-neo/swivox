@@ -23,10 +23,15 @@ use crate::oauth::{
 };
 use crate::process::{
     GeminiLaunchOutcome, discover_gemini_installation, launch_gemini_app,
-    resolve_gemini_launch_proxy, validate_proxy_url,
+    resolve_gemini_launch_proxy, stop_gemini_app, validate_proxy_url,
 };
 use crate::quota::{
     GeminiQuotaSnapshot, deserialize_optional_gemini_quota, fetch_native_gemini_quota,
+};
+use crate::session_vault::{
+    SessionPrepareOutcome, account_has_bound_app_session, live_app_has_authenticated_session,
+    prepare_live_session_for_stopped_app, remove_account_session_vault,
+    spawn_post_launch_session_watcher, sync_live_session_to_vault_non_destructive,
 };
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -166,6 +171,9 @@ impl GeminiAccount {
 pub struct GeminiPluginState {
     #[serde(default)]
     pub active_account_id: Option<String>,
+    /// 当前已挂载到 `~/Library/Application Support/com.google.GeminiMacOS/config/` 的账号 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_app_account_id: Option<String>,
     #[serde(default)]
     pub accounts: Vec<GeminiAccount>,
     #[serde(default)]
@@ -180,6 +188,7 @@ impl Default for GeminiPluginState {
     fn default() -> Self {
         Self {
             active_account_id: None,
+            mounted_app_account_id: None,
             accounts: Vec::new(),
             custom_app_path: String::new(),
             launch_proxy_mode: default_proxy_mode(),
@@ -208,6 +217,7 @@ pub struct GeminiSwitchOutcome {
     pub account: GeminiAccount,
     pub synced_dot_gemini_dir: String,
     pub restarted_app: bool,
+    pub app_session_restored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_applied: Option<String>,
     pub main_window_sso_note: String,
@@ -806,7 +816,20 @@ pub fn delete_gemini_account(account_id: &str) -> anyhow::Result<()> {
     if state.active_account_id.as_deref() == Some(account_id) {
         state.active_account_id = state.accounts.first().map(|a| a.id.clone());
     }
+    if state.mounted_app_account_id.as_deref() == Some(account_id) {
+        state.mounted_app_account_id = None;
+    }
+    remove_account_session_vault(account_id);
     save_state_unlocked(&state)
+}
+
+/// 将本机当前已登录的 `Gemini.app` 原生会话非破坏性同步归档至所属账号保险库。
+pub fn capture_live_gemini_app_session_now(include_http_storages: bool) {
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    if sync_live_session_to_vault_non_destructive(&mut state, include_http_storages) {
+        let _ = save_state_unlocked(&state);
+    }
 }
 
 pub fn update_gemini_launch_settings(
@@ -859,7 +882,7 @@ pub fn sync_account_to_dot_gemini_files(account: &GeminiAccount) -> anyhow::Resu
     Ok(dir)
 }
 
-/// 按当前激活的 Gemini 账号（注入官方内置 `--refresh_token=` 参数与免 TUN 代理）启动或重启 `/Applications/Gemini.app`。
+/// 按当前激活的 Gemini 账号挂载其专属原生加密会话快照（`app-sessions/<account_id>/`）与免 TUN 代理，启动或重启 `/Applications/Gemini.app`。
 pub async fn launch_active_gemini_client(
     restart_if_running: bool,
 ) -> anyhow::Result<GeminiLaunchOutcome> {
@@ -888,28 +911,73 @@ pub async fn launch_active_gemini_client(
         other => other,
     };
 
-    let state_latest = load_gemini_state();
-    let proxy = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_latest)?;
-    let custom_path = state_latest.custom_app_path.clone();
+    let state_before_launch = load_gemini_state();
+    let custom_path_probe = state_before_launch.custom_app_path.clone();
+    let install = discover_gemini_installation(Some(&custom_path_probe));
 
-    tokio::task::spawn_blocking(move || {
-        launch_gemini_app(
-            Some(&custom_path),
-            proxy.as_deref(),
-            None,
-            restart_if_running,
-        )
+    // 若 Gemini.app 正在运行，但挂载的客户端会话与当前激活账号不一致（或保险库已有会话而运行目录仍未登录），自动平滑重启以挂载会话
+    let needs_session_remount = active_acc.as_ref().is_some_and(|acc| {
+        state_before_launch.mounted_app_account_id.as_deref() != Some(acc.id.as_str())
+            || (account_has_bound_app_session(&acc.id, None) && !live_app_has_authenticated_session())
+    });
+    let should_stop_first = install.running && (restart_if_running || needs_session_remount);
+    if should_stop_first {
+        let stop_path = custom_path_probe.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_gemini_app(Some(&stop_path)))
+            .await
+            .context("停止运行中的 Gemini.app 失败")??;
+    }
+
+    let app_is_stopped = !install.running || should_stop_first;
+    let mut account_injected = false;
+    let (proxy, custom_path) = {
+        let _guard = state_lock().lock().ok();
+        let mut state_mut = load_state_unlocked();
+        if let Some(ref acc) = active_acc {
+            if state_mut.active_account_id.is_none() {
+                state_mut.active_account_id = Some(acc.id.clone());
+            }
+            if app_is_stopped {
+                let prep = prepare_live_session_for_stopped_app(&mut state_mut, &acc.id)?;
+                account_injected = prep == SessionPrepareOutcome::RestoredBoundSession;
+                save_state_unlocked(&state_mut)?;
+            } else {
+                let changed = sync_live_session_to_vault_non_destructive(&mut state_mut, false);
+                if changed {
+                    save_state_unlocked(&state_mut)?;
+                }
+                account_injected = account_has_bound_app_session(&acc.id, Some(&state_mut))
+                    && live_app_has_authenticated_session();
+            }
+        }
+        let px = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_mut)?;
+        (px, state_mut.custom_app_path.clone())
+    };
+
+    let mut outcome = tokio::task::spawn_blocking(move || {
+        launch_gemini_app(Some(&custom_path), proxy.as_deref(), None, false)
     })
     .await
-    .context("执行 Gemini.app 启动任务失败")?
+    .context("执行 Gemini.app 启动任务失败")??;
+
+    outcome.restarted = outcome.restarted || should_stop_first;
+    outcome.account_injected = account_injected;
+
+    if !account_injected
+        && let Some(ref acc) = active_acc
+    {
+        spawn_post_launch_session_watcher(acc.id.clone());
+    }
+
+    Ok(outcome)
 }
 
 /// 切换当前激活的 `Gemini.app` Google 账号：
 /// 1. 校验该账号已通过 `Gemini.app` 原生 OAuth 客户端授权；
 /// 2. 自动刷新（若即将过期）并同步写入 `~/.gemini/`；
-/// 3. 更新 `active_account_id`；
-/// 4. 若 `restart_app == true` 且本机已安装 `Gemini.app`，通过官方内置 `--refresh_token=<token>` + 免 TUN 隔离代理重启 `Gemini.app`，
-///    使主对话窗口与内置 Code Mode (`Helpers/agy`) 立即切换至目标 Google 账号。
+/// 3. 若 `restart_app == true`（或 `Gemini.app` 当前未运行），先优雅停止 `Gemini.app` 归档旧号会话，
+///    再挂载目标账号的 `app-sessions/<account_id>/` 原生加密会话快照并按免 TUN 隔离代理拉起 `Gemini.app`；
+/// 4. 若目标账号尚未绑定首次客户端会话，启动后后台观察器将在用户首次点击「登录」完成回调瞬间自动捕获归档。
 pub async fn switch_gemini_account(
     account_id: &str,
     restart_app: bool,
@@ -934,49 +1002,76 @@ pub async fn switch_gemini_account(
         .unwrap_or(target);
 
     let synced_dir = sync_account_to_dot_gemini_files(&acc)?;
+    let custom_probe = snapshot.custom_app_path.clone();
+    let install = discover_gemini_installation(Some(&custom_probe));
+
+    if restart_app && install.found && install.running {
+        let stop_path = custom_probe.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_gemini_app(Some(&stop_path)))
+            .await
+            .context("停止运行中的 Gemini.app 失败")??;
+    }
+
+    let app_is_stopped = !install.running || (restart_app && install.found);
     let now = Utc::now().timestamp();
-    let state_after = {
+    let (state_after, app_session_restored) = {
         let _guard = state_lock().lock().ok();
         let mut state = load_state_unlocked();
+        let restored = if app_is_stopped {
+            let prep = prepare_live_session_for_stopped_app(&mut state, &acc.id)?;
+            prep == SessionPrepareOutcome::RestoredBoundSession
+        } else {
+            let _ = sync_live_session_to_vault_non_destructive(&mut state, false);
+            account_has_bound_app_session(&acc.id, Some(&state))
+        };
         state.active_account_id = Some(acc.id.clone());
         if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == acc.id) {
             slot.last_used = now;
         }
         save_state_unlocked(&state)?;
-        state
+        (state, restored)
     };
 
     let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_after)?;
     let mut restarted_app = false;
-    if restart_app {
+    if restart_app && install.found {
         let custom_path = state_after.custom_app_path.clone();
-        let install = discover_gemini_installation(Some(&custom_path));
-        if install.found {
-            let proxy_clone = proxy.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                launch_gemini_app(
-                    Some(&custom_path),
-                    proxy_clone.as_deref(),
-                    None,
-                    true,
-                )
-            })
-            .await
-            .context("重启 Gemini.app 任务失败")??;
-            restarted_app = outcome.restarted || !install.running;
+        let proxy_clone = proxy.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            launch_gemini_app(Some(&custom_path), proxy_clone.as_deref(), None, false)
+        })
+        .await
+        .context("重启 Gemini.app 任务失败")??;
+        restarted_app = outcome.restarted || true;
+        if !app_session_restored {
+            spawn_post_launch_session_watcher(acc.id.clone());
         }
     }
 
     let main_window_sso_note = if restarted_app {
-        "已同步 ~/.gemini/（Code Mode / CLI 即刻生效）并按免 TUN 隔离代理重启 Gemini.app（注：主窗口网页会话由 Apple Team ID 钥匙串独立管理）。".to_string()
+        if app_session_restored {
+            format!(
+                "已恢复「{}」的 Gemini.app 原生客户端登录态与 ~/.gemini/，并按免 TUN 隔离代理重启生效。",
+                acc.email
+            )
+        } else {
+            format!(
+                "已同步 ~/.gemini/ 并按隔离代理启动 Gemini.app：请在弹出的「登录 Gemini」窗口点击一次「登录」完成「{}」首次会话加密绑定（绑定后支持免登录热切）。",
+                acc.email
+            )
+        }
     } else {
-        "已设为当前默认 Gemini 账号并同步 ~/.gemini/（Code Mode / CLI 即刻生效）。".to_string()
+        format!(
+            "已将「{}」设为当前激活账号并同步 ~/.gemini/（下次启动或重启 Gemini.app 时将自动挂载该账号会话）。",
+            acc.email
+        )
     };
 
     Ok(GeminiSwitchOutcome {
         account: acc,
         synced_dot_gemini_dir: synced_dir.display().to_string(),
         restarted_app,
+        app_session_restored,
         proxy_applied: proxy,
         main_window_sso_note,
     })

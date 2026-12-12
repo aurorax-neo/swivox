@@ -133,6 +133,7 @@ impl SkillsView {
                                 .ghost()
                                 .small_icon()
                                 .icon(IconName::Trash)
+                                .tooltip(t("删除"))
                                 .on_click(move |_, _, cx| {
                                     let k = key_del.clone();
                                     store_del.update(cx, |s, cx| {
@@ -437,7 +438,7 @@ impl Render for SkillsView {
                                             .disabled(is_busy || skill.repo_key.is_empty())
                                             .icon(IconName::Download)
                                             .label(if is_busy {
-                                                t("处理中…")
+                                                t("安装中…")
                                             } else if skill.update_available {
                                                 t("更新")
                                             } else {
@@ -517,7 +518,7 @@ impl Render for SkillsView {
                             .gap_2()
                             .child(
                                 AppButton::new("skills-top-repos")
-                                    .secondary()
+                                    .outline()
                                     .small()
                                     .icon(IconName::FolderOpen)
                                     .label(t("仓库源管理"))
@@ -646,8 +647,9 @@ impl Render for SkillsView {
                                             "skill-bk-res-{}",
                                             bk.id
                                         )))
-                                        .secondary()
+                                        .outline()
                                         .small()
+                                        .icon(IconName::RotateCcw)
                                         .label(t("恢复"))
                                         .on_click(move |_, _, cx| {
                                             let id = bid_res.clone();
@@ -671,6 +673,7 @@ impl Render for SkillsView {
                                         .ghost()
                                         .small_icon()
                                         .icon(IconName::Trash)
+                                        .tooltip(t("删除"))
                                         .on_click(move |_, _, cx| {
                                             let id = bid_del.clone();
                                             let lbl = bk_label_del.clone();

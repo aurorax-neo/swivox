@@ -45,36 +45,36 @@
       "oauthClients": [
         {
           "key": "personal",
-          "labelZh": "Google 个人账号 OAuth",
-          "labelEn": "Google Personal OAuth"
+          "labelZh": "OAuth 登录",
+          "labelEn": "OAuth Sign-In"
         },
         {
           "key": "gcp",
-          "labelZh": "Google Cloud / Workspace OAuth",
-          "labelEn": "Google Cloud / Workspace OAuth"
+          "labelZh": "Workspace 登录",
+          "labelEn": "Workspace Sign-In"
         }
       ],
       "tokenImport": true,
-      "localScanImportLabelZh": "扫描本机导入",
-      "localScanImportLabelEn": "Scan Local Accounts",
+      "localScanImportLabelZh": "读取本机登录",
+      "localScanImportLabelEn": "Read Local Login",
       "export": true,
       "switchModes": [
         {
           "key": "hot_switch",
-          "labelZh": "桌面热切",
-          "labelEn": "Desktop Hot Switch",
+          "labelZh": "切换桌面版",
+          "labelEn": "Switch Desktop",
           "primary": true
         },
         {
           "key": "ide_restart",
-          "labelZh": "切至 IDE",
+          "labelZh": "切换 IDE",
           "labelEn": "Switch IDE",
           "primary": false
         },
         {
           "key": "write_only",
           "labelZh": "仅写凭据",
-          "labelEn": "Write Only",
+          "labelEn": "Write Credentials",
           "primary": false
         }
       ]

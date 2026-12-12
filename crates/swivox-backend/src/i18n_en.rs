@@ -2701,6 +2701,8 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("确认回退插件版本？", "Rollback Plugin Version?"),
     ("将把「{0}」回退至上一本地备份版本 v{1}（账号与配置数据保持不变）。", "Roll back \"{0}\" to previous local backup version v{1} (saved accounts and configuration remain intact)."),
     ("更新说明", "Release Notes"),
+    ("验证回调链接", "Verify Callback URL"),
+    ("管理代理池", "Manage Proxy Pool"),
 ];
 
 pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[

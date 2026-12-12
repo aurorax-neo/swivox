@@ -433,7 +433,7 @@ impl McpView {
                                 AppButton::new("mcp-ed-save")
                                     .primary()
                                     .small()
-                                    .icon(IconName::Save)
+                                    .icon(IconName::Check)
                                     .label(t("保存并同步 MCP"))
                                     .on_click(move |_, window, cx| {
                                         ent_save.update(cx, |this, cx| {
@@ -552,7 +552,7 @@ impl McpView {
                             .gap_2()
                             .child(
                                 AppButton::new("mcp-json-preview-btn")
-                                    .secondary()
+                                    .outline()
                                     .small()
                                     .label(t("解析预览"))
                                     .on_click(move |_, _, cx| {
@@ -565,7 +565,7 @@ impl McpView {
                                     .primary()
                                     .small()
                                     .icon(IconName::Download)
-                                    .label(t("确认批量导入"))
+                                    .label(t("确认导入"))
                                     .on_click(move |_, _, cx| {
                                         let txt = json_inp_apply.read(cx).value().to_string();
                                         store_apply.update(cx, |s, cx| s.import_mcp_json(txt, cx));
@@ -666,12 +666,11 @@ impl Render for McpView {
                                     store_web.update(cx, |s, cx| s.open_external_url(u, cx));
                                 }),
                             )
-                            .child(
-                                AppButton::new(SharedString::from(format!(
+                            .child({
+                                let btn = AppButton::new(SharedString::from(format!(
                                     "mcp-preset-add-{}",
                                     preset.id
                                 )))
-                                .secondary()
                                 .small()
                                 .disabled(already_added)
                                 .icon(if already_added {
@@ -683,13 +682,18 @@ impl Render for McpView {
                                     t("已添加")
                                 } else {
                                     t("一键添加")
-                                })
-                                .on_click(move |_, _, cx| {
+                                });
+                                let btn = if already_added {
+                                    btn.secondary()
+                                } else {
+                                    btn.outline()
+                                };
+                                btn.on_click(move |_, _, cx| {
                                     let id = pid.clone();
                                     let toml = body.clone();
                                     store_add.update(cx, |s, cx| s.upsert_mcp_entry(id, toml, cx));
-                                }),
-                            ),
+                                })
+                            }),
                     )
                     .into_any_element()
             })
@@ -882,7 +886,7 @@ impl Render for McpView {
                             .gap_2()
                             .child(
                                 AppButton::new("mcp-top-sync-live")
-                                    .secondary()
+                                    .outline()
                                     .small()
                                     .icon(IconName::RefreshCw)
                                     .label(t("同步至 config.toml"))
@@ -903,10 +907,10 @@ impl Render for McpView {
                             )
                             .child(
                                 AppButton::new("mcp-top-import-json")
-                                    .secondary()
+                                    .outline()
                                     .small()
-                                    .icon(IconName::Upload)
-                                    .label(t("JSON 导入"))
+                                    .icon(IconName::Download)
+                                    .label(t("导入 JSON"))
                                     .on_click(move |_, _, cx| {
                                         store_json_toggle.update(cx, |s, cx| {
                                             s.mcp_import_open = !s.mcp_import_open;

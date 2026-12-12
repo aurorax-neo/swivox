@@ -446,10 +446,10 @@ impl Render for GeminiEnhanceView {
                                             .label(if running {
                                                 t("重启")
                                             } else {
-                                                t("受管代理启动")
+                                                t("启动")
                                             });
                                             let btn = if running {
-                                                btn.secondary()
+                                                btn.outline()
                                             } else {
                                                 btn.primary()
                                             };
@@ -639,7 +639,7 @@ impl Render for GeminiEnhanceView {
                                     .outline()
                                     .small()
                                     .icon(IconName::Settings)
-                                    .label(t("管理全局代理节点池"))
+                                    .label(t("管理代理池"))
                                     .on_click(move |_, _, cx| {
                                         st_goto_settings
                                             .update(cx, |s, cx| s.navigate(Route::Settings, cx));

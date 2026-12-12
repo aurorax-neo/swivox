@@ -3,7 +3,7 @@
 
 use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -310,7 +310,7 @@ impl GeminiAccountsView {
                 });
                 btn = if m.primary {
                     if is_active {
-                        btn.secondary().icon(IconName::Check)
+                        btn.secondary().icon(IconName::RefreshCw)
                     } else {
                         btn.primary().icon(IconName::Check)
                     }
@@ -333,7 +333,7 @@ impl GeminiAccountsView {
             .collect();
 
         let border_col = if is_active {
-            cx.theme().primary.opacity(0.55)
+            cx.theme().primary.opacity(0.60)
         } else {
             cx.theme().border
         };
@@ -344,7 +344,7 @@ impl GeminiAccountsView {
             .gap_3()
             .p_4()
             .rounded(px(12.))
-            .bg(cx.theme().background)
+            .bg(cx.theme().secondary.opacity(if is_active { 0.36 } else { 0.24 }))
             .border_1()
             .border_color(border_col)
             .child(
@@ -385,7 +385,7 @@ impl GeminiAccountsView {
                                             })
                                             .child(tier_badge)
                                             .when(is_active, |r| {
-                                                r.child(AppBadge::good(t("当前激活")))
+                                                r.child(AppBadge::good(t("当前生效")))
                                             })
                                             .when(acc.disabled, |r| {
                                                 r.child(AppBadge::warn(t("已停用监控")))
@@ -584,6 +584,7 @@ impl GeminiAccountsView {
                         AppButton::new("std-oauth-reopen")
                             .outline()
                             .small()
+                            .icon(IconName::ExternalLink)
                             .label(t("重新打开授权页"))
                             .on_click(move |_, _, _| {
                                 let _ = commands::open_external_url(url_open.clone());
@@ -627,7 +628,7 @@ impl GeminiAccountsView {
                     .small()
                     .disabled(!waiting && sess.login_id.is_empty())
                     .icon(IconName::Check)
-                    .label(t("手动验证回调链接"))
+                    .label(t("验证回调链接"))
                     .on_click(move |_, window, cx| {
                         ent_submit.update(cx, |v, cx| {
                             let raw = v.manual_callback_input.read(cx).value().to_string();
@@ -1168,8 +1169,8 @@ impl Render for GeminiAccountsView {
         let oauth_clients: Vec<PluginOAuthClientSpec> = if acc_spec.oauth_clients.is_empty() {
             vec![PluginOAuthClientSpec {
                 key: "default".to_string(),
-                label_zh: "OAuth 浏览器登录".to_string(),
-                label_en: "OAuth Browser Sign-In".to_string(),
+                label_zh: "OAuth 登录".to_string(),
+                label_en: "OAuth Sign-In".to_string(),
             }]
         } else {
             acc_spec.oauth_clients.clone()
@@ -1226,7 +1227,7 @@ impl Render for GeminiAccountsView {
                             .small()
                             .icon(IconName::Plus)
                             .label(lbl);
-                    btn = if idx == 0 { btn.primary() } else { btn.secondary() };
+                    btn = if idx == 0 { btn.primary() } else { btn.outline() };
                     btn.on_click(move |_, _, cx| {
                         let key = ck.clone();
                         st.update(cx, |s, cx| s.start_standard_plugin_oauth(key, cx));
@@ -1267,129 +1268,168 @@ impl Render for GeminiAccountsView {
             })
             .collect();
 
+        let has_search_query = !query.is_empty();
+        let st_clear_search = self.store.clone();
+        let search_inp_clear = self.search_input.clone();
+
         div()
             .v_flex()
             .w_full()
             .gap_4()
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(oauth_btns)
+                            .when_some(local_scan_label, |row, lbl| {
+                                row.child(
+                                    AppButton::new("std-acc-local-scan")
+                                        .outline()
+                                        .small()
+                                        .disabled(loading)
+                                        .icon(IconName::FolderOpen)
+                                        .label(lbl)
+                                        .on_click(move |_, _, cx| {
+                                            st_local_scan.update(cx, |s, cx| {
+                                                s.import_standard_plugin_local_accounts(cx)
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(acc_spec.token_import, |row| {
+                                row.child(
+                                    AppButton::new("std-acc-open-import")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Download)
+                                        .label(t("导入"))
+                                        .on_click(move |_, _, cx| {
+                                            st_open_imp.update(cx, |s, cx| {
+                                                s.std_import_open = true;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(acc_spec.export, |row| {
+                                row.child(
+                                    AppButton::new("std-acc-open-export")
+                                        .outline()
+                                        .small()
+                                        .disabled(all_accounts.is_empty())
+                                        .icon(IconName::Upload)
+                                        .label(t("导出"))
+                                        .on_click(move |_, _, cx| {
+                                            st_open_exp.update(cx, |s, cx| {
+                                                s.open_standard_plugin_export_modal(cx)
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                AppButton::new("std-acc-refresh-all")
+                                    .outline()
+                                    .small()
+                                    .disabled(loading || all_accounts.is_empty())
+                                    .icon(IconName::RefreshCw)
+                                    .label(if loading {
+                                        t("刷新中…")
+                                    } else {
+                                        t("刷新配额")
+                                    })
+                                    .tooltip(t("刷新全部配额"))
+                                    .on_click(move |_, _, cx| {
+                                        st_refresh_all.update(cx, |s, cx| {
+                                            s.refresh_all_standard_plugin_quotas(cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
             .child(panel_card(
                 cx,
                 div()
                     .v_flex()
                     .w_full()
-                    .gap_3()
+                    .gap_4()
                     .child(
                         div()
                             .h_flex()
-                            .flex_wrap()
                             .w_full()
                             .items_center()
-                            .justify_between()
                             .gap_2()
                             .child(
+                                div().flex_1().child(
+                                    Input::new(&self.search_input).prefix(
+                                        Icon::new(IconName::Search)
+                                            .with_size(gpui_kit::component::Size::Size(px(14.)))
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                                ),
+                            )
+                            .when(has_search_query, |d| {
+                                d.child(
+                                    AppButton::new("std-acc-clear-search")
+                                        .ghost()
+                                        .small_icon()
+                                        .icon(IconName::X)
+                                        .tooltip(t("清除搜索"))
+                                        .on_click(move |_, window, cx| {
+                                            search_inp_clear.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                            st_clear_search.update(cx, |s, cx| {
+                                                s.std_accounts_search_query.clear();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(if cards.is_empty() {
+                        div()
+                            .v_flex()
+                            .w_full()
+                            .p_5()
+                            .rounded(px(10.))
+                            .bg(cx.theme().secondary.opacity(0.24))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .items_center()
+                            .gap_1p5()
+                            .child(
                                 div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .children(oauth_btns)
-                                    .when_some(local_scan_label, |row, lbl| {
-                                        row.child(
-                                            AppButton::new("std-acc-local-scan")
-                                                .outline()
-                                                .small()
-                                                .disabled(loading)
-                                                .icon(IconName::FolderOpen)
-                                                .label(lbl)
-                                                .on_click(move |_, _, cx| {
-                                                    st_local_scan.update(cx, |s, cx| {
-                                                        s.import_standard_plugin_local_accounts(cx)
-                                                    });
-                                                }),
-                                        )
-                                    }),
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t("当前尚未添加任何账号")),
                             )
                             .child(
                                 div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(acc_spec.token_import, |row| {
-                                        row.child(
-                                            AppButton::new("std-acc-open-import")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Download)
-                                                .label(t("导入"))
-                                                .on_click(move |_, _, cx| {
-                                                    st_open_imp.update(cx, |s, cx| {
-                                                        s.std_import_open = true;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .when(acc_spec.export, |row| {
-                                        row.child(
-                                            AppButton::new("std-acc-open-export")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Copy)
-                                                .label(t("导出"))
-                                                .on_click(move |_, _, cx| {
-                                                    st_open_exp.update(cx, |s, cx| {
-                                                        s.open_standard_plugin_export_modal(cx)
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        AppButton::new("std-acc-refresh-all")
-                                            .outline()
-                                            .small()
-                                            .disabled(loading || all_accounts.is_empty())
-                                            .icon(IconName::RefreshCw)
-                                            .label(if loading {
-                                                t("刷新中…")
-                                            } else {
-                                                t("刷新配额")
-                                            })
-                                            .tooltip(t("刷新全部配额"))
-                                            .on_click(move |_, _, cx| {
-                                                st_refresh_all.update(cx, |s, cx| {
-                                                    s.refresh_all_standard_plugin_quotas(cx)
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(Input::new(&self.search_input)),
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t("点击上方 OAuth 登录按钮或导入按钮添加账号，各插件账号池已物理隔离保存。")),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().v_flex().w_full().gap_3().children(cards).into_any_element()
+                    }),
             ))
-            .child(if cards.is_empty() {
-                panel_card(
-                    cx,
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .py_10()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .child(t("当前尚未添加任何账号")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t("点击上方 OAuth 登录按钮或导入按钮添加账号，各插件账号池已物理隔离保存。")),
-                        ),
-                )
-                .into_any_element()
-            } else {
-                div().v_flex().w_full().gap_3().children(cards).into_any_element()
-            })
     }
 }

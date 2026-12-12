@@ -43,8 +43,8 @@
       "oauthClients": [
         {
           "key": "gemini_macos",
-          "labelZh": "Gemini 原生 Google 登录",
-          "labelEn": "Gemini Native Google Sign-In"
+          "labelZh": "OAuth 登录",
+          "labelEn": "OAuth Sign-In"
         }
       ],
       "tokenImport": true,
@@ -58,8 +58,8 @@
         },
         {
           "key": "default_only",
-          "labelZh": "仅切凭据",
-          "labelEn": "Sync ~/.gemini",
+          "labelZh": "仅写凭据",
+          "labelEn": "Write Credentials",
           "primary": false
         }
       ]

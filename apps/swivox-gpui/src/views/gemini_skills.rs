@@ -1,7 +1,7 @@
 //! 通用标准服务商插件（`uiMode == "standard"`）Skills 技能仓库安装、启停与本地备份恢复视图。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -134,9 +134,10 @@ impl GeminiSkillsView {
                                 AppButton::new(SharedString::from(format!(
                                     "std-sk-repo-del-{key}"
                                 )))
-                                .danger()
+                                .ghost()
                                 .small_icon()
                                 .icon(IconName::Trash)
+                                .tooltip(t("删除"))
                                 .on_click(move |_, _, cx| {
                                     let k = key_del.clone();
                                     st_del.update(cx, |s, cx| {
@@ -179,7 +180,7 @@ impl GeminiSkillsView {
                             .primary()
                             .small()
                             .icon(IconName::Plus)
-                            .label(t("添加"))
+                            .label(t("添加源"))
                             .on_click(move |_, window, cx| {
                                 ent_add.update(cx, |v, cx| {
                                     let repo = StandardSkillRepoEntry {
@@ -220,7 +221,7 @@ impl GeminiSkillsView {
                 AppButton::new("std-sk-repo-close")
                     .outline()
                     .small()
-                    .label(t("关闭窗口"))
+                    .label(t("关闭"))
                     .on_click(move |_, _, cx| {
                         st_close.update(cx, |s, cx| {
                             s.std_skills_repos_open = false;
@@ -257,6 +258,7 @@ impl Render for GeminiSkillsView {
             .iter()
             .filter(|s| s.installed || s.enabled)
             .count();
+        let enabled_cnt = all_skills.iter().filter(|s| s.enabled).count();
         let update_cnt = all_skills.iter().filter(|s| s.update_available).count();
 
         let filtered: Vec<_> = all_skills
@@ -413,28 +415,6 @@ impl Render for GeminiSkillsView {
                                             });
                                         }),
                                     )
-                                    .child(
-                                        AppButton::new(SharedString::from(format!(
-                                            "std-sk-un-{}",
-                                            sk.id
-                                        )))
-                                        .danger()
-                                        .small_icon()
-                                        .icon(IconName::Trash)
-                                        .on_click(move |_, _, cx| {
-                                            let id = id_un.clone();
-                                            let name = nm_un.clone();
-                                            st_un.update(cx, |s, cx| {
-                                                s.request_action_confirm(
-                                                    PendingActionConfirm::UninstallStandardSkill {
-                                                        id,
-                                                        name,
-                                                    },
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                    )
                                 })
                                 .when(
                                     (!sk.installed && !sk.repo_key.is_empty()) || sk.update_available,
@@ -465,7 +445,32 @@ impl Render for GeminiSkillsView {
                                             }),
                                         )
                                     },
-                                ),
+                                )
+                                .when(sk.installed && !sk.bundled, |r| {
+                                    r.child(
+                                        AppButton::new(SharedString::from(format!(
+                                            "std-sk-un-{}",
+                                            sk.id
+                                        )))
+                                        .ghost()
+                                        .small_icon()
+                                        .icon(IconName::Trash)
+                                        .tooltip(t("卸载（自动移入备份区）"))
+                                        .on_click(move |_, _, cx| {
+                                            let id = id_un.clone();
+                                            let name = nm_un.clone();
+                                            st_un.update(cx, |s, cx| {
+                                                s.request_action_confirm(
+                                                    PendingActionConfirm::UninstallStandardSkill {
+                                                        id,
+                                                        name,
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    )
+                                }),
                         )
                         .into_any_element()
                 })
@@ -480,6 +485,64 @@ impl Render for GeminiSkillsView {
             .v_flex()
             .w_full()
             .gap_4()
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(AppBadge::secondary(format!(
+                                "{}：{installed_or_local_cnt}",
+                                t("已安装")
+                            )))
+                            .child(AppBadge::good(format!("{}：{enabled_cnt}", t("启用中"))))
+                            .child(AppBadge::outline(skills_dir)),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                AppButton::new("std-sk-open-repos")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label(t("仓库源管理"))
+                                    .on_click(move |_, _, cx| {
+                                        st_repos.update(cx, |s, cx| {
+                                            s.std_skills_repos_open = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("std-sk-refresh")
+                                    .primary()
+                                    .small()
+                                    .disabled(loading)
+                                    .icon(IconName::RefreshCw)
+                                    .label(if loading {
+                                        t("刷新中…")
+                                    } else {
+                                        t("刷新远端目录")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_refresh
+                                            .update(cx, |s, cx| s.refresh_standard_skills(true, cx));
+                                    }),
+                            ),
+                    ),
+            )
             .child(panel_card(
                 cx,
                 div()
@@ -492,55 +555,25 @@ impl Render for GeminiSkillsView {
                             .flex_wrap()
                             .w_full()
                             .items_center()
-                            .justify_between()
                             .gap_3()
+                            .child(
+                                div().flex_1().min_w(px(220.)).child(
+                                    Input::new(&self.search_input).prefix(
+                                        Icon::new(IconName::Search)
+                                            .with_size(gpui_kit::component::Size::Size(px(14.)))
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                                ),
+                            )
                             .child(
                                 div()
                                     .h_flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_2()
-                                    .children(tab_btns)
-                                    .child(AppBadge::secondary(skills_dir)),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        AppButton::new("std-sk-open-repos")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label(t("仓库源"))
-                                            .on_click(move |_, _, cx| {
-                                                st_repos.update(cx, |s, cx| {
-                                                    s.std_skills_repos_open = true;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("std-sk-refresh")
-                                            .primary()
-                                            .small()
-                                            .disabled(loading)
-                                            .icon(IconName::RefreshCw)
-                                            .label(if loading {
-                                                t("刷新中...")
-                                            } else {
-                                                t("刷新远端清单")
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                st_refresh.update(cx, |s, cx| {
-                                                    s.refresh_standard_skills(true, cx)
-                                                });
-                                            }),
-                                    ),
+                                    .gap_1p5()
+                                    .children(tab_btns),
                             ),
                     )
-                    .child(Input::new(&self.search_input))
                     .child(list_el),
             ))
             .when(!backups.is_empty(), |root| {
@@ -579,6 +612,7 @@ impl Render for GeminiSkillsView {
                                         )))
                                         .outline()
                                         .small()
+                                        .icon(IconName::RotateCcw)
                                         .label(t("恢复"))
                                         .on_click(move |_, _, cx| {
                                             let bid = bid_res.clone();
@@ -599,9 +633,10 @@ impl Render for GeminiSkillsView {
                                             "std-sk-bk-del-{}",
                                             bk.backup_id
                                         )))
-                                        .danger()
+                                        .ghost()
                                         .small_icon()
                                         .icon(IconName::Trash)
+                                        .tooltip(t("删除"))
                                         .on_click(move |_, _, cx| {
                                             let bid = bid_del.clone();
                                             let lbl = lbl_del.clone();
@@ -625,8 +660,13 @@ impl Render for GeminiSkillsView {
                     div()
                         .v_flex()
                         .w_full()
-                        .gap_2p5()
-                        .child(div().text_sm().font_semibold().child(t("本地卸载归档备份")))
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .child(t("已卸载 Skill 备份恢复区")),
+                        )
                         .children(b_rows),
                 ))
             })

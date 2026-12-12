@@ -392,7 +392,7 @@ impl EnhanceView {
                                     .outline()
                                     .small()
                                     .icon(IconName::Settings)
-                                    .label(t("管理代理列表"))
+                                    .label(t("管理代理池"))
                                     .on_click(move |_, _, cx| {
                                         st_goto_settings.update(cx, |s, cx| {
                                             s.navigate(crate::routes::Route::Settings, cx);

@@ -1289,6 +1289,28 @@ mod visual_audit {
                 }),
             ),
             (
+                "23c2_gemini_mcp.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.active_tool = "gemini".to_string();
+                            s.navigate(Route::GeminiMcp, cx);
+                        });
+                    });
+                }),
+            ),
+            (
+                "23c3_gemini_skills.png",
+                Box::new(|hcx, store| {
+                    hcx.update(|app| {
+                        store.update(app, |s, cx| {
+                            s.active_tool = "gemini".to_string();
+                            s.navigate(Route::GeminiSkills, cx);
+                        });
+                    });
+                }),
+            ),
+            (
                 "23d_gemini_export_checked_dark.png",
                 Box::new(|hcx, store| {
                     hcx.update(|app| {

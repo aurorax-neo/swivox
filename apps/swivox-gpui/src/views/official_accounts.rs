@@ -177,8 +177,20 @@ impl OfficialAccountsView {
                                 .items_center()
                                 .gap_2()
                                 .child(
+                                    AppButton::new("oauth-open-browser")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label(t("重新打开授权页"))
+                                        .on_click(move |_, _, cx| {
+                                            let url = auth_url_open.clone();
+                                            store_open
+                                                .update(cx, |s, cx| s.open_external_url(url, cx));
+                                        }),
+                                )
+                                .child(
                                     AppButton::new("oauth-copy-url")
-                                        .secondary()
+                                        .outline()
                                         .small()
                                         .icon(IconName::Copy)
                                         .label(t("复制授权链接"))
@@ -197,22 +209,10 @@ impl OfficialAccountsView {
                                         }),
                                 )
                                 .child(
-                                    AppButton::new("oauth-open-browser")
-                                        .secondary()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label(t("打开浏览器"))
-                                        .on_click(move |_, _, cx| {
-                                            let url = auth_url_open.clone();
-                                            store_open
-                                                .update(cx, |s, cx| s.open_external_url(url, cx));
-                                        }),
-                                )
-                                .child(
                                     AppButton::new("oauth-cancel")
-                                        .ghost()
+                                        .outline()
                                         .small()
-                                        .label(t("取消"))
+                                        .label(t("取消登录"))
                                         .on_click(move |_, _, cx| {
                                             store_cancel
                                                 .update(cx, |s, cx| s.cancel_official_oauth(cx));
@@ -262,7 +262,8 @@ impl OfficialAccountsView {
                         AppButton::new("oauth-submit-manual-callback")
                             .primary()
                             .small()
-                            .label(t("提交手动回调"))
+                            .icon(IconName::Check)
+                            .label(t("验证回调链接"))
                             .on_click(move |_, window, cx| {
                                 let cb = callback_input.read(cx).value().to_string();
                                 let lbl = label_input.read(cx).value().trim().to_string();
@@ -330,13 +331,31 @@ impl OfficialAccountsView {
                     div()
                         .h_flex()
                         .items_center()
+                        .justify_end()
                         .gap_2()
+                        .child(
+                            AppButton::new("official-close-import")
+                                .outline()
+                                .small()
+                                .label(t("取消"))
+                                .on_click(move |_, _, cx| {
+                                    store_close.update(cx, |s, cx| {
+                                        s.import_open = false;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
                         .child(
                             AppButton::new("official-confirm-import")
                                 .primary()
                                 .small()
                                 .disabled(importing)
-                                .label(t("确认导入"))
+                                .icon(IconName::Download)
+                                .label(if importing {
+                                    t("导入中…")
+                                } else {
+                                    t("确认导入")
+                                })
                                 .on_click(move |_, window, cx| {
                                     let text = body_input.read(cx).value().to_string();
                                     let lbl = label_input.read(cx).value().trim().to_string();
@@ -352,18 +371,6 @@ impl OfficialAccountsView {
                                             (!lbl.is_empty()).then_some(lbl),
                                             cx,
                                         );
-                                    });
-                                }),
-                        )
-                        .child(
-                            AppButton::new("official-close-import")
-                                .secondary()
-                                .small()
-                                .label(t("收起"))
-                                .on_click(move |_, _, cx| {
-                                    store_close.update(cx, |s, cx| {
-                                        s.import_open = false;
-                                        cx.notify();
                                     });
                                 }),
                         ),
@@ -582,7 +589,7 @@ impl OfficialAccountsView {
         };
 
         let active_border = if acc.is_active {
-            cx.theme().primary.opacity(0.65)
+            cx.theme().primary.opacity(0.60)
         } else {
             cx.theme().border
         };
@@ -592,8 +599,8 @@ impl OfficialAccountsView {
             .w_full()
             .gap_3p5()
             .p_4()
-            .rounded(px(11.))
-            .bg(cx.theme().secondary.opacity(if acc.is_active { 0.42 } else { 0.28 }))
+            .rounded(px(12.))
+            .bg(cx.theme().secondary.opacity(if acc.is_active { 0.36 } else { 0.24 }))
             .border_1()
             .border_color(active_border)
             .child(
@@ -668,17 +675,25 @@ impl OfficialAccountsView {
                                     .small()
                                     .disabled(switching)
                                     .icon(IconName::RefreshCw)
-                                    .label(t("重新应用"))
+                                    .label(if switching {
+                                        t("切换中…")
+                                    } else {
+                                        t("重新应用")
+                                    })
                                 } else {
                                     AppButton::new(SharedString::from(format!(
                                         "official-use-{}",
                                         acc.id
                                     )))
-                                    .outline()
+                                    .primary()
                                     .small()
                                     .disabled(switching)
-                                    .icon(IconName::ArrowLeftRight)
-                                    .label(t("切换使用"))
+                                    .icon(IconName::Check)
+                                    .label(if switching {
+                                        t("切换中…")
+                                    } else {
+                                        t("切换账号")
+                                    })
                                 }
                                 .on_click(move |_, _, cx| {
                                     let target = acc_use.clone();
@@ -687,6 +702,13 @@ impl OfficialAccountsView {
                                         cx.notify();
                                     });
                                 }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(16.))
+                                    .mx_0p5()
+                                    .bg(cx.theme().border),
                             )
                             .child(
                                 AppButton::new(SharedString::from(format!(
@@ -999,78 +1021,98 @@ impl Render for OfficialAccountsView {
                     .h_flex()
                     .w_full()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        AppButton::new("official-top-oauth")
-                            .primary()
-                            .small()
-                            .disabled(oauth_waiting)
-                            .icon(IconName::Plus)
-                            .label(if oauth_waiting {
-                                t("等待授权…")
-                            } else {
-                                t("OAuth 登录")
-                            })
-                            .on_click(move |_, _, cx| {
-                                let lbl = oauth_lbl_input.read(cx).value().trim().to_string();
-                                store_oauth.update(cx, |s, cx| {
-                                    s.start_official_oauth(
-                                        (!lbl.is_empty()).then_some(lbl),
-                                        cx,
-                                    );
-                                });
-                            }),
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                AppButton::new("official-top-oauth")
+                                    .primary()
+                                    .small()
+                                    .disabled(oauth_waiting)
+                                    .icon(IconName::Plus)
+                                    .label(if oauth_waiting {
+                                        t("等待授权…")
+                                    } else {
+                                        t("OAuth 登录")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let lbl =
+                                            oauth_lbl_input.read(cx).value().trim().to_string();
+                                        store_oauth.update(cx, |s, cx| {
+                                            s.start_official_oauth(
+                                                (!lbl.is_empty()).then_some(lbl),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("official-top-import-local")
+                                    .outline()
+                                    .small()
+                                    .disabled(importing)
+                                    .icon(IconName::FolderOpen)
+                                    .label(t("读取本机登录"))
+                                    .on_click(move |_, _, cx| {
+                                        store_local
+                                            .update(cx, |s, cx| s.import_official_from_local(cx));
+                                    }),
+                            ),
                     )
                     .child(
-                        AppButton::new("official-top-import-local")
-                            .secondary()
-                            .small()
-                            .disabled(importing)
-                            .icon(IconName::Download)
-                            .label(t("读取本机登录"))
-                            .on_click(move |_, _, cx| {
-                                store_local
-                                    .update(cx, |s, cx| s.import_official_from_local(cx));
-                            }),
-                    )
-                    .child(
-                        AppButton::new("official-top-import")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Upload)
-                            .label(t("导入"))
-                            .on_click(move |_, _, cx| {
-                                store_import_toggle.update(cx, |s, cx| {
-                                    s.import_open = !s.import_open;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        AppButton::new("official-top-export")
-                            .secondary()
-                            .small()
-                            .disabled(!has_accounts)
-                            .icon(IconName::Save)
-                            .label(t("导出"))
-                            .on_click(move |_, _, cx| {
-                                store_export
-                                    .update(cx, |s, cx| s.open_official_export_modal(cx));
-                            }),
-                    )
-                    .child(
-                        AppButton::new("official-top-refresh-quotas")
-                            .secondary()
-                            .small()
-                            .disabled(refreshing_any_quota || !has_accounts)
-                            .icon(IconName::RefreshCw)
-                            .label(t("刷新全部配额"))
-                            .on_click(move |_, _, cx| {
-                                store_quota_all
-                                    .update(cx, |s, cx| s.refresh_official_quota(None, cx));
-                            }),
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                AppButton::new("official-top-import")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label(t("导入"))
+                                    .on_click(move |_, _, cx| {
+                                        store_import_toggle.update(cx, |s, cx| {
+                                            s.import_open = !s.import_open;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("official-top-export")
+                                    .outline()
+                                    .small()
+                                    .disabled(!has_accounts)
+                                    .icon(IconName::Upload)
+                                    .label(t("导出"))
+                                    .on_click(move |_, _, cx| {
+                                        store_export
+                                            .update(cx, |s, cx| s.open_official_export_modal(cx));
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("official-top-refresh-quotas")
+                                    .outline()
+                                    .small()
+                                    .disabled(refreshing_any_quota || !has_accounts)
+                                    .icon(IconName::RefreshCw)
+                                    .label(if refreshing_any_quota {
+                                        t("刷新中…")
+                                    } else {
+                                        t("刷新配额")
+                                    })
+                                    .tooltip(t("刷新全部配额"))
+                                    .on_click(move |_, _, cx| {
+                                        store_quota_all
+                                            .update(cx, |s, cx| s.refresh_official_quota(None, cx));
+                                    }),
+                            ),
                     ),
             )
             .child(panel_card(
@@ -1170,7 +1212,7 @@ impl Render for OfficialAccountsView {
                                         .gap_2()
                                         .child(
                                             AppButton::new("official-prev-page")
-                                                .secondary()
+                                                .outline()
                                                 .small()
                                                 .disabled(current_page <= 1)
                                                 .label(t("上一页"))
@@ -1184,7 +1226,7 @@ impl Render for OfficialAccountsView {
                                         )
                                         .child(
                                             AppButton::new("official-next-page")
-                                                .secondary()
+                                                .outline()
                                                 .small()
                                                 .disabled(current_page >= total_pages)
                                                 .label(t("下一页"))

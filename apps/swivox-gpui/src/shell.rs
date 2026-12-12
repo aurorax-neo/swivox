@@ -1923,7 +1923,7 @@ impl ManagerShell {
                     AppButton::new("official-modal-edit-save")
                         .primary()
                         .small()
-                        .icon(IconName::Save)
+                        .icon(IconName::Check)
                         .label(t("保存设置"))
                         .on_click(move |_, _, cx| {
                             let val = lbl_inp.read(cx).value().to_string();

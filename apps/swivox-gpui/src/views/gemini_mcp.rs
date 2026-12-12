@@ -1,7 +1,7 @@
 //! 通用标准服务商插件（`uiMode == "standard"`）MCP Server 可视化管理与内置预设一键挂载视图。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -12,7 +12,7 @@ use swivox_backend::phase4_rules::matches_management_query;
 use swivox_plugin_api::{StandardMcpKeyValue, StandardMcpServerEntry};
 
 use crate::store::{AppStore, PendingActionConfirm};
-use crate::views::{modal_content_overlay, panel_card};
+use crate::views::{avatar_badge, modal_content_overlay, panel_card};
 use crate::widgets::{AppBadge, AppButton};
 
 pub struct GeminiMcpView {
@@ -265,9 +265,9 @@ impl GeminiMcpView {
             cx,
             "modal-std-mcp-editor",
             if self.editor_is_new {
-                t("新增 MCP Server")
+                t("新建 MCP 服务器")
             } else {
-                t("编辑 MCP Server")
+                t("编辑 MCP 服务器")
             },
             Some(SharedString::from(config_path.to_string())),
             px(580.),
@@ -389,10 +389,12 @@ impl Render for GeminiMcpView {
             .map(|s| s.presets.clone())
             .unwrap_or_default();
         let has_presets = !presets.is_empty();
-        let servers: Vec<_> = snap
+        let all_servers = snap
             .as_ref()
             .map(|s| s.servers.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let total_server_count = all_servers.len();
+        let servers: Vec<_> = all_servers
             .into_iter()
             .filter(|srv| matches_management_query(&[&srv.id, &srv.command, &srv.url], &query))
             .collect();
@@ -449,13 +451,19 @@ impl Render for GeminiMcpView {
                             ),
                     )
                     .child(if p.installed {
-                        AppBadge::good(t("已挂载")).into_any_element()
+                        AppButton::new(SharedString::from(format!("std-mcp-preset-{pid}")))
+                            .secondary()
+                            .small()
+                            .disabled(true)
+                            .icon(IconName::CircleCheck)
+                            .label(t("已添加"))
+                            .into_any_element()
                     } else {
                         AppButton::new(SharedString::from(format!("std-mcp-preset-{pid}")))
                             .outline()
                             .small()
                             .icon(IconName::Plus)
-                            .label(t("一键挂载"))
+                            .label(t("一键添加"))
                             .on_click(move |_, _, cx| {
                                 let id = pid.clone();
                                 st_mount.update(cx, |s, cx| s.mount_standard_mcp_preset(id, cx));
@@ -476,7 +484,7 @@ impl Render for GeminiMcpView {
                 .border_color(cx.theme().border)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(t("当前暂无已配置的 MCP Server。可点击「一键挂载」预设或「新增 MCP Server」。"))
+                .child(t("当前还没有托管的 MCP 服务器。可点击右上角「新建 MCP」或从下方官方预设一键添加。"))
                 .into_any_element()
         } else {
             let rows: Vec<AnyElement> = servers
@@ -496,6 +504,12 @@ impl Render for GeminiMcpView {
                     } else {
                         format!("{} {}", srv.command, srv.args.join(" "))
                     };
+                    let initial = srv
+                        .id
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "M".to_string());
 
                     div()
                         .h_flex()
@@ -506,47 +520,62 @@ impl Render for GeminiMcpView {
                         .gap_3()
                         .p_3p5()
                         .rounded(px(10.))
-                        .bg(cx.theme().secondary.opacity(0.26))
+                        .bg(cx.theme().secondary.opacity(0.28))
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(
                             div()
-                                .v_flex()
+                                .h_flex()
+                                .items_center()
+                                .gap_3()
                                 .flex_1()
                                 .min_w(px(220.))
-                                .gap_1()
+                                .child(avatar_badge(cx, initial))
                                 .child(
                                     div()
-                                        .h_flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
+                                        .v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .child(srv.id.clone()),
+                                                .h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .child(srv.id.clone()),
+                                                )
+                                                .child(if srv.enabled {
+                                                    AppBadge::good(t("已启用"))
+                                                } else {
+                                                    AppBadge::secondary(t("已停用"))
+                                                })
+                                                .child(AppBadge::outline(if is_http {
+                                                    "HTTP"
+                                                } else {
+                                                    "Stdio"
+                                                }))
+                                                .when(srv.bundled_helper, |r| {
+                                                    r.child(AppBadge::info("Bundled Helper"))
+                                                }),
                                         )
-                                        .child(AppBadge::outline(if is_http {
-                                            "HTTP"
-                                        } else {
-                                            "Stdio"
-                                        }))
-                                        .when(srv.bundled_helper, |r| {
-                                            r.child(AppBadge::info("Bundled Helper"))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(summary),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(summary),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
                                 .h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -568,9 +597,10 @@ impl Render for GeminiMcpView {
                                         "std-mcp-edit-{}",
                                         srv.id
                                     )))
-                                    .outline()
-                                    .small()
-                                    .label(t("编辑"))
+                                    .ghost()
+                                    .small_icon()
+                                    .icon(IconName::SquarePen)
+                                    .tooltip(t("编辑"))
                                     .on_click(move |_, _, cx| {
                                         let e = entry_edit.clone();
                                         st_edit.update(cx, |s, cx| {
@@ -583,9 +613,10 @@ impl Render for GeminiMcpView {
                                         "std-mcp-del-{}",
                                         srv.id
                                     )))
-                                    .danger()
+                                    .ghost()
                                     .small_icon()
                                     .icon(IconName::Trash)
+                                    .tooltip(t("删除"))
                                     .on_click(move |_, _, cx| {
                                         let id = sid_del.clone();
                                         st_del.update(cx, |s, cx| {
@@ -611,6 +642,84 @@ impl Render for GeminiMcpView {
             .v_flex()
             .w_full()
             .gap_4()
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(AppBadge::secondary(format!(
+                                "{}：{total_server_count}",
+                                t("托管 MCP")
+                            )))
+                            .child(AppBadge::info(config_path)),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                AppButton::new("std-mcp-refresh")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(t("刷新"))
+                                    .on_click(move |_, _, cx| {
+                                        st_ref.update(cx, |s, cx| s.refresh_standard_mcp(cx));
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("std-mcp-open-import")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Download)
+                                    .label(t("导入 JSON"))
+                                    .on_click(move |_, _, cx| {
+                                        st_imp.update(cx, |s, cx| {
+                                            s.std_mcp_import_open = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                AppButton::new("std-mcp-open-new")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(t("新建 MCP"))
+                                    .on_click(move |_, _, cx| {
+                                        st_new.update(cx, |s, cx| {
+                                            s.open_new_standard_mcp_editor(cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .child(panel_card(
+                cx,
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_3p5()
+                    .child(
+                        Input::new(&self.search_input).prefix(
+                            Icon::new(IconName::Search)
+                                .with_size(gpui_kit::component::Size::Size(px(14.)))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    )
+                    .child(server_rows),
+            ))
             .when(has_presets, |root| {
                 root.child(panel_card(
                     cx,
@@ -620,85 +729,12 @@ impl Render for GeminiMcpView {
                         .gap_3()
                         .child(
                             div()
-                                .h_flex()
-                                .flex_wrap()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t("内置官方 MCP 预设")),
-                                )
-                                .child(AppBadge::secondary(config_path.clone())),
+                                .text_sm()
+                                .font_semibold()
+                                .child(t("常用 MCP 预设库")),
                         )
                         .children(preset_cards),
                 ))
             })
-            .child(panel_card(
-                cx,
-                div()
-                    .v_flex()
-                    .w_full()
-                    .gap_3p5()
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.search_input)))
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(!has_presets, |r| {
-                                        r.child(AppBadge::secondary(config_path))
-                                    })
-                                    .child(
-                                        AppButton::new("std-mcp-open-import")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::Download)
-                                            .label(t("导入 MCP JSON"))
-                                            .on_click(move |_, _, cx| {
-                                                st_imp.update(cx, |s, cx| {
-                                                    s.std_mcp_import_open = true;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("std-mcp-open-new")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label(t("新增 MCP Server"))
-                                            .on_click(move |_, _, cx| {
-                                                st_new.update(cx, |s, cx| {
-                                                    s.open_new_standard_mcp_editor(cx)
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("std-mcp-refresh")
-                                            .outline()
-                                            .small_icon()
-                                            .icon(IconName::RefreshCw)
-                                            .on_click(move |_, _, cx| {
-                                                st_ref.update(cx, |s, cx| {
-                                                    s.refresh_standard_mcp(cx)
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(server_rows),
-            ))
     }
 }

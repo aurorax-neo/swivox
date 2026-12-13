@@ -592,6 +592,12 @@ async fn query_cloudcode_quota(cred: &mut UnifiedCredential) -> anyhow::Result<V
                 .unwrap_or_else(|| format!("{} 账号访问受限 (403)", provider_display_title(&cred.provider)))
         );
     }
+    if snap.groups.is_empty() {
+        bail!(
+            "{} 配额接口未返回任何有效额度组",
+            provider_display_title(&cred.provider)
+        );
+    }
 
     if let Some(ref pid) = snap.project_id {
         cred.google_project_id = Some(pid.clone());
@@ -626,7 +632,10 @@ async fn query_cloudcode_quota(cred: &mut UnifiedCredential) -> anyhow::Result<V
             raw_group_key: format!("{}:{}", cred.provider, g.group_id),
             source_label: g.display_name,
             windows,
-            detected_plan: snap.raw_tier_id.clone().or(Some(snap.subscription_tier.clone())),
+            detected_plan: snap.raw_tier_id.clone().or_else(|| {
+                (!snap.subscription_tier.trim().is_empty())
+                    .then(|| snap.subscription_tier.clone())
+            }),
         });
     }
     Ok(groups)

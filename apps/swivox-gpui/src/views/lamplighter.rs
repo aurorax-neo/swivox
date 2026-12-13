@@ -263,7 +263,13 @@ impl LamplighterView {
                                 div()
                                     .text_xs()
                                     .font_medium()
-                                    .child(format!("{}  {:.0}%", w.short_label, pct)),
+                                    .child(format!(
+                                        "{}  {}",
+                                        w.short_label,
+                                        swivox_core::lamplighter::notify::format_remaining_pct_label(
+                                            pct
+                                        )
+                                    )),
                             )
                             .child(
                                 div()

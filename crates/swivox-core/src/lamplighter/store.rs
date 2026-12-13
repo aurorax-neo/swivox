@@ -86,6 +86,9 @@ pub struct WindowAlertState {
     pub reset_notice_sent_for: i64,
     pub bounce_since: i64,
     pub bounce_readings: u32,
+    /// 阈值边缘抖动防误报：记录处于阈值 ±2% 边缘区的待确认告警等级与连续命中次数。
+    pub pending_severity: u8,
+    pub pending_severity_hits: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +121,10 @@ pub struct PlanTrackState {
     pub plan: String,
     pub checked_at: i64,
     pub windows_sig: String,
+    /// 套餐变更二次/三次防抖确认状态（防止上游瞬时降级误报 `Pro/Ultra → Free`）。
+    pub pending_plan: String,
+    pub pending_plan_hits: u32,
+    pub pending_plan_since: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

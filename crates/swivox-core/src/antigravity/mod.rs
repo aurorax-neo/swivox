@@ -827,14 +827,30 @@ pub async fn refresh_account_quota(account_id: &str) -> anyhow::Result<Antigravi
     .await?;
 
     let mut latest = load_antigravity_state();
+    let mut merged = snapshot.clone();
     if let Some(target) = latest.accounts.iter_mut().find(|a| a.id == account_id) {
-        if let Some(ref pid) = snapshot.project_id {
+        if let Some(ref pid) = merged.project_id {
             target.token.project_id = Some(pid.clone());
         }
-        target.quota = Some(snapshot.clone());
-        save_antigravity_state(&latest)?;
+        // loadCodeAssist 瞬时抖动未返回等级时，保留已缓存的订阅等级，避免界面与点灯人闪降为 Free
+        if let Some(prev) = target.quota.as_ref() {
+            if merged.subscription_tier.trim().is_empty() && !prev.subscription_tier.trim().is_empty() {
+                merged.subscription_tier = prev.subscription_tier.clone();
+            }
+            if merged.raw_tier_id.is_none() && prev.raw_tier_id.is_some() {
+                merged.raw_tier_id = prev.raw_tier_id.clone();
+            }
+        }
+        let should_save_quota = !merged.groups.is_empty()
+            || merged.is_forbidden
+            || merged.validation_blocked
+            || target.quota.as_ref().is_none_or(|q| q.groups.is_empty());
+        if should_save_quota {
+            target.quota = Some(merged.clone());
+            save_antigravity_state(&latest)?;
+        }
     }
-    Ok(snapshot)
+    Ok(merged)
 }
 
 pub async fn refresh_all_account_quotas() -> (usize, usize) {

@@ -1194,6 +1194,16 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                     eff_proxy.as_deref(),
                 )
                 .await?;
+                if snap.is_forbidden || snap.validation_blocked {
+                    bail!(
+                        "{}",
+                        snap.error
+                            .unwrap_or_else(|| "Antigravity 账号访问受限 (403)".to_string())
+                    );
+                }
+                if snap.groups.is_empty() {
+                    bail!("Antigravity 配额接口未返回任何有效额度组");
+                }
                 let _ = antigravity::update_antigravity_state(|st| {
                     if let Some(slot) = st.accounts.iter_mut().find(|a| a.id == raw_id) {
                         if slot.token.project_id.is_none()
@@ -1201,7 +1211,18 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                         {
                             slot.token.project_id = Some(pid.clone());
                         }
-                        slot.quota = Some(snap.clone());
+                        let mut saved = snap.clone();
+                        if let Some(prev) = slot.quota.as_ref() {
+                            if saved.subscription_tier.trim().is_empty()
+                                && !prev.subscription_tier.trim().is_empty()
+                            {
+                                saved.subscription_tier = prev.subscription_tier.clone();
+                            }
+                            if saved.raw_tier_id.is_none() && prev.raw_tier_id.is_some() {
+                                saved.raw_tier_id = prev.raw_tier_id.clone();
+                            }
+                        }
+                        slot.quota = Some(saved);
                     }
                 });
                 Ok(serde_json::to_value(map_ag_quota_to_lamplighter_groups(

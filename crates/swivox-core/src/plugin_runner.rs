@@ -484,10 +484,19 @@ pub async fn sync_single_plugin_caches(plugin_id: &str) {
     }
 }
 
-/// 异步刷新所有处于 `Enabled` 状态的插件的点灯人账号列表（在每轮点灯人轮询前自动执行）。
-pub async fn sync_enabled_plugins_lamplighter_accounts() {
+/// 异步刷新所有处于 `Enabled` 状态的插件的点灯人账号列表（在每轮点灯人轮询前自动执行），
+/// 并返回本轮成功完成账号同步的客户端 ID 集合（用于避免子进程瞬时超时时误清理持久化告警基线）。
+pub async fn sync_enabled_plugins_lamplighter_accounts() -> std::collections::HashSet<String> {
+    let mut synced_clients = std::collections::HashSet::new();
     for manifest in crate::plugin_registry::enabled_plugin_manifests() {
+        let cid = manifest
+            .features
+            .lamplighter
+            .as_ref()
+            .map(|l| crate::lamplighter::normalize_client_id(&l.client_id))
+            .unwrap_or_else(|| crate::lamplighter::normalize_client_id(&manifest.id));
         if manifest.id == "codex" {
+            synced_clients.insert(cid);
             continue;
         }
         if manifest.features.lamplighter.is_none() {
@@ -503,8 +512,10 @@ pub async fn sync_enabled_plugins_lamplighter_accounts() {
             && let Ok(mut c) = sync_caches().write()
         {
             c.lamplighter_accounts.insert(manifest.id.clone(), accs);
+            synced_clients.insert(cid);
         }
     }
+    synced_clients
 }
 
 /// 异步刷新所有已开启插件的宿主状态卡片摘要。

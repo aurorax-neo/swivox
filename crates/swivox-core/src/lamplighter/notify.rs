@@ -61,6 +61,29 @@ pub fn format_local_mmdd_hhmm(epoch_secs: i64) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// 精确格式化剩余额度百分比：
+/// - `<= 0.01%` 显示 `0%`（真实耗尽）；
+/// - `(0.01%, 10.0%)` 保留 1 位小数（最小 `0.1%`），杜绝 `0.36%` 被四舍五入成 `0%` 引发“未耗尽却报 0%”的视觉误报；
+/// - `>= 99.95%` 显示 `100%`；其余取整。
+pub fn format_remaining_pct_label(remaining_pct: f64) -> String {
+    let clamped = if remaining_pct.is_finite() {
+        remaining_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if clamped <= 0.01 {
+        "0%".to_string()
+    } else if clamped < 1.0 {
+        format!("{:.1}%", clamped.max(0.1))
+    } else if clamped < 10.0 {
+        format!("{:.1}%", clamped)
+    } else if clamped >= 99.95 {
+        "100%".to_string()
+    } else {
+        format!("{:.0}%", clamped.round())
+    }
+}
+
 pub fn format_window_summary_line(
     short_win: &str,
     remaining_pct: f64,
@@ -68,14 +91,14 @@ pub fn format_window_summary_line(
     now: i64,
     english: bool,
 ) -> String {
-    let pct = remaining_pct.round().clamp(0.0, 100.0) as i64;
+    let pct_str = format_remaining_pct_label(remaining_pct);
     let sep = if english { ": " } else { "：" };
     if let Some(rst) = reset_at.filter(|v| *v > 0) {
         let dur = compact_duration_label(rst - now, english);
         let clock = format_local_mmdd_hhmm(rst);
-        format!("{short_win}{sep}{pct}% | {dur} | {clock}")
+        format!("{short_win}{sep}{pct_str} | {dur} | {clock}")
     } else {
-        format!("{short_win}{sep}{pct}%")
+        format!("{short_win}{sep}{pct_str}")
     }
 }
 
@@ -440,5 +463,17 @@ mod tests {
             pct_encode_rfc3986("🕯️ GPT#主力 · 5h 48%"),
             "%F0%9F%95%AF%EF%B8%8F%20GPT%23%E4%B8%BB%E5%8A%9B%20%C2%B7%205h%2048%25"
         );
+    }
+
+    #[test]
+    fn formats_small_remaining_percentages_without_fake_zero() {
+        assert_eq!(format_remaining_pct_label(0.0), "0%");
+        assert_eq!(format_remaining_pct_label(0.01), "0%");
+        assert_eq!(format_remaining_pct_label(0.04), "0.1%");
+        assert_eq!(format_remaining_pct_label(0.36), "0.4%");
+        assert_eq!(format_remaining_pct_label(2.49), "2.5%");
+        assert_eq!(format_remaining_pct_label(9.43), "9.4%");
+        assert_eq!(format_remaining_pct_label(16.51), "17%");
+        assert_eq!(format_remaining_pct_label(99.96), "100%");
     }
 }

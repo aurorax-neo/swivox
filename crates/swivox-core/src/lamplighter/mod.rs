@@ -77,9 +77,14 @@ struct RuntimeCache {
 
 static RUNTIME_CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
 static ENGINE_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
+static POLL_CYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn runtime_cache() -> &'static Mutex<RuntimeCache> {
     RUNTIME_CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()))
+}
+
+fn poll_cycle_lock() -> &'static tokio::sync::Mutex<()> {
+    POLL_CYCLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn severity_for_remaining(cfg: &LamplighterConfig, remaining: f64) -> u8 {
@@ -93,6 +98,415 @@ fn severity_for_remaining(cfg: &LamplighterConfig, remaining: f64) -> u8 {
         1
     } else {
         0
+    }
+}
+
+fn threshold_for_severity(cfg: &LamplighterConfig, sev: u8) -> f64 {
+    match sev {
+        1 => cfg.notice_threshold,
+        2 => cfg.low_threshold,
+        3 => cfg.critical_threshold,
+        _ => 0.01,
+    }
+}
+
+fn is_free_or_basic_plan_name(plan_name: &str) -> bool {
+    matches!(
+        plan_name.trim().to_ascii_lowercase().as_str(),
+        "free" | "basic"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct QueuedNotification {
+    client_id: String,
+    group_key: String,
+    label: String,
+    note: notify::OutboundNotification,
+}
+
+#[derive(Debug, Clone)]
+struct WindowEvalOutcome {
+    record_history: bool,
+    notifications: Vec<notify::OutboundNotification>,
+}
+
+/// 评估账号订阅套餐变化：
+/// - 若本轮上游未给出权威套餐（如 `loadCodeAssist` 瞬时失败或省略 `paidTier`），绝不触发套餐变更或回落 Free；
+/// - 付费套餐降级至 `Free`/`Basic` 须连续 3 轮且跨度 >= 10 分钟确认，常规套餐切换须连续 2 轮确认，杜绝偶发抖动误报。
+#[allow(clippy::too_many_arguments)]
+fn evaluate_account_plan_change(
+    state: &mut store::LamplighterState,
+    cid: &str,
+    account_key: &str,
+    base_label: &str,
+    live_plan_name: &str,
+    has_authoritative_plan: bool,
+    now: i64,
+    pending_notifications: &mut Vec<QueuedNotification>,
+) -> bool {
+    if !has_authoritative_plan || live_plan_name.trim().is_empty() {
+        return false;
+    }
+    let pt = state.plans.entry(account_key.to_string()).or_default();
+    if pt.plan.is_empty() {
+        pt.plan = live_plan_name.to_string();
+        pt.checked_at = now;
+        pt.pending_plan.clear();
+        pt.pending_plan_hits = 0;
+        pt.pending_plan_since = 0;
+        return false;
+    }
+    if pt.plan == live_plan_name {
+        pt.checked_at = now;
+        pt.pending_plan.clear();
+        pt.pending_plan_hits = 0;
+        pt.pending_plan_since = 0;
+        return false;
+    }
+
+    if pt.pending_plan == live_plan_name {
+        pt.pending_plan_hits = pt.pending_plan_hits.saturating_add(1);
+    } else {
+        pt.pending_plan = live_plan_name.to_string();
+        pt.pending_plan_hits = 1;
+        pt.pending_plan_since = now;
+    }
+
+    let is_downgrade_to_free =
+        is_free_or_basic_plan_name(live_plan_name) && !is_free_or_basic_plan_name(&pt.plan);
+    let confirmed = if is_downgrade_to_free {
+        pt.pending_plan_hits >= 3 && now - pt.pending_plan_since >= 600
+    } else {
+        pt.pending_plan_hits >= 2
+    };
+    if !confirmed {
+        return false;
+    }
+
+    let old_plan = pt.plan.clone();
+    pt.plan = live_plan_name.to_string();
+    pt.checked_at = now;
+    pt.pending_plan.clear();
+    pt.pending_plan_hits = 0;
+    pt.pending_plan_since = 0;
+
+    store::append_client_event_record(
+        cid,
+        &LamplighterEventRecord {
+            timestamp: now,
+            group_key: account_key.to_string(),
+            kind: "plan_change".to_string(),
+            level: "info".to_string(),
+            label: base_label.to_string(),
+            message: format!("{base_label} 套餐变更：{old_plan} → {live_plan_name}"),
+            detail: None,
+        },
+    );
+    pending_notifications.push(QueuedNotification {
+        client_id: cid.to_string(),
+        group_key: account_key.to_string(),
+        label: base_label.to_string(),
+        note: notify::OutboundNotification {
+            kind: "plan".to_string(),
+            priority: "high",
+            title: format!("🎫 {base_label} · 套餐 {old_plan} → {live_plan_name}"),
+            body: "该账号的额度提醒基线已按新套餐重新开始。".to_string(),
+            jump_url: None,
+        },
+    });
+    true
+}
+
+/// 评估单个额度窗口的最新读数并推进状态机：
+/// 1. 过滤落后副本回跳（命中已结束周期 `ended_reset` 或 `reset_at` 回退 > 5 分钟），既拦截假跌落告警，也拦截随后的假恢复告警；
+/// 2. 识别未启动的滑动占位窗口，绝不将每次 +5 分钟时钟滑动误判为周期重置或触发恢复/重置提醒；
+/// 3. 仅在窗口真实发生额度回升时发送 `✅ 已恢复`；
+/// 4. 对处于阈值 ±2% 边缘区且单轮跌幅 < 3% 的读数执行连续 2 轮确认，消除上游多副本 ±1% 抖动误报；
+/// 5. 窗口临近重置（5h <= 10 分钟 / 7d <= 30 分钟，且未耗尽）时静默推进基线，不发无意义的临期提醒；
+/// 6. 瞬时缺失 `reset_at`（如 `claude_gpt` 过期边界）时若原周期尚未到期则保留 `ws.reset` 锚点不归零。
+fn evaluate_window_reading(
+    cfg: &LamplighterConfig,
+    gs: &mut store::GroupAlertState,
+    w: &providers::QuotaWindowReading,
+    full_label: &str,
+    all_lines: &[String],
+    plan_rebased: bool,
+    now: i64,
+) -> WindowEvalOutcome {
+    let mut notifications = Vec::new();
+    let sev = severity_for_remaining(cfg, w.remaining_percent);
+    let is_first = !gs.windows.contains_key(&w.id);
+    let ws = gs.windows.entry(w.id.clone()).or_default();
+
+    if is_first || ws.rebase || plan_rebased {
+        ws.remaining = w.remaining_percent;
+        ws.reset = w.reset_at.unwrap_or(0);
+        ws.read_at = now;
+        ws.notified_severity = sev;
+        ws.exhausted = sev >= 4;
+        ws.rebase = false;
+        ws.bounce_readings = 0;
+        ws.bounce_since = 0;
+        ws.pending_severity = 0;
+        ws.pending_severity_hits = 0;
+        return WindowEvalOutcome {
+            record_history: true,
+            notifications,
+        };
+    }
+
+    let prev_rst = ws.reset;
+    let new_rst = w.reset_at.unwrap_or(0);
+
+    // 1. 落后副本回跳保护：命中刚结束的旧周期（±60s），或重置时间大幅回退（> 5 分钟）
+    let hit_ended_reset =
+        new_rst > 0 && ws.ended_reset > 0 && (new_rst - ws.ended_reset).abs() <= 60 && new_rst > now;
+    let backward_reset_jump = prev_rst > 0 && new_rst > 0 && new_rst < prev_rst - 300;
+    if hit_ended_reset || backward_reset_jump {
+        ws.bounce_readings = ws.bounce_readings.saturating_add(1);
+        if ws.bounce_since == 0 {
+            ws.bounce_since = now;
+        }
+        // 若连续 3 轮且持续 >= 10 分钟稳定返回较早的新重置锚点，则视为上游真实回调，静默重建基线避免卡死
+        if ws.bounce_readings >= 3 && now - ws.bounce_since >= 600 {
+            ws.remaining = w.remaining_percent;
+            ws.reset = new_rst;
+            ws.read_at = now;
+            ws.ended_reset = 0;
+            ws.notified_severity = sev;
+            ws.exhausted = sev >= 4;
+            ws.bounce_readings = 0;
+            ws.bounce_since = 0;
+            ws.pending_severity = 0;
+            ws.pending_severity_hits = 0;
+            return WindowEvalOutcome {
+                record_history: true,
+                notifications,
+            };
+        }
+        return WindowEvalOutcome {
+            record_history: false,
+            notifications,
+        };
+    }
+    ws.bounce_readings = 0;
+    ws.bounce_since = 0;
+
+    // 2. 未启动滑动占位检测（例如 Free 7d 或夜间 5h 窗口满额随钟每轮 +300s 漂移）
+    let dt_since_last = (now - ws.read_at).max(0);
+    let drifted_with_clock = prev_rst > 0
+        && new_rst > prev_rst
+        && dt_since_last >= 30
+        && ((new_rst - prev_rst) - dt_since_last).abs() <= 60;
+    let is_rolling_idle = ws.remaining >= 99.5
+        && w.remaining_percent >= 99.5
+        && prev_rst > now + 120
+        && (w.window_active == Some(false) || drifted_with_clock);
+
+    // 3. 真实周期重置判定（排除单纯随钟滑动或无额度恢复的轻微时钟偏移）
+    let prev_rem = ws.remaining;
+    let prev_cycle_expired = prev_rst > 0 && prev_rst <= now + 120;
+    let reset_advanced = !is_rolling_idle
+        && prev_rst > 0
+        && new_rst > prev_rst + 60
+        && (prev_cycle_expired
+            || w.remaining_percent >= prev_rem + 5.0
+            || (prev_rem < 95.0 && w.remaining_percent >= 98.0));
+    let expired_cleared_to_full = !is_rolling_idle
+        && prev_cycle_expired
+        && new_rst == 0
+        && prev_rem < 98.0
+        && w.remaining_percent >= 98.0;
+    let remaining_rebounded = prev_rem + 20.0 < w.remaining_percent && w.remaining_percent >= 95.0;
+    let cycle_reset = reset_advanced || expired_cleared_to_full || remaining_rebounded;
+
+    if cycle_reset {
+        let was_exhausted = ws.exhausted;
+        ws.ended_reset = prev_rst;
+        ws.notified_severity = sev;
+        ws.exhausted = sev >= 4;
+        ws.pending_severity = 0;
+        ws.pending_severity_hits = 0;
+
+        let rec_mode = if w.is_five_hour {
+            cfg.recovery_notify.five_hour.as_str()
+        } else {
+            cfg.recovery_notify.seven_day.as_str()
+        };
+        let actually_recovered = w.remaining_percent > prev_rem + 2.0
+            && (w.remaining_percent >= 90.0 || w.remaining_percent >= prev_rem + 15.0);
+        let should_notify = actually_recovered
+            && match rec_mode {
+                "all" => prev_rem < 99.5,
+                "after_exhausted" => was_exhausted,
+                _ => false,
+            };
+        if should_notify {
+            let mut body_lines = vec![format!(
+                "上周期剩余：{} {}",
+                w.short_label,
+                notify::format_remaining_pct_label(prev_rem)
+            )];
+            body_lines.extend(all_lines.iter().cloned());
+            notifications.push(notify::OutboundNotification {
+                kind: "recovery".to_string(),
+                priority: "normal",
+                title: format!("✅ {full_label} · {} 已恢复", w.short_label),
+                body: body_lines.join("\n"),
+                jump_url: None,
+            });
+        }
+    } else if sev > ws.notified_severity {
+        let imminent_secs = if sev >= 4 {
+            120
+        } else if w.is_five_hour {
+            600
+        } else {
+            1800
+        };
+        let reset_imminent = new_rst > now && (new_rst - now) <= imminent_secs;
+
+        let crossed_th = threshold_for_severity(cfg, sev);
+        let jitter_margin = if sev >= 4 {
+            0.0
+        } else {
+            2.0_f64.min(crossed_th * 0.25)
+        };
+        let clear_of_jitter = sev >= 4
+            || (crossed_th - w.remaining_percent) >= jitter_margin
+            || (prev_rem - w.remaining_percent) >= 3.0;
+
+        let should_confirm_now = if reset_imminent {
+            ws.notified_severity = sev;
+            if sev >= 4 {
+                ws.exhausted = true;
+            }
+            ws.pending_severity = 0;
+            ws.pending_severity_hits = 0;
+            false
+        } else if clear_of_jitter {
+            true
+        } else {
+            if ws.pending_severity > 0 && sev >= ws.pending_severity {
+                ws.pending_severity_hits = ws.pending_severity_hits.saturating_add(1);
+                ws.pending_severity = ws.pending_severity.max(sev);
+            } else {
+                ws.pending_severity = sev;
+                ws.pending_severity_hits = 1;
+            }
+            ws.pending_severity_hits >= 2
+        };
+
+        if should_confirm_now {
+            ws.notified_severity = sev;
+            if sev >= 4 {
+                ws.exhausted = true;
+            }
+            ws.pending_severity = 0;
+            ws.pending_severity_hits = 0;
+            let emoji = if sev == 1 { "🟡" } else { "🔴" };
+            let prio = if sev >= 3 { "high" } else { "normal" };
+            let dur = w
+                .reset_at
+                .filter(|r| *r > 0)
+                .map(|r| format!(" | {}", notify::compact_duration_label(r - now, false)))
+                .unwrap_or_default();
+            notifications.push(notify::OutboundNotification {
+                kind: "quota".to_string(),
+                priority: prio,
+                title: format!(
+                    "{emoji} {full_label} · {} {}{dur}",
+                    w.short_label,
+                    notify::format_remaining_pct_label(w.remaining_percent)
+                ),
+                body: all_lines.join("\n"),
+                jump_url: None,
+            });
+        }
+    } else {
+        ws.pending_severity = 0;
+        ws.pending_severity_hits = 0;
+    }
+
+    // 4. 重置前提醒：跳过未启动滑动占位窗口，并放宽 dedup 容差避免时钟微漂重复推送
+    if !is_rolling_idle
+        && w.window_active != Some(false)
+        && let Some(rst) = w.reset_at.filter(|r| *r > now)
+    {
+        let lead = if w.is_five_hour { 3600 } else { 86_400 };
+        let dedup_tol = if w.is_five_hour { 1800 } else { 43_200 };
+        let rem_mode = if w.is_five_hour {
+            cfg.reset_reminder.five_hour.as_str()
+        } else {
+            cfg.reset_reminder.seven_day.as_str()
+        };
+        let remind_ok = match rem_mode {
+            "all" => true,
+            "has_remaining" => w.remaining_percent > cfg.critical_threshold,
+            _ => false,
+        };
+        if remind_ok && rst - now <= lead && (ws.reset_notice_sent_for - rst).abs() > dedup_tol {
+            ws.reset_notice_sent_for = rst;
+            notifications.push(notify::OutboundNotification {
+                kind: "reminder".to_string(),
+                priority: "normal",
+                title: format!("⏰ {full_label} · {} 重置提醒", w.short_label),
+                body: all_lines.join("\n"),
+                jump_url: None,
+            });
+        }
+    }
+
+    ws.remaining = w.remaining_percent;
+    if new_rst > 0 || cycle_reset || prev_rst <= now {
+        ws.reset = new_rst;
+    }
+    ws.read_at = now;
+
+    WindowEvalOutcome {
+        record_history: true,
+        notifications,
+    }
+}
+
+/// 点火确认后原地更新窗口基线：仅当某窗口确实进入新周期时才重置其 `notified_severity`，
+/// 避免同周期内 `seven-day` 因副本抖动被降级为 `sev=0` 导致下一轮重复触发低额度提醒。
+fn apply_post_ignition_window_refresh(
+    cfg: &LamplighterConfig,
+    gs: &mut store::GroupAlertState,
+    windows: &[providers::QuotaWindowReading],
+    now: i64,
+) {
+    for w in windows {
+        let is_first = !gs.windows.contains_key(&w.id);
+        let ws = gs.windows.entry(w.id.clone()).or_default();
+        let prev_rst = ws.reset;
+        let new_rst = w.reset_at.unwrap_or(0);
+        let sev = severity_for_remaining(cfg, w.remaining_percent);
+        let new_cycle = is_first
+            || (prev_rst > 0 && new_rst > prev_rst + 60)
+            || (ws.remaining + 20.0 < w.remaining_percent && w.remaining_percent >= 95.0);
+
+        if new_cycle {
+            if prev_rst > 0 {
+                ws.ended_reset = prev_rst;
+            }
+            ws.notified_severity = sev;
+            ws.exhausted = sev >= 4;
+            ws.pending_severity = 0;
+            ws.pending_severity_hits = 0;
+        } else {
+            ws.notified_severity = ws.notified_severity.max(sev);
+            if sev >= 4 {
+                ws.exhausted = true;
+            }
+        }
+        ws.remaining = w.remaining_percent;
+        if new_rst > 0 || new_cycle || prev_rst <= now {
+            ws.reset = new_rst;
+        }
+        ws.read_at = now;
     }
 }
 
@@ -237,99 +651,100 @@ pub fn get_lamplighter_snapshot_for_client(
             } else if let Some(ref pid) = cred.plugin_id
                 && pid != "codex"
                 && cred.source_kind != "swivox_ag"
-            {
-                if let Some(cached_groups) =
+                && let Some(cached_groups) =
                     crate::plugin_runner::cached_lamplighter_quotas_for_account(
                         pid,
                         &cred.raw_account_id,
                     )
-                    && !cached_groups.is_empty()
-                {
-                    let multi = cached_groups.len() > 1 || is_google_cloudcode_provider(&cred.provider);
-                    for sg in cached_groups {
-                        let gwins: Vec<providers::QuotaWindowReading> = sg
-                            .windows
-                            .into_iter()
-                            .map(|w| providers::QuotaWindowReading {
-                                id: w.id,
-                                short_label: w.short_label,
-                                display_label: w.display_label,
-                                is_five_hour: w.is_five_hour,
-                                remaining_percent: w.remaining_percent,
-                                reset_at: w.reset_at,
-                                window_active: w.window_active,
-                            })
-                            .collect();
-                        let sub_gkey = format!(
-                            "{}:{}:{}",
-                            cred.provider, cred.account_key, sg.raw_group_key
-                        );
-                        let sub_lbl = if multi {
-                            format!("{disp_label} · {}", sg.source_label)
+                && !cached_groups.is_empty()
+            {
+                let multi = cached_groups.len() > 1 || is_google_cloudcode_provider(&cred.provider);
+                for sg in cached_groups {
+                    let gwins: Vec<providers::QuotaWindowReading> = sg
+                        .windows
+                        .into_iter()
+                        .map(|w| providers::QuotaWindowReading {
+                            id: w.id,
+                            short_label: w.short_label,
+                            display_label: w.display_label,
+                            is_five_hour: w.is_five_hour,
+                            remaining_percent: w.remaining_percent,
+                            reset_at: w.reset_at,
+                            window_active: w.window_active,
+                        })
+                        .collect();
+                    let sub_gkey = format!(
+                        "{}:{}:{}",
+                        cred.provider, cred.account_key, sg.raw_group_key
+                    );
+                    let sub_lbl = if multi {
+                        format!("{disp_label} · {}", sg.source_label)
+                    } else {
+                        disp_label.clone()
+                    };
+                    let ignite_sup = provider_supports_ignition(&cred.provider)
+                        && gwins.iter().any(|w| w.is_five_hour);
+                    let ignite_allowed = ignite_sup
+                        && if is_google_cloudcode_provider(&cred.provider) {
+                            cfg.is_cloudcode_group_ignite_enabled(&cred.provider, &sg.source_label)
                         } else {
-                            disp_label.clone()
+                            rule.ignite
                         };
-                        let ignite_sup = provider_supports_ignition(&cred.provider)
-                            && gwins.iter().any(|w| w.is_five_hour);
-                        let ignite_allowed = ignite_sup
-                            && if is_google_cloudcode_provider(&cred.provider) {
-                                cfg.is_cloudcode_group_ignite_enabled(&cred.provider, &sg.source_label)
-                            } else {
-                                rule.ignite
-                            };
-                        let ts = client_state
-                            .scheduler
-                            .get(&sub_gkey)
-                            .cloned()
-                            .unwrap_or_default();
-                        let reset_5h = gwins.iter().find(|w| w.is_five_hour).and_then(|w| w.reset_at);
-                        let seven_exh = gwins
-                            .iter()
-                            .any(|w| !w.is_five_hour && w.remaining_percent <= 0.01);
-                        let next_ig = if ignite_allowed && !seven_exh {
-                            ignite::compute_next_ignition_due_for_client(&cfg, cid, &ts, reset_5h, now)
-                        } else {
-                            None
-                        };
-                        label_map.insert(
-                            sub_gkey.clone(),
-                            (cred.provider.clone(), sub_lbl.clone(), weight),
-                        );
-                        groups.push(MonitoredGroupView {
-                            client_id: cid.clone(),
-                            group_key: sub_gkey,
-                            account_key: cred.account_key.clone(),
-                            provider: cred.provider.clone(),
-                            account_email: cred.email.clone(),
-                            source_kind: cred.source_kind.clone(),
-                            display_label: sub_lbl,
-                            group_title: sg.source_label,
-                            plan_name: plan_name.clone(),
-                            weight,
-                            custom_weight,
-                            effective_proxy: effective_proxy.clone(),
-                            windows: gwins,
-                            ignite_supported: ignite_sup,
-                            ignite_enabled: ignite_allowed,
-                            seven_day_exhausted: seven_exh,
-                            next_ignition_at: next_ig,
-                            last_ignition_at: (ts.last_success_at > 0).then_some(ts.last_success_at),
-                            last_ignition_model: ts.last_model,
-                            paused_reason: (ts.paused_until > now)
-                                .then_some(ts.paused_reason)
-                                .flatten(),
-                            last_updated_at: sg.fetched_at,
-                        });
-                    }
-                    continue;
+                    let ts = client_state
+                        .scheduler
+                        .get(&sub_gkey)
+                        .cloned()
+                        .unwrap_or_default();
+                    let reset_5h = gwins.iter().find(|w| w.is_five_hour).and_then(|w| w.reset_at);
+                    let seven_exh = gwins
+                        .iter()
+                        .any(|w| !w.is_five_hour && w.remaining_percent <= 0.01);
+                    let next_ig = if ignite_allowed && !seven_exh {
+                        ignite::compute_next_ignition_due_for_client(&cfg, cid, &ts, reset_5h, now)
+                    } else {
+                        None
+                    };
+                    label_map.insert(
+                        sub_gkey.clone(),
+                        (cred.provider.clone(), sub_lbl.clone(), weight),
+                    );
+                    groups.push(MonitoredGroupView {
+                        client_id: cid.clone(),
+                        group_key: sub_gkey,
+                        account_key: cred.account_key.clone(),
+                        provider: cred.provider.clone(),
+                        account_email: cred.email.clone(),
+                        source_kind: cred.source_kind.clone(),
+                        display_label: sub_lbl,
+                        group_title: sg.source_label,
+                        plan_name: plan_name.clone(),
+                        weight,
+                        custom_weight,
+                        effective_proxy: effective_proxy.clone(),
+                        windows: gwins,
+                        ignite_supported: ignite_sup,
+                        ignite_enabled: ignite_allowed,
+                        seven_day_exhausted: seven_exh,
+                        next_ignition_at: next_ig,
+                        last_ignition_at: (ts.last_success_at > 0).then_some(ts.last_success_at),
+                        last_ignition_model: ts.last_model,
+                        paused_reason: (ts.paused_until > now)
+                            .then_some(ts.paused_reason)
+                            .flatten(),
+                        last_updated_at: sg.fetched_at,
+                    });
                 }
-            } else if cred.source_kind == "swivox_ag" {
+                continue;
+            }
+            if cred.source_kind == "swivox_ag" || cred.provider == "antigravity" {
                 let cached_q = crate::antigravity::load_antigravity_state()
                     .accounts
                     .into_iter()
                     .find(|a| a.id == cred.raw_account_id)
                     .and_then(|a| a.quota);
-                if let Some(ref q) = cached_q {
+                if let Some(ref q) = cached_q
+                    && !q.groups.is_empty()
+                {
                     for grp in &q.groups {
                         let mut gwins = Vec::new();
                         if let Some(p5) = grp.five_hour_percentage {
@@ -359,15 +774,19 @@ pub fn get_lamplighter_snapshot_for_client(
                             cred.provider, cred.account_key, cred.provider, grp.group_id
                         );
                         let sub_lbl = format!("{disp_label} · {}", grp.display_name);
-                        let ignite_allowed = cfg
-                            .is_cloudcode_group_ignite_enabled(&cred.provider, &grp.display_name);
+                        let has_5h = gwins.iter().any(|w| w.is_five_hour);
+                        let ignite_allowed = has_5h
+                            && cfg.is_cloudcode_group_ignite_enabled(
+                                &cred.provider,
+                                &grp.display_name,
+                            );
                         let ts = client_state
                             .scheduler
                             .get(&sub_gkey)
                             .cloned()
                             .unwrap_or_default();
                         let reset_5h = gwins.iter().find(|w| w.is_five_hour).and_then(|w| w.reset_at);
-                        let next_ig = if ignite_allowed {
+                        let next_ig = if ignite_allowed && !grp.weekly_exhausted {
                             ignite::compute_next_ignition_due_for_client(&cfg, cid, &ts, reset_5h, now)
                         } else {
                             None
@@ -390,7 +809,7 @@ pub fn get_lamplighter_snapshot_for_client(
                             custom_weight,
                             effective_proxy: effective_proxy.clone(),
                             windows: gwins,
-                            ignite_supported: true,
+                            ignite_supported: has_5h,
                             ignite_enabled: ignite_allowed,
                             seven_day_exhausted: grp.weekly_exhausted,
                             next_ignition_at: next_ig,
@@ -510,7 +929,10 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         .context("未找到该额度组对应的账号凭据")?;
 
     let client_id = target_cred.client_id.clone();
-    let mut state = store::load_client_state(&client_id);
+    let prev_verified_model = store::load_client_state(&client_id)
+        .scheduler
+        .get(group_key)
+        .and_then(|ts| ts.last_model.clone());
 
     let group_title = provider_display_title(&target_cred.provider);
     let group_label: &str = if group_key.ends_with(":claude_gpt") {
@@ -528,10 +950,6 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         disp_label.clone()
     };
 
-    let prev_verified_model = state
-        .scheduler
-        .get(group_key)
-        .and_then(|ts| ts.last_model.clone());
     let req_ts = Utc::now().timestamp();
     match ignite::execute_ignition_once(
         &cfg,
@@ -543,6 +961,8 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
     .await
     {
         Ok(res) => {
+            let _cycle_guard = poll_cycle_lock().lock().await;
+            let mut state = store::load_client_state(&client_id);
             let finish_now = Utc::now().timestamp();
             {
                 let ts = state.scheduler.entry(group_key.to_string()).or_default();
@@ -607,13 +1027,8 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
                             w.reset_at,
                             "active",
                         );
-                        let ws = gs.windows.entry(w.id.clone()).or_default();
-                        ws.remaining = w.remaining_percent;
-                        ws.reset = w.reset_at.unwrap_or(0);
-                        ws.read_at = finish_now;
-                        ws.notified_severity = severity_for_remaining(&cfg, w.remaining_percent);
-                        ws.exhausted = ws.notified_severity >= 4;
                     }
+                    apply_post_ignition_window_refresh(&cfg, gs, &rg.windows, finish_now);
 
                     let w5 = rg.windows.iter().find(|w| w.is_five_hour);
                     let seven_exhausted = rg
@@ -848,12 +1263,13 @@ async fn run_poll_and_ignition_cycle_for_client(
     client_filter: Option<&str>,
     force_active: bool,
 ) -> anyhow::Result<()> {
+    let _cycle_guard = poll_cycle_lock().lock().await;
     let cfg = store::load_config();
     if !cfg.enabled && !force_active {
         return Ok(());
     }
 
-    crate::plugin_runner::sync_enabled_plugins_lamplighter_accounts().await;
+    let synced_clients = crate::plugin_runner::sync_enabled_plugins_lamplighter_accounts().await;
     let active_clients = active_isolated_client_ids();
     let target_clients: Vec<String> = match client_filter.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -871,7 +1287,7 @@ async fn run_poll_and_ignition_cycle_for_client(
     let now = Utc::now().timestamp();
     let poll_int = cfg.poll_interval_seconds.max(60) as i64;
     let next_poll = ((now / poll_int) + 1) * poll_int;
-    let mut pending_notifications: Vec<notify::OutboundNotification> = Vec::new();
+    let mut pending_notifications: Vec<QueuedNotification> = Vec::new();
 
     for cid in &target_clients {
         let mut state = store::load_client_state(cid);
@@ -948,58 +1364,64 @@ async fn run_poll_and_ignition_cycle_for_client(
                         ct.consecutive_query_failures = 0;
                         if !ct.problem_kind.is_empty() && !ct.from_ignition {
                             if ct.notified {
-                                pending_notifications.push(notify::OutboundNotification {
-                                    kind: "credential_ok".to_string(),
-                                    priority: "normal",
-                                    title: format!("✅ {base_label} 凭证已恢复"),
-                                    body: "额度查询已恢复正常。".to_string(),
-                                    jump_url: None,
+                                pending_notifications.push(QueuedNotification {
+                                    client_id: cid.to_string(),
+                                    group_key: cred.account_key.clone(),
+                                    label: base_label.clone(),
+                                    note: notify::OutboundNotification {
+                                        kind: "credential_ok".to_string(),
+                                        priority: "normal",
+                                        title: format!("✅ {base_label} 凭证已恢复"),
+                                        body: "额度查询已恢复正常。".to_string(),
+                                        jump_url: None,
+                                    },
                                 });
                             }
                             *ct = store::CredentialTrackState::default();
                         }
                     }
 
-                    let detected_raw_plan = raw_groups
+                    let live_raw_plan = raw_groups
                         .iter()
                         .find_map(|g| g.detected_plan.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    let has_authoritative_plan = live_raw_plan.is_some();
+                    let live_plan_name = live_raw_plan
+                        .as_deref()
+                        .map(|raw| {
+                            providers::resolve_account_plan_and_weight(
+                                &cfg,
+                                &cred.account_key,
+                                &cred.provider,
+                                Some(raw),
+                            )
+                            .0
+                        })
+                        .unwrap_or_default();
+                    let plan_rebased = evaluate_account_plan_change(
+                        &mut state,
+                        cid,
+                        &cred.account_key,
+                        &base_label,
+                        &live_plan_name,
+                        has_authoritative_plan,
+                        now,
+                        &mut pending_notifications,
+                    );
+                    let display_raw_plan = state
+                        .plans
+                        .get(&cred.account_key)
+                        .map(|p| p.plan.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or(live_raw_plan)
                         .or_else(|| cred.cached_plan.clone());
                     let (plan_name, weight, custom_weight) =
                         providers::resolve_account_plan_and_weight(
                             &cfg,
                             &cred.account_key,
                             &cred.provider,
-                            detected_raw_plan.as_deref(),
+                            display_raw_plan.as_deref(),
                         );
-                    let mut plan_rebased = false;
-                    if !plan_name.is_empty() {
-                        let pt = state.plans.entry(cred.account_key.clone()).or_default();
-                        if !pt.plan.is_empty() && pt.plan != plan_name {
-                            let old_plan = pt.plan.clone();
-                            plan_rebased = true;
-                            store::append_client_event_record(
-                                cid,
-                                &LamplighterEventRecord {
-                                    timestamp: now,
-                                    group_key: cred.account_key.clone(),
-                                    kind: "plan_change".to_string(),
-                                    level: "info".to_string(),
-                                    label: base_label.clone(),
-                                    message: format!("{base_label} 套餐变更：{old_plan} → {plan_name}"),
-                                    detail: None,
-                                },
-                            );
-                            pending_notifications.push(notify::OutboundNotification {
-                                kind: "plan".to_string(),
-                                priority: "high",
-                                title: format!("🎫 {base_label} · 套餐 {old_plan} → {plan_name}"),
-                                body: "该账号的额度提醒基线已按新套餐重新开始。".to_string(),
-                                jump_url: None,
-                            });
-                        }
-                        pt.plan = plan_name.clone();
-                        pt.checked_at = now;
-                    }
 
                     let seen_for_acc = seen_groups_by_account
                         .entry(cred.account_key.clone())
@@ -1033,139 +1455,34 @@ async fn run_poll_and_ignition_cycle_for_client(
                             .collect();
 
                         for w in &rg.windows {
-                            store::append_client_history_sample(
-                                cid,
+                            let eval = evaluate_window_reading(
+                                &cfg,
+                                gs,
+                                w,
+                                &full_label,
+                                &all_lines,
+                                plan_rebased,
                                 now,
-                                &gkey,
-                                &w.id,
-                                w.remaining_percent,
-                                w.reset_at,
-                                "active",
                             );
-                            let sev = severity_for_remaining(&cfg, w.remaining_percent);
-                            let is_first = !gs.windows.contains_key(&w.id);
-                            let ws = gs.windows.entry(w.id.clone()).or_default();
-
-                            if is_first || ws.rebase || plan_rebased {
-                                ws.remaining = w.remaining_percent;
-                                ws.reset = w.reset_at.unwrap_or(0);
-                                ws.read_at = now;
-                                ws.notified_severity = sev;
-                                ws.exhausted = sev >= 4;
-                                ws.rebase = false;
-                                continue;
+                            if eval.record_history {
+                                store::append_client_history_sample(
+                                    cid,
+                                    now,
+                                    &gkey,
+                                    &w.id,
+                                    w.remaining_percent,
+                                    w.reset_at,
+                                    "active",
+                                );
                             }
-
-                            if let Some(rst) = w.reset_at
-                                && ws.ended_reset > 0
-                                && (rst - ws.ended_reset).abs() <= 10
-                                && rst > now
-                            {
-                                ws.bounce_readings += 1;
-                                if ws.bounce_since == 0 {
-                                    ws.bounce_since = now;
-                                }
-                                if ws.bounce_readings >= 3 && now - ws.bounce_since >= 1800 {
-                                    ws.ended_reset = 0;
-                                    ws.notified_severity = sev;
-                                }
-                                continue;
-                            }
-                            ws.bounce_readings = 0;
-                            ws.bounce_since = 0;
-
-                            let prev_rst = ws.reset;
-                            let new_rst = w.reset_at.unwrap_or(0);
-                            let cycle_reset = (prev_rst > 0 && new_rst > prev_rst + 60)
-                                || (ws.remaining + 20.0 < w.remaining_percent
-                                    && w.remaining_percent >= 95.0);
-
-                            if cycle_reset {
-                                let prev_rem = ws.remaining;
-                                let was_exhausted = ws.exhausted;
-                                ws.ended_reset = prev_rst;
-                                ws.notified_severity = sev;
-                                ws.exhausted = sev >= 4;
-
-                                let rec_mode = if w.is_five_hour {
-                                    cfg.recovery_notify.five_hour.as_str()
-                                } else {
-                                    cfg.recovery_notify.seven_day.as_str()
-                                };
-                                let should_notify = match rec_mode {
-                                    "all" => prev_rem < 99.5,
-                                    "after_exhausted" => was_exhausted,
-                                    _ => false,
-                                };
-                                if should_notify {
-                                    let mut body_lines = vec![format!(
-                                        "上周期剩余：{} {:.0}%",
-                                        w.short_label, prev_rem
-                                    )];
-                                    body_lines.extend(all_lines.clone());
-                                    pending_notifications.push(notify::OutboundNotification {
-                                        kind: "recovery".to_string(),
-                                        priority: "normal",
-                                        title: format!("✅ {full_label} · {} 已恢复", w.short_label),
-                                        body: body_lines.join("\n"),
-                                        jump_url: None,
-                                    });
-                                }
-                            } else if sev > ws.notified_severity {
-                                ws.notified_severity = sev;
-                                if sev >= 4 {
-                                    ws.exhausted = true;
-                                }
-                                let emoji = if sev == 1 { "🟡" } else { "🔴" };
-                                let prio = if sev >= 3 { "high" } else { "normal" };
-                                let dur = w
-                                    .reset_at
-                                    .map(|r| {
-                                        format!(" | {}", notify::compact_duration_label(r - now, false))
-                                    })
-                                    .unwrap_or_default();
-                                pending_notifications.push(notify::OutboundNotification {
-                                    kind: "quota".to_string(),
-                                    priority: prio,
-                                    title: format!(
-                                        "{emoji} {full_label} · {} {:.0}%{dur}",
-                                        w.short_label, w.remaining_percent
-                                    ),
-                                    body: all_lines.join("\n"),
-                                    jump_url: None,
+                            for note in eval.notifications {
+                                pending_notifications.push(QueuedNotification {
+                                    client_id: cid.to_string(),
+                                    group_key: gkey.clone(),
+                                    label: full_label.clone(),
+                                    note,
                                 });
                             }
-
-                            if let Some(rst) = w.reset_at.filter(|r| *r > now) {
-                                let lead = if w.is_five_hour { 3600 } else { 86_400 };
-                                let rem_mode = if w.is_five_hour {
-                                    cfg.reset_reminder.five_hour.as_str()
-                                } else {
-                                    cfg.reset_reminder.seven_day.as_str()
-                                };
-                                let remind_ok = match rem_mode {
-                                    "all" => true,
-                                    "has_remaining" => w.remaining_percent > cfg.critical_threshold,
-                                    _ => false,
-                                };
-                                if remind_ok
-                                    && rst - now <= lead
-                                    && (ws.reset_notice_sent_for - rst).abs() > 60
-                                {
-                                    ws.reset_notice_sent_for = rst;
-                                    pending_notifications.push(notify::OutboundNotification {
-                                        kind: "reminder".to_string(),
-                                        priority: "normal",
-                                        title: format!("⏰ {full_label} · {} 重置提醒", w.short_label),
-                                        body: all_lines.join("\n"),
-                                        jump_url: None,
-                                    });
-                                }
-                            }
-
-                            ws.remaining = w.remaining_percent;
-                            ws.reset = new_rst;
-                            ws.read_at = now;
                         }
 
                         let initial_reset_5h =
@@ -1278,15 +1595,12 @@ async fn run_poll_and_ignition_cycle_for_client(
                                                 .map(|w| w.id.clone())
                                                 .collect(),
                                         );
-                                        for w in &refreshed_grp.windows {
-                                            let ws = gs.windows.entry(w.id.clone()).or_default();
-                                            ws.remaining = w.remaining_percent;
-                                            ws.reset = w.reset_at.unwrap_or(0);
-                                            ws.read_at = now;
-                                            ws.notified_severity =
-                                                severity_for_remaining(&cfg, w.remaining_percent);
-                                            ws.exhausted = ws.notified_severity >= 4;
-                                        }
+                                        apply_post_ignition_window_refresh(
+                                            &cfg,
+                                            gs,
+                                            &refreshed_grp.windows,
+                                            now,
+                                        );
                                         current_windows = refreshed_grp.windows;
                                     }
                                     next_due = ignite::compute_next_ignition_due_for_client(
@@ -1333,14 +1647,19 @@ async fn run_poll_and_ignition_cycle_for_client(
                                         )
                                     {
                                         let clock = notify::format_local_mmdd_hhmm(pause_to);
-                                        pending_notifications.push(notify::OutboundNotification {
-                                            kind: "circuit".to_string(),
-                                            priority: "high",
-                                            title: format!("⚠️ {full_label} 自动点火已暂停"),
-                                            body: format!(
-                                                "连续或高风险错误触发保护，暂停自动重试至 {clock}。\n{summary}"
-                                            ),
-                                            jump_url: None,
+                                        pending_notifications.push(QueuedNotification {
+                                            client_id: cid.to_string(),
+                                            group_key: gkey.clone(),
+                                            label: full_label.clone(),
+                                            note: notify::OutboundNotification {
+                                                kind: "circuit".to_string(),
+                                                priority: "high",
+                                                title: format!("⚠️ {full_label} 自动点火已暂停"),
+                                                body: format!(
+                                                    "连续或高风险错误触发保护，暂停自动重试至 {clock}。\n{summary}"
+                                                ),
+                                                jump_url: None,
+                                            },
                                         });
                                     }
                                     next_due = ignite::compute_next_ignition_due_for_client(
@@ -1406,15 +1725,20 @@ async fn run_poll_and_ignition_cycle_for_client(
                             ct.problem_kind = "auth".to_string();
                             ct.summary = msg.chars().take(160).collect();
                             ct.notified = true;
-                            pending_notifications.push(notify::OutboundNotification {
-                                kind: "credential".to_string(),
-                                priority: "high",
-                                title: format!("🔑 {base_label} 凭证失效"),
-                                body: format!(
-                                    "{}\n来源：额度查询\n重新登录或刷新凭证后将自动恢复。",
-                                    ct.summary
-                                ),
-                                jump_url: None,
+                            pending_notifications.push(QueuedNotification {
+                                client_id: cid.to_string(),
+                                group_key: cred.account_key.clone(),
+                                label: base_label.clone(),
+                                note: notify::OutboundNotification {
+                                    kind: "credential".to_string(),
+                                    priority: "high",
+                                    title: format!("🔑 {base_label} 凭证失效"),
+                                    body: format!(
+                                        "{}\n来源：额度查询\n重新登录或刷新凭证后将自动恢复。",
+                                        ct.summary
+                                    ),
+                                    jump_url: None,
+                                },
                             });
                         }
                     }
@@ -1422,10 +1746,12 @@ async fn run_poll_and_ignition_cycle_for_client(
             }
         }
 
+        let accounts_synced = synced_clients.contains(cid) || !valid_account_keys.is_empty();
         prune_stale_client_state(
             &mut state,
             cid,
             cfg.provider_rule(cid).monitor,
+            accounts_synced,
             &valid_account_keys,
             &seen_groups_by_account,
             now,
@@ -1433,7 +1759,14 @@ async fn run_poll_and_ignition_cycle_for_client(
 
         if cid == "codex" {
             let reset_msgs = notify::poll_did_codex_reset(&cfg, &mut state.codex_reset).await;
-            pending_notifications.extend(reset_msgs);
+            for note in reset_msgs {
+                pending_notifications.push(QueuedNotification {
+                    client_id: cid.to_string(),
+                    group_key: "codex:global".to_string(),
+                    label: "Codex".to_string(),
+                    note,
+                });
+            }
         }
 
         let _ = store::save_client_state(cid, &state);
@@ -1461,10 +1794,46 @@ async fn run_poll_and_ignition_cycle_for_client(
         }
     }
 
-    if cfg.notifications_configured() {
-        for note in &pending_notifications {
-            let _ = notify::send_notification(&cfg, note).await;
+    for queued in &pending_notifications {
+        let level = if queued.note.priority == "high" {
+            "warn"
+        } else {
+            "info"
+        };
+        if queued.note.kind != "plan" {
+            store::append_client_event_record(
+                &queued.client_id,
+                &LamplighterEventRecord {
+                    timestamp: now,
+                    group_key: queued.group_key.clone(),
+                    kind: queued.note.kind.clone(),
+                    level: level.to_string(),
+                    label: queued.label.clone(),
+                    message: queued.note.title.clone(),
+                    detail: (!queued.note.body.trim().is_empty())
+                        .then(|| queued.note.body.replace('\n', " · ")),
+                },
+            );
         }
+        let delivery = if cfg.notifications_configured() {
+            match notify::send_notification(&cfg, &queued.note).await {
+                Ok(()) => "sent".to_string(),
+                Err(err) => format!("failed: {err}"),
+            }
+        } else {
+            "skipped_unconfigured".to_string()
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "lamplighter.notify",
+            serde_json::json!({
+                "clientId": queued.client_id,
+                "groupKey": queued.group_key,
+                "kind": queued.note.kind,
+                "priority": queued.note.priority,
+                "title": queued.note.title,
+                "delivery": delivery,
+            }),
+        );
     }
 
     Ok(())
@@ -1473,21 +1842,25 @@ async fn run_poll_and_ignition_cycle_for_client(
 const STALE_GROUP_PRUNE_SECS: i64 = 3 * 86_400;
 
 /// 清理已移除账号的持久化残留，以及活跃账号连续 3 天未被上游返回的僵尸分组（如上游禁用 `claude_gpt` 后残留的历史项）。
+/// 当插件子进程瞬时未完成账号同步且 `valid_account_keys` 为空时，跳过账号移除清理，防止误删持久化告警基线。
 fn prune_stale_client_state(
     state: &mut store::LamplighterState,
     cid: &str,
     monitor_enabled: bool,
+    accounts_synced: bool,
     valid_account_keys: &std::collections::HashSet<String>,
     seen_groups_by_account: &BTreeMap<String, std::collections::HashSet<String>>,
     now: i64,
 ) {
+    let allow_account_removal_prune =
+        monitor_enabled && (accounts_synced || !valid_account_keys.is_empty());
     let mut stale_group_keys: Vec<String> = Vec::new();
     for (gkey, gs) in &state.groups {
         let matched_valid_acc = valid_account_keys
             .iter()
             .find(|acc_key| gkey.starts_with(&format!("{cid}:{acc_key}:")));
         let should_prune = match matched_valid_acc {
-            None => monitor_enabled,
+            None => allow_account_removal_prune,
             Some(acc_key) => seen_groups_by_account.get(acc_key).is_some_and(|seen| {
                 !seen.contains(gkey)
                     && gs.last_seen > 0
@@ -1502,7 +1875,7 @@ fn prune_stale_client_state(
         state.groups.remove(gkey);
         state.scheduler.remove(gkey);
     }
-    if monitor_enabled {
+    if allow_account_removal_prune {
         state.scheduler.retain(|gkey, _| {
             valid_account_keys
                 .iter()
@@ -1758,6 +2131,7 @@ mod tests {
             &mut state,
             "antigravity",
             true,
+            true,
             &valid_accounts,
             &seen_by_acc,
             now,
@@ -1769,5 +2143,443 @@ mod tests {
         assert!(!state.groups.contains_key(&removed_acc_key));
         assert!(!state.scheduler.contains_key(&zombie_key));
         assert!(!state.scheduler.contains_key(&removed_acc_key));
+    }
+
+    fn make_win(
+        id: &str,
+        short: &str,
+        is_5h: bool,
+        rem: f64,
+        rst: Option<i64>,
+        active: Option<bool>,
+    ) -> providers::QuotaWindowReading {
+        providers::QuotaWindowReading {
+            id: id.to_string(),
+            short_label: short.to_string(),
+            display_label: short.to_string(),
+            is_five_hour: is_5h,
+            remaining_percent: rem,
+            reset_at: rst,
+            window_active: active,
+        }
+    }
+
+    #[test]
+    fn rejects_backward_reset_stale_replica_without_false_drop_or_false_recovery() {
+        // 复现 2026-12-06 23:10 -> 23:15 真实事故：落后副本返回 5 天前的旧 reset_at 与 41.4%，随后恢复新 reset_at 与 95.45%
+        let cfg = LamplighterConfig::default();
+        let mut gs = store::GroupAlertState::default();
+        let base_t = 1_796_569_500;
+        let fresh_rst = base_t + 6 * 86_400;
+        let stale_rst = base_t + 2 * 86_400;
+
+        let w0 = make_win("seven-day", "7d", false, 97.44, Some(fresh_rst), None);
+        let r0 = evaluate_window_reading(&cfg, &mut gs, &w0, "Antigravity#U · Gemini", &[], false, base_t);
+        assert!(r0.record_history && r0.notifications.is_empty());
+
+        // 落后副本回跳（新 reset 比当前旧 4 天，余量骤降至 41.4%）-> 彻底拦截，不入历史、不发低额告警、不篡改基线
+        let w_stale = make_win("seven-day", "7d", false, 41.40, Some(stale_rst), None);
+        let r1 = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &w_stale,
+            "Antigravity#U · Gemini",
+            &[],
+            false,
+            base_t + 300,
+        );
+        assert!(!r1.record_history);
+        assert!(r1.notifications.is_empty());
+        assert_eq!(gs.windows["seven-day"].reset, fresh_rst);
+        assert_eq!(gs.windows["seven-day"].notified_severity, 0);
+
+        // 下一轮恢复正常副本 -> 也不会触发假恢复告警
+        let w_back = make_win("seven-day", "7d", false, 95.45, Some(fresh_rst), None);
+        let r2 = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &w_back,
+            "Antigravity#U · Gemini",
+            &[],
+            false,
+            base_t + 600,
+        );
+        assert!(r2.record_history);
+        assert!(r2.notifications.is_empty());
+
+        // 若上游确实连续 3 轮 >= 10 分钟稳定返回更早的新锚点，则静默重建基线不卡死
+        for step in 1..=3 {
+            let t = base_t + 900 + (step - 1) * 300;
+            let res = evaluate_window_reading(
+                &cfg,
+                &mut gs,
+                &w_stale,
+                "Antigravity#U · Gemini",
+                &[],
+                false,
+                t,
+            );
+            assert!(res.notifications.is_empty());
+            if step < 3 {
+                assert!(!res.record_history);
+            } else {
+                assert!(res.record_history);
+                assert_eq!(gs.windows["seven-day"].reset, stale_rst);
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_rolling_idle_reset_drift_and_same_remaining_clock_shift() {
+        let mut cfg = LamplighterConfig::default();
+        cfg.recovery_notify.seven_day = "all".to_string();
+        let mut gs = store::GroupAlertState::default();
+        let base_t = 1_797_140_000;
+
+        // 1. Free 7d 满额随钟每 5 分钟滑动 +300s：不触发 cycle_reset，不覆盖 ended_reset
+        let w0 = make_win("seven-day", "7d", false, 100.0, Some(base_t + 7 * 86_400), None);
+        evaluate_window_reading(&cfg, &mut gs, &w0, "Antigravity#Free · Gemini", &[], false, base_t);
+        for i in 1..=4 {
+            let t = base_t + i * 300;
+            let wi = make_win("seven-day", "7d", false, 100.0, Some(t + 7 * 86_400), None);
+            let res = evaluate_window_reading(
+                &cfg,
+                &mut gs,
+                &wi,
+                "Antigravity#Free · Gemini",
+                &[],
+                false,
+                t,
+            );
+            assert!(res.notifications.is_empty());
+            assert_eq!(gs.windows["seven-day"].ended_reset, 0);
+        }
+
+        // 2. 活跃窗口余量仍为 45% 时 reset_at 轻微前移 +120s：不误判为恢复，也不重复报警
+        let mut gs_active = store::GroupAlertState::default();
+        let rst = base_t + 3 * 86_400;
+        let wa0 = make_win("seven-day", "7d", false, 45.0, Some(rst), None);
+        evaluate_window_reading(&cfg, &mut gs_active, &wa0, "Antigravity#Pro · Gemini", &[], false, base_t);
+        assert_eq!(gs_active.windows["seven-day"].notified_severity, 1);
+
+        let wa1 = make_win("seven-day", "7d", false, 45.0, Some(rst + 120), None);
+        let res1 = evaluate_window_reading(
+            &cfg,
+            &mut gs_active,
+            &wa1,
+            "Antigravity#Pro · Gemini",
+            &[],
+            false,
+            base_t + 300,
+        );
+        assert!(res1.notifications.is_empty());
+        assert_eq!(gs_active.windows["seven-day"].notified_severity, 1);
+    }
+
+    #[test]
+    fn debounces_marginal_replica_jitter_while_immediately_alerting_real_drops() {
+        let cfg = LamplighterConfig::default(); // 50 / 20 / 10
+        let mut gs = store::GroupAlertState::default();
+        let base_t = 1_797_140_000;
+        let rst = base_t + 14_000;
+
+        // 初始 50.5%
+        evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 50.5, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t,
+        );
+
+        // 单轮边缘抖动 50.5% -> 49.6%（跌幅 0.9% < 3% 且距 50% 仅 0.4% < 2%）-> 暂缓不报
+        let r_dip = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 49.6, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 300,
+        );
+        assert!(r_dip.notifications.is_empty());
+
+        // 下一轮副本回弹回 50.4% -> 彻底消除误报
+        let r_bounce = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 50.4, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 600,
+        );
+        assert!(r_bounce.notifications.is_empty());
+        assert_eq!(gs.windows["five-hour"].pending_severity, 0);
+
+        // 连续 2 轮确认跌破 50%（49.6% -> 49.4%）-> 第 2 轮确认发送通知
+        let r_c1 = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 49.6, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 900,
+        );
+        assert!(r_c1.notifications.is_empty());
+        let r_c2 = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 49.4, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 1200,
+        );
+        assert_eq!(r_c2.notifications.len(), 1);
+        assert_eq!(r_c2.notifications[0].kind, "quota");
+
+        // 快速真实消耗 20.77% -> 16.51% -> 立即告警不延迟
+        evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 20.77, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 1500,
+        );
+        let r_fast = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 16.51, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 1800,
+        );
+        assert_eq!(r_fast.notifications.len(), 1);
+        assert!(r_fast.notifications[0].title.contains("17%"));
+    }
+
+    #[test]
+    fn suppresses_non_exhausted_alerts_right_before_window_reset() {
+        // 复现 2026-12-13 11:55：距 5h 重置仅剩 5 分钟时跌破 50% 不再发送临期噪音
+        let cfg = LamplighterConfig::default();
+        let mut gs = store::GroupAlertState::default();
+        let base_t = 1_797_134_100;
+        let rst = base_t + 314; // 5m 14s 后重置
+
+        evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 51.60, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t - 300,
+        );
+        let r_imminent = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 42.58, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t,
+        );
+        assert!(r_imminent.notifications.is_empty());
+        assert_eq!(gs.windows["five-hour"].notified_severity, 1);
+
+        // 若真实耗尽（0%）且距重置 > 2 分钟，仍应立即提醒用户
+        let r_exh = evaluate_window_reading(
+            &cfg,
+            &mut gs,
+            &make_win("five-hour", "5h", true, 0.0, Some(rst), Some(true)),
+            "Antigravity#P · Gemini",
+            &[],
+            false,
+            base_t + 30,
+        );
+        assert_eq!(r_exh.notifications.len(), 1);
+        assert!(r_exh.notifications[0].title.contains("0%"));
+    }
+
+    #[test]
+    fn confirms_plan_downgrade_only_after_sustained_polls_and_ignores_missing_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = store::set_lamplighter_dir_for_tests(Some(dir.path().to_path_buf()));
+
+        let mut state = store::LamplighterState::default();
+        let mut notes = Vec::new();
+        let t0 = 1_797_140_000;
+
+        // 初始确立 Ultra
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Ultra",
+            true,
+            t0,
+            &mut notes,
+        ));
+        assert!(notes.is_empty());
+
+        // 无权威套餐（loadCodeAssist 失败）-> 绝不触发降级
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "",
+            false,
+            t0 + 300,
+            &mut notes,
+        ));
+        assert_eq!(state.plans["swivox_ag:acc1"].plan, "Ultra");
+
+        // 单轮瞬时返回 Free 后又恢复 Ultra -> 绝不误报
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Free",
+            true,
+            t0 + 600,
+            &mut notes,
+        ));
+        assert!(notes.is_empty());
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Ultra",
+            true,
+            t0 + 900,
+            &mut notes,
+        ));
+        assert!(notes.is_empty());
+
+        // 连续 3 轮跨度 >= 10 分钟真实降级为 Free -> 确认变更并发送通知
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Free",
+            true,
+            t0 + 1200,
+            &mut notes,
+        ));
+        assert!(!evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Free",
+            true,
+            t0 + 1500,
+            &mut notes,
+        ));
+        assert!(evaluate_account_plan_change(
+            &mut state,
+            "antigravity",
+            "swivox_ag:acc1",
+            "Antigravity#U",
+            "Free",
+            true,
+            t0 + 1800,
+            &mut notes,
+        ));
+        assert_eq!(state.plans["swivox_ag:acc1"].plan, "Free");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note.kind, "plan");
+
+        store::set_lamplighter_dir_for_tests(prev);
+    }
+
+    #[test]
+    fn post_ignition_refresh_never_downgrades_same_cycle_notified_severity() {
+        let cfg = LamplighterConfig::default();
+        let mut gs = store::GroupAlertState::default();
+        let now = 1_797_140_000;
+        let rst_5h_old = now - 10;
+        let rst_5h_new = now + 18_000;
+        let rst_7d = now + 5 * 86_400;
+
+        gs.windows.insert(
+            "five-hour".to_string(),
+            store::WindowAlertState {
+                remaining: 40.0,
+                reset: rst_5h_old,
+                notified_severity: 1,
+                ..Default::default()
+            },
+        );
+        gs.windows.insert(
+            "seven-day".to_string(),
+            store::WindowAlertState {
+                remaining: 49.4,
+                reset: rst_7d,
+                notified_severity: 1,
+                ..Default::default()
+            },
+        );
+
+        // 点火确认返回：5h 进入新周期（100%），7d 仍是同一周期但副本瞬时抖动成 50.3%（sev=0）
+        apply_post_ignition_window_refresh(
+            &cfg,
+            &mut gs,
+            &[
+                make_win("five-hour", "5h", true, 100.0, Some(rst_5h_new), Some(true)),
+                make_win("seven-day", "7d", false, 50.3, Some(rst_7d), None),
+            ],
+            now,
+        );
+        assert_eq!(gs.windows["five-hour"].notified_severity, 0);
+        // 7d 同周期绝不能被降级回 0，否则下一轮会重复触发低额提醒
+        assert_eq!(gs.windows["seven-day"].notified_severity, 1);
+    }
+
+    #[test]
+    fn prune_skips_account_removal_when_plugin_sync_failed() {
+        let now = 1_800_500_000;
+        let mut state = store::LamplighterState::default();
+        let gkey = "gemini:swivox_gemini:acc1:gemini:main".to_string();
+        state.groups.insert(
+            gkey.clone(),
+            store::GroupAlertState {
+                label: "Gemini#aorz".to_string(),
+                last_seen: now - 300,
+                ..Default::default()
+            },
+        );
+        state.plans.insert(
+            "swivox_gemini:acc1".to_string(),
+            store::PlanTrackState {
+                plan: "Pro".to_string(),
+                checked_at: now - 300,
+                ..Default::default()
+            },
+        );
+
+        prune_stale_client_state(
+            &mut state,
+            "gemini",
+            true,
+            false,
+            &std::collections::HashSet::new(),
+            &BTreeMap::new(),
+            now,
+        );
+        assert!(state.groups.contains_key(&gkey));
+        assert!(state.plans.contains_key("swivox_gemini:acc1"));
     }
 }

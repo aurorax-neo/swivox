@@ -97,6 +97,10 @@ pub struct GeminiLaunchOutcome {
     pub restarted: bool,
     #[serde(default)]
     pub account_injected: bool,
+    #[serde(default)]
+    pub proxy_bridge_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_bridge_note: Option<String>,
 }
 
 fn extract_plist_string_key(raw: &str, key: &str) -> Option<String> {
@@ -517,6 +521,8 @@ pub fn launch_gemini_app(
                 proxy_applied: proxy_spec.map(ToString::to_string),
                 restarted: false,
                 account_injected: false,
+                proxy_bridge_active: false,
+                proxy_bridge_note: None,
             });
         }
     }
@@ -544,6 +550,8 @@ pub fn launch_gemini_app(
             proxy_applied: normalized_proxy,
             restarted,
             account_injected: false,
+            proxy_bridge_active: false,
+            proxy_bridge_note: None,
         });
     }
 
@@ -593,5 +601,7 @@ pub fn launch_gemini_app(
         proxy_applied: normalized_proxy,
         restarted,
         account_injected: false,
+        proxy_bridge_active: false,
+        proxy_bridge_note: None,
     })
 }

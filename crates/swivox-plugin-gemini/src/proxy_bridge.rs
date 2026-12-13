@@ -1,0 +1,1131 @@
+//! 跨平台 `ProxyBridge` 免 TUN 按进程透明代理联动引擎。
+//!
+//! 背景与原理：
+//! - 官方 `/Applications/Gemini.app`（`com.google.GeminiMacOS`）内部的 `ArgoLib`（`curl_api.cc:699`）
+//!   硬编码执行 `curl_easy_setopt(handle, CURLOPT_NOPROXY, "*")`，显式忽略所有代理环境变量与系统代理；
+//! - 本模块对接 MIT 开源、官方已签名公证的 `InterceptSuite/ProxyBridge` 透明代理引擎，在不开启全局 TUN
+//!   虚拟网卡的前提下，仅按进程/Bundle ID 将 Gemini 客户端（含 OAuth 换取/续期与 gRPC 流量）精准路由到
+//!   Swivox 当前账号对应的代理池节点：
+//!   - **macOS**：通过已公证 `ProxyBridge.app` 的 `NETransparentProxyProvider`（`/usr/local/bin/proxybridge --profile -`），
+//!     按 `com.google.GeminiMacOS; <Gemini.app>/*` 精准拦截，同时默认启用 `dnsEnabled + sendDomain` 防止 DNS 污染；
+//!   - **Windows**：通过 `ProxyBridge_CLI.exe --profile <file.pbprofile>`（WinDivert）；
+//!   - **Linux**：通过 `ProxyBridge --profile <file.pbprofile>`（eBPF）。
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::accounts::effective_gemini_accounts_path;
+use crate::process::GEMINI_MACOS_BUNDLE_ID;
+
+pub const PROXY_BRIDGE_RELEASES_URL: &str = "https://github.com/InterceptSuite/ProxyBridge/releases";
+pub const PROXY_BRIDGE_MACOS_BUNDLE_ID: &str = "com.interceptsuite.ProxyBridge";
+pub const PROXY_BRIDGE_MACOS_APP_PATH: &str = "/Applications/ProxyBridge.app";
+const SWIVOX_PROFILE_NAME: &str = "swivox-gemini";
+const SWIVOX_MACOS_PROXY_ID: &str = "swivox-gemini-proxy";
+
+thread_local! {
+    static TEST_BINARY_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_GUI_RUNNING_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn set_proxy_bridge_binary_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_BINARY_PATH.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_proxy_bridge_runtime_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_RUNTIME_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_proxy_bridge_gui_running_for_tests(val: Option<bool>) -> Option<bool> {
+    TEST_GUI_RUNNING_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), val))
+}
+
+fn runtime_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn managed_child_slot() -> &'static Mutex<Option<std::process::Child>> {
+    static CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+    CHILD.get_or_init(|| Mutex::new(None))
+}
+
+fn reap_managed_child_if_exited(expected_pid: Option<u32>) -> Option<bool> {
+    let mut guard = managed_child_slot().lock().ok()?;
+    let child = guard.as_mut()?;
+    if expected_pid.is_some() && Some(child.id()) != expected_pid {
+        return None;
+    }
+    match child.try_wait() {
+        Ok(Some(_)) => {
+            *guard = None;
+            Some(false)
+        }
+        Ok(None) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// 跨平台 ProxyBridge 底层引擎形态描述。
+pub fn current_platform_engine_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS NETransparentProxyProvider（免 TUN 系统扩展）"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows WinDivert（按进程内核包分流）"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux eBPF（按进程 Socket 透明代理）"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "ProxyBridge CLI"
+    }
+}
+
+/// 返回当前平台对应的官方 ProxyBridge 下载提示。
+pub fn current_platform_download_hint_zh() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "下载最新 macOS Universal .pkg（含 Apple 公证扩展），安装后首次启动在「系统设置 → 隐私与安全性」点击一次允许即可免 TUN 代理 Gemini.app"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "下载最新 Windows 安装包（ProxyBridge-Setup-*.exe），安装后即可由 Swivox 调用 ProxyBridge_CLI.exe 按进程代理"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "下载最新 Linux tar.gz 并安装 ProxyBridge 至 /usr/local/bin/（需 Linux >= 5.11 与 CAP_BPF/CAP_NET_ADMIN）"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "从 GitHub Releases 下载并安装对应平台的 ProxyBridge CLI"
+    }
+}
+
+/// 解析后的上游代理服务器端点（供 macOS / Windows / Linux 三端 `.pbprofile` 生成器共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxyEndpoint {
+    /// 标准化小写类型：`"http"` 或 `"socks5"`。
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// 规范化后的原始 URL（仅用于展示与比较变更，脱敏不含密码）。
+    pub redacted_display: String,
+    /// 用于检测代理变更的规范化指纹。
+    pub normalized_url: String,
+}
+
+fn percent_decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 将 Swivox 代理 URL 解析为 ProxyBridge 支持的端点参数（支持 `http://`、`https://`、`socks5://`、`socks5h://`）。
+pub fn parse_proxy_endpoint(proxy_url: &str) -> anyhow::Result<ParsedProxyEndpoint> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
+        bail!("当前代理模式为直连或未配置代理地址，无需启动 ProxyBridge。");
+    }
+    let parsed = Url::parse(trimmed)
+        .with_context(|| format!("代理地址格式非法，无法供 ProxyBridge 解析: {trimmed}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let kind = match scheme.as_str() {
+        "http" | "https" => "http".to_string(),
+        "socks5" | "socks5h" => "socks5".to_string(),
+        other => bail!("ProxyBridge 仅支持 http:// 与 socks5:// 上游代理，不支持协议: {other}"),
+    };
+    let host = parsed
+        .host_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("代理地址缺少主机名: {trimmed}"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .or_else(|| (kind == "socks5").then_some(1080))
+        .with_context(|| format!("代理地址缺少有效端口（1..=65535）: {trimmed}"))?;
+    if port == 0 {
+        bail!("代理端口不能为 0: {trimmed}");
+    }
+
+    let username = (!parsed.username().is_empty())
+        .then(|| percent_decode_component(parsed.username()));
+    let password = parsed.password().map(percent_decode_component);
+
+    if kind == "socks5"
+        && (username.as_deref().is_some_and(|u| u.len() > 255)
+            || password.as_deref().is_some_and(|p| p.len() > 255))
+    {
+        bail!("SOCKS5 代理用户名或密码长度不能超过 255 字节。");
+    }
+
+    let redacted_display = format!("{kind}://{host}:{port}");
+    Ok(ParsedProxyEndpoint {
+        kind,
+        host,
+        port,
+        username,
+        password,
+        redacted_display,
+        normalized_url: trimmed.to_string(),
+    })
+}
+
+/// 构造 macOS `ProxyBridge` 规则的 `processNames` 字段（对齐上游 `AppRulePattern.swift`）。
+///
+/// 主程序按 Bundle ID（`com.google.GeminiMacOS`）匹配，应用包内所有辅助进程（如 `Helpers/agy`、
+/// `GeminiAppLauncher`）按 `<real_bundle_path>/*` 匹配。
+pub fn build_macos_gemini_process_pattern(bundle_path: Option<&str>) -> String {
+    let mut patterns = vec![GEMINI_MACOS_BUNDLE_ID.to_string()];
+    let raw_bundle = bundle_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/Applications/Gemini.app");
+    let resolved = std::fs::canonicalize(raw_bundle)
+        .ok()
+        .and_then(|p| p.to_str().map(ToString::to_string))
+        .unwrap_or_else(|| raw_bundle.to_string());
+    let cleaned = resolved.trim_end_matches('/');
+    let is_safe = cleaned.starts_with('/')
+        && cleaned.ends_with(".app")
+        && !cleaned.contains([';', ',', '*'])
+        && !cleaned.chars().any(|c| c.is_control());
+    if is_safe {
+        patterns.push(format!("{cleaned}/*"));
+    }
+    patterns.join("; ")
+}
+
+/// 构造 Windows / Linux `ProxyBridge` 规则的 `ProcessName` 字段。
+pub fn build_win_linux_gemini_process_pattern(custom_exe_path: Option<&str>, is_windows: bool) -> String {
+    let mut names: Vec<String> = if is_windows {
+        vec!["Gemini.exe".to_string(), "gemini.exe".to_string()]
+    } else {
+        vec!["Gemini".to_string(), "gemini".to_string()]
+    };
+    if let Some(raw) = custom_exe_path.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(file_name) = Path::new(raw).file_name().and_then(|s| s.to_str())
+    {
+        let clean = file_name.trim();
+        if !clean.is_empty()
+            && !clean.contains([';', ',', '*'])
+            && !clean.chars().any(|c| c.is_control())
+            && !names.iter().any(|existing| existing.eq_ignore_ascii_case(clean))
+        {
+            names.push(clean.to_string());
+        }
+    }
+    names.join(";")
+}
+
+/// 生成 macOS `proxybridge --profile -` 所需的完整 `.pbprofile` JSON（严格对齐上游 `CLIProfile.swift` 与 `RuleManager.swift`）。
+pub fn build_macos_pbprofile_json(
+    endpoint: &ParsedProxyEndpoint,
+    bundle_path: Option<&str>,
+    dns_enabled: bool,
+) -> serde_json::Value {
+    let mut proxy_obj = serde_json::Map::new();
+    proxy_obj.insert("id".to_string(), serde_json::json!(SWIVOX_MACOS_PROXY_ID));
+    proxy_obj.insert("name".to_string(), serde_json::json!("Swivox Gemini Proxy"));
+    proxy_obj.insert("type".to_string(), serde_json::json!(endpoint.kind));
+    proxy_obj.insert("host".to_string(), serde_json::json!(endpoint.host));
+    proxy_obj.insert("port".to_string(), serde_json::json!(endpoint.port));
+    if let Some(ref user) = endpoint.username {
+        proxy_obj.insert("username".to_string(), serde_json::json!(user));
+    }
+    if let Some(ref pass) = endpoint.password {
+        proxy_obj.insert("password".to_string(), serde_json::json!(pass));
+    }
+    proxy_obj.insert("sendDomain".to_string(), serde_json::json!(true));
+
+    let process_names = build_macos_gemini_process_pattern(bundle_path);
+    serde_json::json!({
+        "name": SWIVOX_PROFILE_NAME,
+        "dnsEnabled": dns_enabled,
+        "defaultProxyId": SWIVOX_MACOS_PROXY_ID,
+        "proxyConfigs": [serde_json::Value::Object(proxy_obj)],
+        "proxyRules": [
+            {
+                "processNames": process_names,
+                "targetHosts": "*",
+                "targetPorts": "*",
+                "protocol": "BOTH",
+                "action": SWIVOX_MACOS_PROXY_ID,
+                "enabled": true,
+                "includeLocalhost": false
+            }
+        ]
+    })
+}
+
+/// 生成 Windows (`ProxyBridge_CLI.exe`) 与 Linux (`ProxyBridge`) 共用的 `.pbprofile` JSON
+/// （严格对齐上游 `Windows/cli/main.c` 与 `Linux/profile/pb_profile.c`：注意 `Port` 必须为字符串以兼容 Windows `jstr`）。
+pub fn build_win_linux_pbprofile_json(
+    endpoint: &ParsedProxyEndpoint,
+    custom_exe_path: Option<&str>,
+    is_windows: bool,
+) -> serde_json::Value {
+    let proxy_type = if endpoint.kind == "socks5" {
+        "SOCKS5"
+    } else {
+        "HTTP"
+    };
+    let process_name = build_win_linux_gemini_process_pattern(custom_exe_path, is_windows);
+    serde_json::json!({
+        "LocalhostViaProxy": false,
+        "DefaultProxyConfigId": 1,
+        "IsTrafficLoggingEnabled": false,
+        "ProxyConfigs": [
+            {
+                "Id": 1,
+                "Name": "Swivox Gemini Proxy",
+                "Type": proxy_type,
+                "Host": endpoint.host,
+                "Port": endpoint.port.to_string(),
+                "Username": endpoint.username.clone().unwrap_or_default(),
+                "Password": endpoint.password.clone().unwrap_or_default(),
+                "SendDomainToProxy": true
+            }
+        ],
+        "ProxyRules": [
+            {
+                "Name": "Swivox Gemini",
+                "ProcessName": process_name,
+                "TargetHosts": "*",
+                "TargetDomains": "*",
+                "TargetPorts": "*",
+                "Protocol": "BOTH",
+                "Action": "PROXY",
+                "IsEnabled": true,
+                "LocalhostViaProxy": false,
+                "ProxyConfigId": 1
+            }
+        ]
+    })
+}
+
+fn effective_runtime_dir() -> PathBuf {
+    if let Some(p) = TEST_RUNTIME_DIR.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
+    let acc = effective_gemini_accounts_path();
+    acc.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+pub fn proxy_bridge_state_path() -> PathBuf {
+    effective_runtime_dir().join("proxy-bridge-state.json")
+}
+
+pub fn proxy_bridge_log_path() -> PathBuf {
+    effective_runtime_dir().join("proxy-bridge.log")
+}
+
+pub fn proxy_bridge_profile_path() -> PathBuf {
+    effective_runtime_dir().join("swivox-gemini.pbprofile")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedProxyBridgeRuntime {
+    pub pid: u32,
+    pub proxy_url: String,
+    pub redacted_proxy: String,
+    pub process_pattern: String,
+    pub dns_enabled: bool,
+    pub started_at: i64,
+    #[serde(default)]
+    pub awaiting_approval: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyBridgeStatus {
+    pub installed: bool,
+    pub cli_path: Option<String>,
+    pub app_bundle_path: Option<String>,
+    pub version: Option<String>,
+    pub gui_running: bool,
+    pub managed_running: bool,
+    pub managed_pid: Option<u32>,
+    pub active_proxy_display: Option<String>,
+    pub active_process_pattern: Option<String>,
+    pub awaiting_approval: bool,
+    pub last_log_line: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyBridgeStartOutcome {
+    /// 已就绪并正在免 TUN 透明代理目标进程。
+    Running {
+        pid: u32,
+        reused_existing: bool,
+        redacted_proxy: String,
+    },
+    /// macOS 首次启用系统扩展，等待用户在「系统设置 → 隐私与安全性」点击一次允许。
+    AwaitingSystemApproval {
+        pid: u32,
+        redacted_proxy: String,
+    },
+    /// 当前模式为直连或未配置上游代理，已确保停止托管的 ProxyBridge。
+    SkippedDirect,
+    /// 本机未安装 ProxyBridge（`auto` 模式下优雅降级为纯环境变量启动）。
+    NotInstalled,
+    /// 用户显式关闭了 ProxyBridge 联动（`disabled`）。
+    Disabled,
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn extract_plist_short_version(plist_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(plist_path).ok()?;
+    let key = "<key>CFBundleShortVersionString</key>";
+    let idx = raw.find(key)?;
+    let rest = &raw[idx + key.len()..];
+    let s_start = rest.find("<string>")? + "<string>".len();
+    let s_end = rest[s_start..].find("</string>")?;
+    let val = rest[s_start..s_start + s_end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// 探测本机安装的 ProxyBridge CLI / App 路径与版本。
+pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+    if let Some(p) = TEST_BINARY_PATH.with(|slot| slot.borrow().clone()) {
+        let found = p.is_file().then_some(p);
+        let ver = found.as_ref().map(|_| "test-stub".to_string());
+        return (found, None, ver);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_bundle = PathBuf::from(PROXY_BRIDGE_MACOS_APP_PATH);
+        let app_found = app_bundle.is_dir().then_some(app_bundle.clone());
+        let version = app_found
+            .as_ref()
+            .and_then(|b| extract_plist_short_version(&b.join("Contents/Info.plist")));
+        let candidates = [
+            PathBuf::from("/usr/local/bin/proxybridge"),
+            PathBuf::from("/opt/homebrew/bin/proxybridge"),
+            app_bundle.join("Contents/MacOS/ProxyBridge"),
+        ];
+        for cand in candidates {
+            if cand.is_file() {
+                return (Some(cand), app_found, version);
+            }
+        }
+        if let Some(in_path) = find_in_path(&["proxybridge"]) {
+            return (Some(in_path), app_found, version);
+        }
+        (None, app_found, version)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = vec![effective_runtime_dir().join("tools").join("ProxyBridge_CLI.exe")];
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(&pf).join("ProxyBridge").join("ProxyBridge_CLI.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(&pf86).join("ProxyBridge").join("ProxyBridge_CLI.exe"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Programs")
+                    .join("ProxyBridge")
+                    .join("ProxyBridge_CLI.exe"),
+            );
+        }
+        for cand in candidates {
+            if cand.is_file() {
+                return (Some(cand), None, None);
+            }
+        }
+        if let Some(in_path) = find_in_path(&["ProxyBridge_CLI.exe", "proxybridge.exe"]) {
+            return (Some(in_path), None, None);
+        }
+        (None, None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/usr/local/bin/ProxyBridge"),
+            PathBuf::from("/usr/local/bin/proxybridge"),
+            PathBuf::from("/usr/bin/ProxyBridge"),
+            PathBuf::from("/usr/bin/proxybridge"),
+        ];
+        if let Some(base) = directories::BaseDirs::new() {
+            candidates.push(base.home_dir().join(".local/bin/ProxyBridge"));
+            candidates.push(base.home_dir().join(".local/bin/proxybridge"));
+        }
+        for cand in candidates {
+            if cand.is_file() {
+                return (Some(cand), None, None);
+            }
+        }
+        if let Some(in_path) = find_in_path(&["ProxyBridge", "proxybridge"]) {
+            return (Some(in_path), None, None);
+        }
+        (None, None, None)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        (None, None, None)
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Some(alive) = reap_managed_child_if_exited(Some(pid)) {
+        return alive;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+            })
+            .unwrap_or(false)
+    }
+}
+
+fn is_managed_proxy_bridge_pid_valid(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    if TEST_BINARY_PATH.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "state=,command=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if trimmed.starts_with('Z') {
+            return false;
+        }
+        let cmd = trimmed.to_ascii_lowercase();
+        cmd.contains("proxybridge") && cmd.contains("--profile")
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}
+
+/// 检测 macOS 上是否正有独立运行的 `ProxyBridge.app` GUI（与 CLI 互斥控制同一个系统扩展）。
+pub fn detect_proxy_bridge_gui_running(managed_pid: Option<u32>) -> bool {
+    if let Some(over) = TEST_GUI_RUNNING_OVERRIDE.with(|slot| *slot.borrow()) {
+        return over;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("ps").args(["-axo", "pid=,args="]).output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let Some(Ok(pid)) = parts.next().map(|s| s.trim().parse::<u32>()) else {
+                continue;
+            };
+            if Some(pid) == managed_pid {
+                continue;
+            }
+            let args = parts.next().unwrap_or("").trim();
+            if args.contains("ProxyBridge.app/Contents/MacOS/ProxyBridge")
+                && !args.contains("--profile")
+                && !args.contains("--cli")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = managed_pid;
+        false
+    }
+}
+
+/// 优雅请求退出 `ProxyBridge.app` GUI，以便 Swivox 托管的 CLI 接管 macOS 系统扩展。
+pub fn quit_proxy_bridge_gui() -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if !detect_proxy_bridge_gui_running(None) {
+            return Ok(false);
+        }
+        let _ = Command::new("/usr/bin/osascript")
+            .args(["-e", r#"tell application id "com.interceptsuite.ProxyBridge" to quit"#])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(200));
+            if !detect_proxy_bridge_gui_running(None) {
+                return Ok(true);
+            }
+        }
+        Ok(!detect_proxy_bridge_gui_running(None))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+fn load_managed_runtime() -> Option<ManagedProxyBridgeRuntime> {
+    let path = proxy_bridge_state_path();
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_managed_runtime(rt: &ManagedProxyBridgeRuntime) -> anyhow::Result<()> {
+    let path = proxy_bridge_state_path();
+    let bytes = serde_json::to_vec_pretty(rt)?;
+    swivox_core::settings::atomic_write(&path, &bytes)
+        .with_context(|| format!("写入 ProxyBridge 状态文件失败: {}", path.display()))
+}
+
+fn clear_managed_runtime_file() {
+    let path = proxy_bridge_state_path();
+    if path.is_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn read_recent_log_summary() -> (Option<String>, Option<String>, bool) {
+    let path = proxy_bridge_log_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (None, None, false);
+    };
+    let mut last_line: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut awaiting = false;
+    let mut ready = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        last_line = Some(trimmed.to_string());
+        if trimmed.contains("ERROR:") || trimmed.starts_with("Error:") {
+            last_error = Some(trimmed.to_string());
+        }
+        if trimmed.contains("waiting for your approval") {
+            awaiting = true;
+        }
+        if trimmed.contains("Redirecting traffic") || trimmed.contains("rules applied") {
+            ready = true;
+            awaiting = false;
+            last_error = None;
+        }
+    }
+    let _ = ready;
+    (last_line, last_error, awaiting)
+}
+
+/// 查询当前本机 ProxyBridge 安装与托管运行状态。
+pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
+    let (cli_path, app_bundle_path, version) = discover_proxy_bridge_binary();
+    let installed = cli_path.is_some();
+    let mut rt = load_managed_runtime();
+    let managed_running = rt
+        .as_ref()
+        .is_some_and(|r| is_managed_proxy_bridge_pid_valid(r.pid));
+    if rt.is_some() && !managed_running {
+        clear_managed_runtime_file();
+        rt = None;
+    }
+    let managed_pid = rt.as_ref().map(|r| r.pid);
+    let gui_running = detect_proxy_bridge_gui_running(managed_pid);
+    let (last_log_line, last_error, log_awaiting) = read_recent_log_summary();
+
+    ProxyBridgeStatus {
+        installed,
+        cli_path: cli_path.map(|p| p.display().to_string()),
+        app_bundle_path: app_bundle_path.map(|p| p.display().to_string()),
+        version,
+        gui_running,
+        managed_running,
+        managed_pid,
+        active_proxy_display: rt.as_ref().map(|r| r.redacted_proxy.clone()),
+        active_process_pattern: rt.as_ref().map(|r| r.process_pattern.clone()),
+        awaiting_approval: managed_running
+            && (log_awaiting || rt.as_ref().is_some_and(|r| r.awaiting_approval)),
+        last_log_line,
+        last_error: if managed_running { None } else { last_error },
+    }
+}
+
+/// 优雅停止由 Swivox 托管启动的 `ProxyBridge` 进程（先发送 `SIGTERM` 让系统扩展清理规则并停止隧道）。
+pub fn stop_managed_proxy_bridge() -> anyhow::Result<bool> {
+    let _guard = runtime_lock().lock().ok();
+    stop_managed_proxy_bridge_unlocked()
+}
+
+fn stop_managed_proxy_bridge_unlocked() -> anyhow::Result<bool> {
+    let Some(rt) = load_managed_runtime() else {
+        return Ok(false);
+    };
+    clear_managed_runtime_file();
+    if !is_managed_proxy_bridge_pid_valid(rt.pid) {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &rt.pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(200));
+            if !is_pid_alive(rt.pid) {
+                return Ok(true);
+            }
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &rt.pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &rt.pid.to_string(), "/T"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            if !is_pid_alive(rt.pid) {
+                return Ok(true);
+            }
+        }
+        let _ = Command::new("taskkill")
+            .args(["/PID", &rt.pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    Ok(true)
+}
+
+/// 按当前配置启动或热更新 Swivox 托管的 `ProxyBridge` 透明代理进程。
+///
+/// - `bridge_mode`: `"auto"` | `"enabled"` | `"disabled"`
+/// - `effective_proxy`: 解析后的上游代理地址（`None` 或 `"direct"` 时停止托管隧道并返回 `SkippedDirect`）
+/// - `target_path`: macOS `Gemini.app` 路径，或 Windows/Linux 可执行文件路径
+/// - `dns_enabled`: macOS `NEDNSProxyProvider` 开关（默认 `true`，配合 `sendDomain: true` 防 DNS 污染）
+/// - `force_restart`: 是否强制重启已运行的同配置实例
+pub fn ensure_proxy_bridge_for_gemini(
+    bridge_mode: &str,
+    effective_proxy: Option<&str>,
+    target_path: Option<&str>,
+    dns_enabled: bool,
+    force_restart: bool,
+) -> anyhow::Result<ProxyBridgeStartOutcome> {
+    let mode = bridge_mode.trim().to_ascii_lowercase();
+    if mode == "disabled" {
+        let _ = stop_managed_proxy_bridge();
+        return Ok(ProxyBridgeStartOutcome::Disabled);
+    }
+
+    let Some(raw_proxy) = effective_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"))
+    else {
+        let _ = stop_managed_proxy_bridge();
+        return Ok(ProxyBridgeStartOutcome::SkippedDirect);
+    };
+
+    let endpoint = parse_proxy_endpoint(raw_proxy)?;
+
+    let (cli_opt, _app_opt, _ver) = discover_proxy_bridge_binary();
+    let Some(cli_bin) = cli_opt else {
+        if mode == "enabled" {
+            bail!(
+                "已启用 ProxyBridge 免 TUN 强制代理，但本机尚未安装 ProxyBridge。请先从 {} 下载并安装。",
+                PROXY_BRIDGE_RELEASES_URL
+            );
+        }
+        return Ok(ProxyBridgeStartOutcome::NotInstalled);
+    };
+
+    let _guard = runtime_lock().lock().ok();
+
+    let use_macos_layout = cfg!(target_os = "macos");
+    let process_pattern = if use_macos_layout {
+        build_macos_gemini_process_pattern(target_path)
+    } else {
+        build_win_linux_gemini_process_pattern(target_path, cfg!(target_os = "windows"))
+    };
+
+    // 若已由 Swivox 托管运行且配置完全一致，直接复用现有透明代理会话避免断流
+    if !force_restart
+        && let Some(existing) = load_managed_runtime()
+        && is_managed_proxy_bridge_pid_valid(existing.pid)
+        && existing.proxy_url == endpoint.normalized_url
+        && existing.process_pattern == process_pattern
+        && existing.dns_enabled == dns_enabled
+    {
+        return Ok(ProxyBridgeStartOutcome::Running {
+            pid: existing.pid,
+            reused_existing: true,
+            redacted_proxy: existing.redacted_proxy,
+        });
+    }
+
+    if detect_proxy_bridge_gui_running(load_managed_runtime().map(|r| r.pid)) {
+        bail!(
+            "检测到 ProxyBridge 桌面窗口正在运行（macOS 同一时间仅允许 GUI 或 Swivox 托管 CLI 之一控制系统扩展）。请先退出 ProxyBridge 窗口，或点击卡片中的「退出 ProxyBridge GUI」后重试。"
+        );
+    }
+
+    // 代理节点或目标变化时，先优雅停掉旧实例再以新规则拉起
+    let _ = stop_managed_proxy_bridge_unlocked();
+
+    let profile_val = if use_macos_layout {
+        build_macos_pbprofile_json(&endpoint, target_path, dns_enabled)
+    } else {
+        build_win_linux_pbprofile_json(&endpoint, target_path, cfg!(target_os = "windows"))
+    };
+    let profile_bytes = serde_json::to_vec_pretty(&profile_val)?;
+
+    let runtime_dir = effective_runtime_dir();
+    std::fs::create_dir_all(&runtime_dir)
+        .with_context(|| format!("创建 ProxyBridge 运行目录失败: {}", runtime_dir.display()))?;
+
+    let profile_file = proxy_bridge_profile_path();
+    swivox_core::settings::atomic_write(&profile_file, &profile_bytes)
+        .with_context(|| format!("写入 ProxyBridge 配置文件失败: {}", profile_file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&profile_file, std::fs::Permissions::from_mode(0o600));
+    }
+
+    // 将 stdout/stderr 重定向到持久日志文件（绝不使用会被释放的 pipe，避免 macOS CLIRunner.swift 写日志触发 EPIPE 自停）
+    let log_file_path = proxy_bridge_log_path();
+    let log_stdout: File = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_file_path)
+        .with_context(|| format!("创建 ProxyBridge 日志文件失败: {}", log_file_path.display()))?;
+    let log_stderr = log_stdout
+        .try_clone()
+        .with_context(|| "复制 ProxyBridge 日志句柄失败")?;
+
+    let mut cmd = Command::new(&cli_bin);
+    if use_macos_layout {
+        // macOS ProxyBridge.app 为沙盒应用，通过 `--profile -` 从 stdin 管道注入 JSON 配置
+        cmd.args(["--profile", "-", "--verbose", "1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log_stdout))
+            .stderr(Stdio::from(log_stderr));
+    } else {
+        cmd.arg("--profile")
+            .arg(&profile_file)
+            .args(["--verbose", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_stdout))
+            .stderr(Stdio::from(log_stderr));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动 ProxyBridge 失败: {}", cli_bin.display()))?;
+
+    if use_macos_layout
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(&profile_bytes)
+            .with_context(|| "向 macOS ProxyBridge 写入配置失败")?;
+        let _ = stdin.flush();
+        // 显式 drop 关闭 stdin 触发 EOF，让 CLIRunner.readStandardInput() 立刻进入激活与隧道启动流程
+    }
+
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut awaiting_approval = false;
+    let mut ready = false;
+
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let log_text = std::fs::read_to_string(&log_file_path).unwrap_or_default();
+            let err_line = log_text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("未知错误")
+                .to_string();
+            bail!(
+                "ProxyBridge 启动后异常退出（exit={}）：{}",
+                status.code().unwrap_or(-1),
+                err_line
+            );
+        }
+
+        if let Ok(log_text) = std::fs::read_to_string(&log_file_path) {
+            if log_text.contains("Redirecting traffic")
+                || log_text.contains("rules applied")
+                || log_text.contains("ProxyBridge started")
+                || log_text.contains("Press Ctrl+C")
+            {
+                ready = true;
+                awaiting_approval = false;
+                break;
+            }
+            if log_text.contains("waiting for your approval") {
+                awaiting_approval = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let runtime = ManagedProxyBridgeRuntime {
+        pid,
+        proxy_url: endpoint.normalized_url.clone(),
+        redacted_proxy: endpoint.redacted_display.clone(),
+        process_pattern,
+        dns_enabled,
+        started_at: Utc::now().timestamp(),
+        awaiting_approval,
+    };
+    save_managed_runtime(&runtime)?;
+
+    // 持有 Child 句柄供后续 `is_pid_alive` / `stop_managed_proxy_bridge` 及时 `try_wait()` 回收，杜绝 Unix 僵尸进程。
+    if let Ok(mut slot) = managed_child_slot().lock() {
+        *slot = Some(child);
+    }
+
+    if awaiting_approval && !ready {
+        return Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval {
+            pid,
+            redacted_proxy: endpoint.redacted_display,
+        });
+    }
+
+    Ok(ProxyBridgeStartOutcome::Running {
+        pid,
+        reused_existing: false,
+        redacted_proxy: endpoint.redacted_display,
+    })
+}
+
+/// 在系统默认浏览器打开 ProxyBridge 官方 GitHub Release 下载页。
+pub fn open_proxy_bridge_releases_in_browser() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(PROXY_BRIDGE_RELEASES_URL)
+            .spawn()
+            .context("打开 ProxyBridge 下载页失败")?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", PROXY_BRIDGE_RELEASES_URL])
+            .spawn()
+            .context("打开 ProxyBridge 下载页失败")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(PROXY_BRIDGE_RELEASES_URL)
+            .spawn()
+            .context("打开 ProxyBridge 下载页失败")?;
+    }
+    Ok(())
+}
+
+/// 探测直连（模拟 `Gemini.app` 的 `CURLOPT_NOPROXY="*"` 行为）与经 Swivox 代理访问 `oauth2.googleapis.com` 的连通性。
+#[derive(Debug, Clone)]
+pub struct OAuthConnectivityProbe {
+    pub direct_ok: bool,
+    pub direct_detail: String,
+    pub proxy_ok: Option<bool>,
+    pub proxy_detail: Option<String>,
+}
+
+pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> OAuthConnectivityProbe {
+    const TARGET_URL: &str = "https://oauth2.googleapis.com/token";
+
+    let direct_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build();
+    let (direct_ok, direct_detail) = match direct_client {
+        Ok(cli) => match cli.head(TARGET_URL).send().await {
+            Ok(resp) => (
+                true,
+                format!("直连/TUN 连通正常（HTTP {}）", resp.status().as_u16()),
+            ),
+            Err(err) => (false, format!("直连超时/受阻（{}）", summarize_reqwest_err(&err))),
+        },
+        Err(err) => (false, format!("构建探测客户端失败: {err}")),
+    };
+
+    let clean_proxy = effective_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"));
+    let (proxy_ok, proxy_detail) = if let Some(px_url) = clean_proxy {
+        match reqwest::Proxy::all(px_url).and_then(|px| {
+            reqwest::Client::builder()
+                .proxy(px)
+                .timeout(Duration::from_secs(5))
+                .build()
+        }) {
+            Ok(cli) => match cli.head(TARGET_URL).send().await {
+                Ok(resp) => (
+                    Some(true),
+                    Some(format!("上游代理 {px_url} 连通正常（HTTP {}）", resp.status().as_u16())),
+                ),
+                Err(err) => (
+                    Some(false),
+                    Some(format!(
+                        "上游代理 {px_url} 访问失败（{}）",
+                        summarize_reqwest_err(&err)
+                    )),
+                ),
+            },
+            Err(err) => (Some(false), Some(format!("代理配置无效: {err}"))),
+        }
+    } else {
+        (None, None)
+    };
+
+    OAuthConnectivityProbe {
+        direct_ok,
+        direct_detail,
+        proxy_ok,
+        proxy_detail,
+    }
+}
+
+fn summarize_reqwest_err(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "连接超时".to_string()
+    } else if err.is_connect() {
+        "TCP/TLS 连接被拒绝或重置".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+/// 清理插件数据目录中的 ProxyBridge 运行态与临时配置文件（卸载清理时调用）。
+pub fn purge_proxy_bridge_artifacts() {
+    let _ = stop_managed_proxy_bridge();
+    for path in [
+        proxy_bridge_state_path(),
+        proxy_bridge_log_path(),
+        proxy_bridge_profile_path(),
+    ] {
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}

@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod mcp;
 pub mod oauth;
 pub mod process;
+pub mod proxy_bridge;
 pub mod quota;
 pub mod session_vault;
 pub mod skills;
@@ -28,9 +29,10 @@ use swivox_plugin_api::{
     HealthCardItem, HostClientDetection, LaunchTargetStatus, PluginCacheRootSpec,
     PluginDescriptor, PluginLamplighterAccount, PluginRuntimeContext, PluginRuntimeSummary,
     ProviderPlugin, StandardAccountItem, StandardAccountsSnapshot, StandardActionResult,
-    StandardExportResult, StandardLamplighterQuotaGroup, StandardLamplighterWindow,
-    StandardLaunchOutcome, StandardMcpBundledPreset, StandardMcpKeyValue, StandardMcpServerEntry,
-    StandardMcpSnapshot, StandardOAuthStartSession, StandardQuotaGroupBar, StandardQuotaWindowBar,
+    StandardCustomActionSpec, StandardCustomCard, StandardExportResult,
+    StandardLamplighterQuotaGroup, StandardLamplighterWindow, StandardLaunchOutcome,
+    StandardMcpBundledPreset, StandardMcpKeyValue, StandardMcpServerEntry, StandardMcpSnapshot,
+    StandardOAuthStartSession, StandardQuotaGroupBar, StandardQuotaWindowBar,
     StandardSkillBackupEntry, StandardSkillItem, StandardSkillRepoEntry, StandardSkillsSnapshot,
     StdioPluginHandler,
 };
@@ -39,10 +41,18 @@ use crate::accounts::{
     GeminiAccount, GeminiAccountEditInput, GeminiPluginState, bind_runtime_data_dirs,
     capture_live_gemini_app_session_now, effective_dot_gemini_dir, effective_gemini_accounts_path,
     effective_proxy_for_gemini_account, effective_quota_proxy_for_gemini_account,
-    ensure_fresh_gemini_account_token, load_gemini_state, update_cached_quota_from_lamplighter,
+    ensure_fresh_gemini_account_token, load_gemini_state, set_gemini_proxy_bridge_dns_enabled,
+    set_gemini_proxy_bridge_mode, update_cached_quota_from_lamplighter,
 };
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
+use crate::proxy_bridge::{
+    PROXY_BRIDGE_RELEASES_URL, ProxyBridgeStartOutcome, build_macos_gemini_process_pattern,
+    build_win_linux_gemini_process_pattern, current_platform_download_hint_zh,
+    current_platform_engine_label, ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status,
+    open_proxy_bridge_releases_in_browser, probe_gemini_oauth_connectivity,
+    purge_proxy_bridge_artifacts, quit_proxy_bridge_gui, stop_managed_proxy_bridge,
+};
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
 use crate::session_vault::{
     account_has_bound_app_session, effective_app_sessions_root, purge_all_session_vaults,
@@ -69,25 +79,25 @@ impl ProviderPlugin for GeminiProviderPlugin {
             name: "Gemini",
             vendor: "Google",
             version: env!("CARGO_PKG_VERSION"),
-            summary_zh: "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生一键切号、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
-            summary_en: "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, native account switching, proxy-free launch, bundled MCP servers & Skills.",
+            summary_zh: "Google Gemini 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、全平台 ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
+            summary_en: "Google Gemini desktop client & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota, encrypted session hot-switching, cross-platform ProxyBridge no-TUN transparent proxy, MCP & Skills.",
             capabilities_zh: &[
                 "Gemini 原生 OAuth PKCE 多账号",
                 "Gemini 独立 5h / 7d 额度监控",
-                "~/.gemini 凭据同步与隔离重启",
-                "Gemini.app 免 TUN 代理启动",
+                "客户端加密会话热切与 ~/.gemini 同步",
+                "全平台 ProxyBridge 免 TUN 按进程代理",
                 "5 个内置官方 MCP 一键挂载",
                 "~/.gemini/config/skills 管理",
             ],
             capabilities_en: &[
                 "Native Gemini OAuth PKCE Accounts",
                 "Independent 5h / 7d Gemini Quota",
-                "~/.gemini Sync & Isolated Restart",
-                "Proxy-Free Isolated Launch",
+                "Encrypted Session Hot-Switch & ~/.gemini Sync",
+                "Cross-Platform ProxyBridge No-TUN Proxy",
                 "5 Bundled Official MCP Servers",
                 "~/.gemini/config/skills Manager",
             ],
-            supported_platforms: &["macOS"],
+            supported_platforms: &["macOS", "Windows", "Linux"],
             proxy_slots: &["gemini_app", "gemini_ignition"],
             lamplighter_client_id: Some("gemini"),
         }
@@ -183,6 +193,63 @@ impl ProviderPlugin for GeminiProviderPlugin {
                     "ok".to_string()
                 },
             },
+            {
+                let pb = inspect_proxy_bridge_status();
+                let (detail, status) = if pb.managed_running {
+                    let px = pb
+                        .active_proxy_display
+                        .as_deref()
+                        .unwrap_or("configured proxy");
+                    if pb.awaiting_approval {
+                        (
+                            format!(
+                                "等待系统扩展授权（{px}）· 请在系统设置 → 隐私与安全性点击一次允许"
+                            ),
+                            "warn".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("免 TUN 按进程透明代理运行中 -> {px}（仅接管 Gemini 客户端）"),
+                            "running".to_string(),
+                        )
+                    }
+                } else if pb.installed {
+                    let ver = pb
+                        .version
+                        .as_deref()
+                        .map(|v| format!(" v{v}"))
+                        .unwrap_or_default();
+                    if state.proxy_bridge_mode.eq_ignore_ascii_case("disabled") {
+                        (
+                            format!("已安装 ProxyBridge{ver}（自动联动已关闭）"),
+                            "found".to_string(),
+                        )
+                    } else if pb.gui_running {
+                        (
+                            format!("已安装 ProxyBridge{ver} · 检测到 GUI 窗口运行中，退出 GUI 后可由 Swivox 自动托管"),
+                            "warn".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("已安装 ProxyBridge{ver} · 启动/切号时将自动免 TUN 接管 Gemini 流量"),
+                            "ready".to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "未安装开源 ProxyBridge · 官方 Gemini.app 登录/续期需安装 ProxyBridge（免 TUN）或开启系统 TUN"
+                            .to_string(),
+                        "warn".to_string(),
+                    )
+                };
+                HealthCardItem {
+                    id: "gemini-proxy-bridge".to_string(),
+                    title_zh: "免 TUN 透明代理（ProxyBridge）".to_string(),
+                    title_en: "No-TUN Transparent Proxy (ProxyBridge)".to_string(),
+                    detail,
+                    status,
+                }
+            },
         ];
 
         HostClientDetection {
@@ -222,6 +289,8 @@ impl ProviderPlugin for GeminiProviderPlugin {
     }
 
     fn on_uninstall(&self, plugin_workspace: &Path, purge_user_data: bool) -> anyhow::Result<()> {
+        // 卸载插件时始终先优雅停止 Swivox 托管的 ProxyBridge 进程，避免残留后台隧道
+        let _ = stop_managed_proxy_bridge();
         if !purge_user_data {
             return Ok(());
         }
@@ -232,6 +301,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
             let _ = std::fs::remove_file(&acc_path);
         }
         purge_all_session_vaults(&effective_app_sessions_root());
+        purge_proxy_bridge_artifacts();
         let skills_state = plugin_workspace.join("skills-state.json");
         if skills_state.is_file() {
             let _ = std::fs::remove_file(&skills_state);
@@ -441,7 +511,7 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
         .unwrap_or_else(|| "system (direct)".to_string());
 
     let mut effective_proxy_by_target = BTreeMap::new();
-    effective_proxy_by_target.insert("main".to_string(), eff_proxy);
+    effective_proxy_by_target.insert("main".to_string(), eff_proxy.clone());
 
     let mut custom_paths_by_target = BTreeMap::new();
     custom_paths_by_target.insert("main".to_string(), state.custom_app_path.clone());
@@ -452,6 +522,8 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
         .map(|acc| map_gemini_account_to_standard(acc, &state))
         .collect();
 
+    let custom_cards = vec![build_gemini_proxy_bridge_custom_card(&state, &eff_proxy)];
+
     StandardAccountsSnapshot {
         active_account_id: state.active_account_id.clone(),
         accounts,
@@ -459,7 +531,236 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
         launch_proxy_url: state.launch_proxy_url,
         effective_proxy_by_target,
         custom_paths_by_target,
-        custom_cards: Vec::new(),
+        custom_cards,
+    }
+}
+
+fn build_gemini_proxy_bridge_custom_card(
+    state: &GeminiPluginState,
+    eff_proxy: &str,
+) -> StandardCustomCard {
+    let pb = inspect_proxy_bridge_status();
+    let install = discover_gemini_installation(Some(&state.custom_app_path));
+    let target_pattern = if cfg!(target_os = "macos") {
+        build_macos_gemini_process_pattern(install.bundle_path.as_deref())
+    } else {
+        build_win_linux_gemini_process_pattern(
+            install.executable_path.as_deref(),
+            cfg!(target_os = "windows"),
+        )
+    };
+    let auto_enabled = !state.proxy_bridge_mode.eq_ignore_ascii_case("disabled");
+
+    let mut badges = Vec::new();
+    if pb.managed_running {
+        if pb.awaiting_approval {
+            badges.push(("等待系统设置授权".to_string(), "warn".to_string()));
+        } else {
+            badges.push(("免 TUN 接管中".to_string(), "good".to_string()));
+        }
+    } else if pb.installed {
+        badges.push(("已检测到引擎".to_string(), "info".to_string()));
+    } else {
+        badges.push(("未安装".to_string(), "warn".to_string()));
+    }
+    if pb.gui_running {
+        badges.push(("GUI 冲突".to_string(), "warn".to_string()));
+    }
+    badges.push((
+        if auto_enabled {
+            "自动联动：开".to_string()
+        } else {
+            "自动联动：关".to_string()
+        },
+        if auto_enabled {
+            "secondary".to_string()
+        } else {
+            "warn".to_string()
+        },
+    ));
+
+    let mut info_rows = vec![
+        (
+            "底层拦截引擎".to_string(),
+            current_platform_engine_label().to_string(),
+        ),
+        (
+            "ProxyBridge 状态".to_string(),
+            if pb.managed_running {
+                format!(
+                    "运行中（PID {}）-> {}",
+                    pb.managed_pid.unwrap_or(0),
+                    pb.active_proxy_display.as_deref().unwrap_or(eff_proxy)
+                )
+            } else if pb.installed {
+                let ver = pb
+                    .version
+                    .as_deref()
+                    .map(|v| format!("v{v} · "))
+                    .unwrap_or_default();
+                format!(
+                    "已安装（{ver}{}）",
+                    pb.cli_path.as_deref().unwrap_or("proxybridge")
+                )
+            } else {
+                "未安装（点击下方按钮下载开源官方公证版）".to_string()
+            },
+        ),
+        ("定向拦截目标（仅影响 Gemini）".to_string(), target_pattern),
+        (
+            "上游代理节点".to_string(),
+            if eff_proxy == "system (direct)" || eff_proxy == "direct" {
+                "当前为直连（请在上方或代理池为 Gemini 分配 http/socks5 节点）".to_string()
+            } else if cfg!(target_os = "macos") {
+                format!(
+                    "{eff_proxy} · 防 DNS 污染域名透传：{}",
+                    if state.proxy_bridge_dns_enabled {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
+                )
+            } else {
+                eff_proxy.to_string()
+            },
+        ),
+    ];
+
+    if let Some(ref err) = pb.last_error {
+        info_rows.push(("最近异常".to_string(), err.clone()));
+    } else if let Some(ref line) = pb.last_log_line
+        && pb.managed_running
+    {
+        info_rows.push(("引擎日志".to_string(), line.clone()));
+    }
+
+    let mut actions = Vec::new();
+    if !pb.installed {
+        actions.push(StandardCustomActionSpec {
+            action_id: "open_proxy_bridge_releases".to_string(),
+            label_zh: "下载开源 ProxyBridge".to_string(),
+            label_en: "Download ProxyBridge".to_string(),
+            variant: "primary".to_string(),
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        });
+        actions.push(StandardCustomActionSpec {
+            action_id: "probe_oauth_connectivity".to_string(),
+            label_zh: "检测 OAuth 连通性".to_string(),
+            label_en: "Test OAuth Connectivity".to_string(),
+            variant: "outline".to_string(),
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        });
+    } else {
+        if pb.gui_running {
+            actions.push(StandardCustomActionSpec {
+                action_id: "quit_proxy_bridge_gui".to_string(),
+                label_zh: "退出 ProxyBridge GUI".to_string(),
+                label_en: "Quit ProxyBridge GUI".to_string(),
+                variant: "outline".to_string(),
+                confirm_title_zh: None,
+                confirm_title_en: None,
+                confirm_body_zh: None,
+                confirm_body_en: None,
+            });
+        }
+        if pb.managed_running {
+            actions.push(StandardCustomActionSpec {
+                action_id: "restart_proxy_bridge".to_string(),
+                label_zh: "重载代理规则".to_string(),
+                label_en: "Reload Proxy Rules".to_string(),
+                variant: "secondary".to_string(),
+                confirm_title_zh: None,
+                confirm_title_en: None,
+                confirm_body_zh: None,
+                confirm_body_en: None,
+            });
+            actions.push(StandardCustomActionSpec {
+                action_id: "stop_proxy_bridge".to_string(),
+                label_zh: "停止透明代理".to_string(),
+                label_en: "Stop Transparent Proxy".to_string(),
+                variant: "danger".to_string(),
+                confirm_title_zh: None,
+                confirm_title_en: None,
+                confirm_body_zh: None,
+                confirm_body_en: None,
+            });
+        } else {
+            actions.push(StandardCustomActionSpec {
+                action_id: "start_proxy_bridge".to_string(),
+                label_zh: "启动免 TUN 透明代理".to_string(),
+                label_en: "Start No-TUN Proxy".to_string(),
+                variant: "primary".to_string(),
+                confirm_title_zh: None,
+                confirm_title_en: None,
+                confirm_body_zh: None,
+                confirm_body_en: None,
+            });
+        }
+        actions.push(StandardCustomActionSpec {
+            action_id: "toggle_proxy_bridge_auto".to_string(),
+            label_zh: if auto_enabled {
+                "关闭随启动联动".to_string()
+            } else {
+                "开启随启动联动".to_string()
+            },
+            label_en: if auto_enabled {
+                "Disable Auto-Link".to_string()
+            } else {
+                "Enable Auto-Link".to_string()
+            },
+            variant: "outline".to_string(),
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        });
+        if cfg!(target_os = "macos") {
+            actions.push(StandardCustomActionSpec {
+                action_id: "toggle_proxy_bridge_dns".to_string(),
+                label_zh: if state.proxy_bridge_dns_enabled {
+                    "关闭 DNS 透传".to_string()
+                } else {
+                    "开启 DNS 透传".to_string()
+                },
+                label_en: if state.proxy_bridge_dns_enabled {
+                    "Disable DNS Proxy".to_string()
+                } else {
+                    "Enable DNS Proxy".to_string()
+                },
+                variant: "outline".to_string(),
+                confirm_title_zh: None,
+                confirm_title_en: None,
+                confirm_body_zh: None,
+                confirm_body_en: None,
+            });
+        }
+        actions.push(StandardCustomActionSpec {
+            action_id: "probe_oauth_connectivity".to_string(),
+            label_zh: "检测连通性".to_string(),
+            label_en: "Test Connectivity".to_string(),
+            variant: "outline".to_string(),
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        });
+    }
+
+    StandardCustomCard {
+        id: "gemini-proxy-bridge".to_string(),
+        title_zh: "免 TUN 按进程强制透明代理（ProxyBridge 联动）".to_string(),
+        title_en: "No-TUN Per-Process Transparent Proxy (ProxyBridge)".to_string(),
+        subtitle_zh: "联动 MIT 开源已公证 ProxyBridge，仅按进程将 Gemini 客户端（含 OAuth 登录/续期与 gRPC）转发至当前所选代理节点，无需开启系统 TUN。".to_string(),
+        subtitle_en: "Official Gemini.app hardcodes CURLOPT_NOPROXY=* in ArgoLib, ignoring proxy env vars during OAuth login & refresh. Linking MIT open-source ProxyBridge transparently routes only Gemini processes through Swivox's selected proxy without TUN.".to_string(),
+        badges,
+        info_rows,
+        actions,
     }
 }
 
@@ -664,15 +965,20 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
                 let action_zh = if out.restarted { "已重启" } else { "已启动" };
                 let action_en = if out.restarted { "Restarted" } else { "Launched" };
+                let bridge_tail_zh = out
+                    .proxy_bridge_note
+                    .as_deref()
+                    .map(|n| format!(" · {n}"))
+                    .unwrap_or_default();
                 let (msg_zh, msg_en) = if out.account_injected {
                     (
-                        format!("{action_zh} Gemini.app（代理：{proxy_desc}，已恢复当前激活账号原生登录态）。"),
+                        format!("{action_zh} Gemini.app（代理：{proxy_desc}，已恢复当前激活账号原生登录态{bridge_tail_zh}）。"),
                         format!("{action_en} Gemini.app (proxy: {proxy_desc}, restored native signed-in session)."),
                     )
                 } else if has_accounts {
                     (
                         format!(
-                            "{action_zh} Gemini.app（代理：{proxy_desc}）：该账号尚未绑定客户端加密会话，请在弹出的「登录 Gemini」窗口点击一次「登录」，Swivox 将自动捕获绑定，后续启动与切号均免登录直达。"
+                            "{action_zh} Gemini.app（代理：{proxy_desc}{bridge_tail_zh}）：该账号尚未绑定客户端加密会话，请在弹出的「登录 Gemini」窗口点击一次「登录」，Swivox 将自动捕获绑定，后续启动与切号均免登录直达。"
                         ),
                         format!(
                             "{action_en} Gemini.app (proxy: {proxy_desc}): click \"Sign in\" once in the Gemini window to bind its encrypted session; subsequent launches and switches will sign in automatically."
@@ -680,7 +986,7 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     )
                 } else {
                     (
-                        format!("{action_zh} Gemini.app（代理：{proxy_desc}）。"),
+                        format!("{action_zh} Gemini.app（代理：{proxy_desc}{bridge_tail_zh}）。"),
                         format!("{action_en} Gemini.app (proxy: {proxy_desc})."),
                     )
                 };
@@ -693,15 +999,27 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
             }
             "host.stop" => {
                 let custom_path = load_gemini_state().custom_app_path;
-                let cnt = tokio::task::spawn_blocking(move || {
-                    crate::process::stop_gemini_app(Some(&custom_path))
+                let (cnt, stopped_bridge) = tokio::task::spawn_blocking(move || {
+                    let c = crate::process::stop_gemini_app(Some(&custom_path))?;
+                    let b = stop_managed_proxy_bridge().unwrap_or(false);
+                    Ok::<(usize, bool), anyhow::Error>((c, b))
                 })
                 .await??;
                 capture_live_gemini_app_session_now(true);
-                let (msg_zh, msg_en) = if cnt > 0 {
+                let (msg_zh, msg_en) = if cnt > 0 && stopped_bridge {
+                    (
+                        "已停止 Gemini.app 及内置辅助进程、归档当前登录会话，并同步关闭托管的 ProxyBridge 透明代理。".to_string(),
+                        "Stopped Gemini.app, archived active session, and stopped managed ProxyBridge tunnel.".to_string(),
+                    )
+                } else if cnt > 0 {
                     (
                         "已停止 Gemini.app 及内置辅助进程，并归档当前登录会话。".to_string(),
                         "Stopped Gemini.app and archived active client session.".to_string(),
+                    )
+                } else if stopped_bridge {
+                    (
+                        "Gemini.app 未运行，已同步关闭托管的 ProxyBridge 透明代理。".to_string(),
+                        "Gemini.app was not running; stopped managed ProxyBridge tunnel.".to_string(),
                     )
                 } else {
                     (
@@ -718,6 +1036,7 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
             }
             "lifecycle.purge_data" => {
                 purge_all_session_vaults(&effective_app_sessions_root());
+                purge_proxy_bridge_artifacts();
                 let acc_path = effective_gemini_accounts_path();
                 if acc_path.is_file() {
                     let _ = std::fs::remove_file(&acc_path);
@@ -986,6 +1305,262 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
                     detect: Some(provider.detect_host_installation()),
                 })?)
+            }
+            "custom.invoke" => {
+                let action_id = params
+                    .get("actionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match action_id {
+                    "open_proxy_bridge_releases" => {
+                        open_proxy_bridge_releases_in_browser()?;
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: format!(
+                                "已在浏览器打开 ProxyBridge 官方下载页（{}）。",
+                                current_platform_download_hint_zh()
+                            ),
+                            message_en: format!(
+                                "Opened ProxyBridge official releases ({PROXY_BRIDGE_RELEASES_URL})."
+                            ),
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "start_proxy_bridge" | "restart_proxy_bridge" => {
+                        let force_restart = action_id == "restart_proxy_bridge";
+                        let state = load_gemini_state();
+                        let active_acc = state
+                            .active_account_id
+                            .as_deref()
+                            .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+                        let eff_proxy = effective_proxy_for_gemini_account(active_acc, &state)?;
+                        let install = discover_gemini_installation(Some(&state.custom_app_path));
+                        let dns_enabled = state.proxy_bridge_dns_enabled;
+                        let target_path = if cfg!(target_os = "macos") {
+                            install.bundle_path
+                        } else {
+                            install.executable_path
+                        };
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            ensure_proxy_bridge_for_gemini(
+                                "enabled",
+                                eff_proxy.as_deref(),
+                                target_path.as_deref(),
+                                dns_enabled,
+                                force_restart,
+                            )
+                        })
+                        .await??;
+                        let (msg_zh, msg_en) = match outcome {
+                            ProxyBridgeStartOutcome::Running {
+                                pid,
+                                reused_existing,
+                                redacted_proxy,
+                            } => {
+                                if reused_existing {
+                                    (
+                                        format!(
+                                            "ProxyBridge 免 TUN 透明代理已在运行（PID {pid} -> {redacted_proxy}）。"
+                                        ),
+                                        format!(
+                                            "ProxyBridge already running (PID {pid} -> {redacted_proxy})."
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        format!(
+                                            "已启动 ProxyBridge 免 TUN 透明代理（PID {pid} -> {redacted_proxy}），仅接管 Gemini 进程流量，现在可直接点击登录 Gemini.app。"
+                                        ),
+                                        format!(
+                                            "Started ProxyBridge no-TUN transparent proxy (PID {pid} -> {redacted_proxy}) for Gemini."
+                                        ),
+                                    )
+                                }
+                            }
+                            ProxyBridgeStartOutcome::AwaitingSystemApproval {
+                                redacted_proxy, ..
+                            } => (
+                                format!(
+                                    "ProxyBridge 已提交系统扩展激活（目标 {redacted_proxy}），请在 macOS「系统设置 → 隐私与安全性」点击一次「允许」，授权后即可自动接管 Gemini.app。"
+                                ),
+                                "ProxyBridge is waiting for one-time approval in System Settings -> Privacy & Security.".to_string(),
+                            ),
+                            ProxyBridgeStartOutcome::SkippedDirect => (
+                                "当前 Gemini 代理模式为直连（direct）或未配置上游代理节点，请先在上方或「代理池与全局设置」选择 http/socks5 代理。".to_string(),
+                                "Current Gemini proxy is direct/unset; select an http/socks5 proxy first.".to_string(),
+                            ),
+                            ProxyBridgeStartOutcome::NotInstalled
+                            | ProxyBridgeStartOutcome::Disabled => (
+                                "未能启动 ProxyBridge，请先安装开源 ProxyBridge 客户端。".to_string(),
+                                "Could not start ProxyBridge; please install it first.".to_string(),
+                            ),
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "stop_proxy_bridge" => {
+                        let stopped =
+                            tokio::task::spawn_blocking(stop_managed_proxy_bridge).await??;
+                        let (msg_zh, msg_en) = if stopped {
+                            (
+                                "已优雅停止 Swivox 托管的 ProxyBridge 透明代理并清理规则。".to_string(),
+                                "Gracefully stopped managed ProxyBridge transparent proxy."
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "当前没有运行中的 Swivox 托管 ProxyBridge 进程。".to_string(),
+                                "No managed ProxyBridge process is currently running.".to_string(),
+                            )
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "toggle_proxy_bridge_auto" => {
+                        let cur = load_gemini_state();
+                        let next_mode = if cur.proxy_bridge_mode.eq_ignore_ascii_case("disabled") {
+                            "auto"
+                        } else {
+                            "disabled"
+                        };
+                        set_gemini_proxy_bridge_mode(next_mode)?;
+                        let (msg_zh, msg_en) = if next_mode == "auto" {
+                            (
+                                "已开启 ProxyBridge 自动联动：启动或切换 Gemini 账号时自动启用免 TUN 按进程透明代理。".to_string(),
+                                "Enabled ProxyBridge auto-link on Gemini launch and account switch.".to_string(),
+                            )
+                        } else {
+                            (
+                                "已关闭 ProxyBridge 自动联动并停止托管隧道（退回纯环境变量 / 系统 TUN 模式）。".to_string(),
+                                "Disabled ProxyBridge auto-link and stopped managed tunnel.".to_string(),
+                            )
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "toggle_proxy_bridge_dns" => {
+                        let cur = load_gemini_state();
+                        let next_dns = !cur.proxy_bridge_dns_enabled;
+                        set_gemini_proxy_bridge_dns_enabled(next_dns)?;
+                        let pb = inspect_proxy_bridge_status();
+                        if pb.managed_running {
+                            let state_after = load_gemini_state();
+                            let active_acc = state_after
+                                .active_account_id
+                                .as_deref()
+                                .and_then(|id| state_after.accounts.iter().find(|a| a.id == id));
+                            if let Ok(eff_proxy) =
+                                effective_proxy_for_gemini_account(active_acc, &state_after)
+                            {
+                                let install =
+                                    discover_gemini_installation(Some(&state_after.custom_app_path));
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    ensure_proxy_bridge_for_gemini(
+                                        "enabled",
+                                        eff_proxy.as_deref(),
+                                        install.bundle_path.as_deref(),
+                                        next_dns,
+                                        true,
+                                    )
+                                })
+                                .await;
+                            }
+                        }
+                        let (msg_zh, msg_en) = if next_dns {
+                            (
+                                "已开启 macOS DNS 代理与域名透传（防 DNS 污染，推荐开启）。"
+                                    .to_string(),
+                                "Enabled macOS DNS proxy & domain forwarding.".to_string(),
+                            )
+                        } else {
+                            (
+                                "已关闭 macOS DNS 代理透传（仅按 IP 转发流量）。".to_string(),
+                                "Disabled macOS DNS proxy forwarding.".to_string(),
+                            )
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "quit_proxy_bridge_gui" => {
+                        let closed = tokio::task::spawn_blocking(quit_proxy_bridge_gui).await??;
+                        let (msg_zh, msg_en) = if closed {
+                            (
+                                "已退出 ProxyBridge GUI 窗口，现在可由 Swivox 接管免 TUN 透明代理。"
+                                    .to_string(),
+                                "Quit ProxyBridge GUI; Swivox can now manage the extension."
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "未检测到运行中的 ProxyBridge GUI 窗口（或需手动在菜单栏退出）。"
+                                    .to_string(),
+                                "ProxyBridge GUI is not running or requires manual quit."
+                                    .to_string(),
+                            )
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "probe_oauth_connectivity" => {
+                        let state = load_gemini_state();
+                        let active_acc = state
+                            .active_account_id
+                            .as_deref()
+                            .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+                        let eff_proxy = effective_proxy_for_gemini_account(active_acc, &state)?;
+                        let probe = probe_gemini_oauth_connectivity(eff_proxy.as_deref()).await;
+                        let pb = inspect_proxy_bridge_status();
+                        let advice_zh = if probe.direct_ok {
+                            "当前网络（或 TUN）可直连 Google OAuth，官方 Gemini.app 可直接完成登录。"
+                        } else if pb.managed_running {
+                            "直连受阻，但 ProxyBridge 免 TUN 透明代理运行中，Gemini.app 的 OAuth 请求将自动改走上游代理。"
+                        } else if pb.installed {
+                            "直连受阻（Gemini.app 的 CURLOPT_NOPROXY=* 会超时），请点击「启动免 TUN 透明代理」后登录。"
+                        } else {
+                            "直连受阻（Gemini.app 的 CURLOPT_NOPROXY=* 会超时），建议安装开源 ProxyBridge 免 TUN 代理，或在代理软件开启 TUN。"
+                        };
+                        let proxy_part = probe
+                            .proxy_detail
+                            .as_deref()
+                            .map(|d| format!("；{d}"))
+                            .unwrap_or_default();
+                        let msg_zh = format!(
+                            "OAuth 连通性检测：{}{proxy_part}。{advice_zh}",
+                            probe.direct_detail
+                        );
+                        let msg_en = format!(
+                            "OAuth connectivity: direct={} ({})",
+                            probe.direct_ok, probe.direct_detail
+                        );
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    other => bail!("未知的 Gemini 自定义动作: {other}"),
+                }
             }
             "mcp.snapshot" => {
                 let custom = load_gemini_state().custom_app_path;

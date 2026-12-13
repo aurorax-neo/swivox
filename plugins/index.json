@@ -98,40 +98,42 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
-      "releaseTag": "plugin-gemini-v0.3.3",
-      "changelogZh": "新增 Gemini.app 原生加密会话保险库（app-sessions）支持客户端登录态自动捕获与多账号免登录热切，启动注入 --full 前台窗口展开并联动停止 GeminiAppLauncher 残留辅助进程。",
-      "changelogEn": "Added native Gemini.app encrypted session vault (app-sessions) for automatic session capture and login-free multi-account hot switching, foreground --full window activation, and clean GeminiAppLauncher teardown.",
-      "summaryZh": "Google /Applications/Gemini.app 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、~/.gemini 凭据同步、免 TUN 代理启动、内置 MCP Server 与 Skills 管理。",
-      "summaryEn": "Google /Applications/Gemini.app & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota monitoring, ~/.gemini credential sync, proxy-free launch, bundled MCP servers & Skills.",
+      "releaseTag": "plugin-gemini-v0.3.4",
+      "changelogZh": "新增全平台 ProxyBridge 免 TUN 按进程透明代理联动引擎（macOS NETransparentProxyProvider / Windows WinDivert / Linux eBPF），解决官方 Gemini.app 内置 ArgoLib 硬编码 CURLOPT_NOPROXY=* 导致的未开 TUN 登录超时问题，并新增 OAuth 连通性一键检测与控制卡片。",
+      "changelogEn": "Added cross-platform ProxyBridge no-TUN per-process transparent proxy engine (macOS NETransparentProxyProvider / Windows WinDivert / Linux eBPF) to solve official Gemini.app ArgoLib CURLOPT_NOPROXY=* login timeouts without global TUN, plus OAuth connectivity probe and control card.",
+      "summaryZh": "Google Gemini 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、全平台 ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
+      "summaryEn": "Google Gemini desktop client & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota, encrypted session hot-switching, cross-platform ProxyBridge no-TUN transparent proxy, MCP & Skills.",
       "capabilitiesZh": [
         "Gemini 原生 OAuth PKCE 多账号",
         "Gemini 独立 5h / 7d 额度监控",
-        "~/.gemini 凭据同步与隔离重启",
-        "Gemini.app 免 TUN 代理启动",
+        "客户端加密会话热切与 ~/.gemini 同步",
+        "全平台 ProxyBridge 免 TUN 按进程代理",
         "5 个内置官方 MCP 一键挂载",
         "~/.gemini/config/skills 管理"
       ],
       "capabilitiesEn": [
         "Native Gemini OAuth PKCE Accounts",
         "Independent 5h / 7d Gemini Quota",
-        "~/.gemini Sync & Isolated Restart",
-        "Proxy-Free Isolated Launch",
+        "Encrypted Session Hot-Switch & ~/.gemini Sync",
+        "Cross-Platform ProxyBridge No-TUN Proxy",
         "5 Bundled Official MCP Servers",
         "~/.gemini/config/skills Manager"
       ],
       "supportedPlatforms": [
-        "macOS"
+        "macOS",
+        "Windows",
+        "Linux"
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.3/swivox-plugin-gemini-v0.3.3-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.4/swivox-plugin-gemini-v0.3.4-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.3/swivox-plugin-gemini-v0.3.3-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.4/swivox-plugin-gemini-v0.3.4-macos-x64.zip"
         }
       }
     }

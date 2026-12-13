@@ -25,6 +25,10 @@ use crate::process::{
     GeminiLaunchOutcome, discover_gemini_installation, launch_gemini_app,
     resolve_gemini_launch_proxy, stop_gemini_app, validate_proxy_url,
 };
+use crate::proxy_bridge::{
+    ProxyBridgeStartOutcome, ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status,
+    stop_managed_proxy_bridge,
+};
 use crate::quota::{
     GeminiQuotaSnapshot, deserialize_optional_gemini_quota, fetch_native_gemini_quota,
 };
@@ -166,6 +170,14 @@ impl GeminiAccount {
     }
 }
 
+fn default_proxy_bridge_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiPluginState {
@@ -182,6 +194,12 @@ pub struct GeminiPluginState {
     pub launch_proxy_mode: String,
     #[serde(default)]
     pub launch_proxy_url: String,
+    /// 免 TUN 按进程透明代理（`ProxyBridge`）联动模式：`"auto"`（检测到已安装则自动启停）| `"enabled"`（强制要求）| `"disabled"`（关闭）
+    #[serde(default = "default_proxy_bridge_mode")]
+    pub proxy_bridge_mode: String,
+    /// macOS `ProxyBridge` 是否启用 DNS 代理配合 `sendDomain` 防 DNS 污染（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub proxy_bridge_dns_enabled: bool,
 }
 
 impl Default for GeminiPluginState {
@@ -193,6 +211,8 @@ impl Default for GeminiPluginState {
             custom_app_path: String::new(),
             launch_proxy_mode: default_proxy_mode(),
             launch_proxy_url: String::new(),
+            proxy_bridge_mode: default_proxy_bridge_mode(),
+            proxy_bridge_dns_enabled: true,
         }
     }
 }
@@ -859,6 +879,49 @@ pub fn update_gemini_launch_settings(
     state.launch_proxy_mode = mode;
     state.launch_proxy_url = clean_url;
     save_state_unlocked(&state)?;
+
+    // 若 Swivox 当前已托管运行 ProxyBridge，则随代理配置变更即时同步（直连则停止，换节点则重载）
+    let pb = inspect_proxy_bridge_status();
+    if pb.managed_running {
+        let active_acc = state
+            .active_account_id
+            .as_deref()
+            .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+        if let Ok(eff_proxy) = effective_proxy_for_gemini_account(active_acc, &state) {
+            let install = discover_gemini_installation(Some(&state.custom_app_path));
+            let _ = ensure_proxy_bridge_for_gemini(
+                &state.proxy_bridge_mode,
+                eff_proxy.as_deref(),
+                install.bundle_path.as_deref(),
+                state.proxy_bridge_dns_enabled,
+                false,
+            );
+        }
+    }
+    Ok(state)
+}
+
+pub fn set_gemini_proxy_bridge_mode(mode: &str) -> anyhow::Result<GeminiPluginState> {
+    let clean = match mode.trim().to_ascii_lowercase().as_str() {
+        "enabled" => "enabled".to_string(),
+        "disabled" => "disabled".to_string(),
+        _ => "auto".to_string(),
+    };
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    state.proxy_bridge_mode = clean.clone();
+    save_state_unlocked(&state)?;
+    if clean == "disabled" {
+        let _ = stop_managed_proxy_bridge();
+    }
+    Ok(state)
+}
+
+pub fn set_gemini_proxy_bridge_dns_enabled(enabled: bool) -> anyhow::Result<GeminiPluginState> {
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    state.proxy_bridge_dns_enabled = enabled;
+    save_state_unlocked(&state)?;
     Ok(state)
 }
 
@@ -930,7 +993,7 @@ pub async fn launch_active_gemini_client(
 
     let app_is_stopped = !install.running || should_stop_first;
     let mut account_injected = false;
-    let (proxy, custom_path) = {
+    let (proxy, custom_path, bridge_mode, bridge_dns_enabled) = {
         let _guard = state_lock().lock().ok();
         let mut state_mut = load_state_unlocked();
         if let Some(ref acc) = active_acc {
@@ -951,7 +1014,51 @@ pub async fn launch_active_gemini_client(
             }
         }
         let px = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_mut)?;
-        (px, state_mut.custom_app_path.clone())
+        (
+            px,
+            state_mut.custom_app_path.clone(),
+            state_mut.proxy_bridge_mode.clone(),
+            state_mut.proxy_bridge_dns_enabled,
+        )
+    };
+
+    let bundle_for_bridge = install.bundle_path.clone();
+    let proxy_for_bridge = proxy.clone();
+    let bridge_mode_for_task = bridge_mode.clone();
+    let bridge_res = tokio::task::spawn_blocking(move || {
+        ensure_proxy_bridge_for_gemini(
+            &bridge_mode_for_task,
+            proxy_for_bridge.as_deref(),
+            bundle_for_bridge.as_deref(),
+            bridge_dns_enabled,
+            false,
+        )
+    })
+    .await
+    .context("执行 ProxyBridge 透明代理准备任务失败")?;
+
+    let (proxy_bridge_active, proxy_bridge_note) = match bridge_res {
+        Ok(ProxyBridgeStartOutcome::Running {
+            redacted_proxy, ..
+        }) => (
+            true,
+            Some(format!("ProxyBridge 免 TUN 透明代理已接管（{redacted_proxy}）")),
+        ),
+        Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval {
+            redacted_proxy, ..
+        }) => (
+            true,
+            Some(format!(
+                "ProxyBridge 已拉起（{redacted_proxy}），请在「系统设置 → 隐私与安全性」点击一次允许系统扩展"
+            )),
+        ),
+        Ok(_) => (false, None),
+        Err(err) => {
+            if bridge_mode.eq_ignore_ascii_case("enabled") {
+                return Err(err);
+            }
+            (false, Some(format!("ProxyBridge 未接管（{err}）")))
+        }
     };
 
     let mut outcome = tokio::task::spawn_blocking(move || {
@@ -962,6 +1069,8 @@ pub async fn launch_active_gemini_client(
 
     outcome.restarted = outcome.restarted || should_stop_first;
     outcome.account_injected = account_injected;
+    outcome.proxy_bridge_active = proxy_bridge_active;
+    outcome.proxy_bridge_note = proxy_bridge_note;
 
     if !account_injected
         && let Some(ref acc) = active_acc
@@ -1034,7 +1143,42 @@ pub async fn switch_gemini_account(
 
     let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_after)?;
     let mut restarted_app = false;
+    let mut bridge_suffix = String::new();
     if restart_app && install.found {
+        let bridge_mode = state_after.proxy_bridge_mode.clone();
+        let bridge_dns = state_after.proxy_bridge_dns_enabled;
+        let bundle_for_bridge = install.bundle_path.clone();
+        let proxy_for_bridge = proxy.clone();
+        let bridge_res = tokio::task::spawn_blocking(move || {
+            ensure_proxy_bridge_for_gemini(
+                &bridge_mode,
+                proxy_for_bridge.as_deref(),
+                bundle_for_bridge.as_deref(),
+                bridge_dns,
+                false,
+            )
+        })
+        .await
+        .context("切号时同步 ProxyBridge 透明代理失败")?;
+        match bridge_res {
+            Ok(ProxyBridgeStartOutcome::Running {
+                redacted_proxy, ..
+            }) => {
+                bridge_suffix = format!("（ProxyBridge 免 TUN 已定向至 {redacted_proxy}）");
+            }
+            Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval { .. }) => {
+                bridge_suffix =
+                    "（ProxyBridge 等待在「系统设置 → 隐私与安全性」点击一次允许扩展）".to_string();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if state_after.proxy_bridge_mode.eq_ignore_ascii_case("enabled") {
+                    return Err(err);
+                }
+                bridge_suffix = format!("（ProxyBridge 未接管：{err}）");
+            }
+        }
+
         let custom_path = state_after.custom_app_path.clone();
         let proxy_clone = proxy.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -1051,13 +1195,13 @@ pub async fn switch_gemini_account(
     let main_window_sso_note = if restarted_app {
         if app_session_restored {
             format!(
-                "已恢复「{}」的 Gemini.app 原生客户端登录态与 ~/.gemini/，并按免 TUN 隔离代理重启生效。",
-                acc.email
+                "已恢复「{}」的 Gemini.app 原生客户端登录态与 ~/.gemini/，并按隔离代理重启生效{}。",
+                acc.email, bridge_suffix
             )
         } else {
             format!(
-                "已同步 ~/.gemini/ 并按隔离代理启动 Gemini.app：请在弹出的「登录 Gemini」窗口点击一次「登录」完成「{}」首次会话加密绑定（绑定后支持免登录热切）。",
-                acc.email
+                "已同步 ~/.gemini/ 并启动 Gemini.app{}：请在弹出的「登录 Gemini」窗口点击一次「登录」完成「{}」首次会话加密绑定（绑定后支持免登录热切）。",
+                bridge_suffix, acc.email
             )
         }
     } else {

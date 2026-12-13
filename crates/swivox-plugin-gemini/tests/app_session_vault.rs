@@ -67,6 +67,7 @@ async fn session_vault_captures_first_signin_and_hot_swaps_multi_account_encrypt
         custom_app_path: fake_custom_app.display().to_string(),
         launch_proxy_mode: "direct".to_string(),
         launch_proxy_url: String::new(),
+        ..Default::default()
     })
     .expect("save initial state");
 

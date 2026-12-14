@@ -19,18 +19,23 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::accounts::{GeminiPluginState, effective_gemini_accounts_path};
+use crate::accounts::{GeminiAccount, GeminiPluginState, effective_gemini_accounts_path};
 
 thread_local! {
     static TEST_APP_SUPPORT_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_HTTP_STORAGES_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// 单元测试覆盖本机 `Gemini.app` 当前已登录的 GAIA ID：`Some(Some(id))` 表示已登录某 GAIA，
+    /// `Some(None)` 表示尚未写入 GAIA，`None` 表示未启用 GAIA 测试覆写。
+    static TEST_LIVE_GAIA_ID: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[doc(hidden)]
@@ -41,6 +46,95 @@ pub fn set_gemini_app_support_dir_for_tests(path: Option<PathBuf>) -> Option<Pat
 #[doc(hidden)]
 pub fn set_gemini_http_storages_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_HTTP_STORAGES_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_live_gemini_gaia_id_for_tests(
+    gaia_id: Option<Option<String>>,
+) -> Option<Option<String>> {
+    TEST_LIVE_GAIA_ID.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), gaia_id))
+}
+
+fn is_in_test_sandbox() -> bool {
+    TEST_APP_SUPPORT_DIR.with(|slot| slot.borrow().is_some())
+}
+
+/// 从 Google OAuth `id_token`（JWT）的 payload 中提取权威 Google 账号唯一标识 `sub`（GAIA ID）。
+pub fn extract_jwt_sub(id_token: Option<&str>) -> Option<String> {
+    let raw = id_token?.trim();
+    let payload_b64 = raw.split('.').nth(1)?.trim().trim_end_matches('=');
+    if payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let sub = val.get("sub")?.as_str()?.trim();
+    (!sub.is_empty()).then(|| sub.to_string())
+}
+
+/// 读取本机 `Gemini.app` 当前实际已登录账号的 GAIA ID（macOS 通过 `com.google.GeminiMacOS` 的
+/// `spotlightIndexing.lastIndexedGaiaID` 权威获取，零钥匙串弹窗）。
+pub fn read_live_gemini_app_gaia_id() -> Option<String> {
+    if let Some(override_val) = TEST_LIVE_GAIA_ID.with(|slot| slot.borrow().clone()) {
+        return override_val.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    }
+    if is_in_test_sandbox() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("defaults")
+            .args([
+                "read",
+                "com.google.GeminiMacOS",
+                "spotlightIndexing.lastIndexedGaiaID",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// 清空本机 `Gemini.app` 持久化在 UserDefaults 中的 `spotlightIndexing.lastIndexedGaiaID`，
+/// 防止切换账号或重置登录态后残留旧账号 GAIA ID 导致新登录被误归属。
+pub fn clear_live_gemini_app_gaia_id() {
+    let updated_test = TEST_LIVE_GAIA_ID.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_some() {
+            *borrow = Some(None);
+            true
+        } else {
+            false
+        }
+    });
+    if updated_test || is_in_test_sandbox() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("defaults")
+            .args([
+                "delete",
+                "com.google.GeminiMacOS",
+                "spotlightIndexing.lastIndexedGaiaID",
+            ])
+            .output();
+    }
 }
 
 /// 返回本机 `Gemini.app` 的 `Application Support` 目录（`~/Library/Application Support/com.google.GeminiMacOS`）。
@@ -101,6 +195,61 @@ struct SessionVaultMeta {
     pub auth_aliases: Vec<String>,
     #[serde(default)]
     pub auth_hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaia_id: Option<String>,
+}
+
+fn read_vault_meta(vault_dir: &Path) -> Option<SessionVaultMeta> {
+    let bytes = std::fs::read(vault_dir.join("meta.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn account_gaia_sub(acc: &GeminiAccount) -> Option<String> {
+    extract_jwt_sub(acc.token.id_token.as_deref())
+}
+
+fn account_compatible_with_gaia(acc: &GeminiAccount, gaia: Option<&str>) -> bool {
+    let Some(live_gaia) = gaia else {
+        return true;
+    };
+    match account_gaia_sub(acc) {
+        Some(sub) => sub == live_gaia,
+        None => true,
+    }
+}
+
+/// 校验指定保险库元数据中的 `gaia_id` 与目标账号的 `id_token.sub` 是否一致：
+/// 若目标账号具备 Google OAuth `id_token.sub`，则保险库必须携带匹配的 `gaiaId`（缺失 `gaiaId` 的旧版未校验快照视为不可信），
+/// 杜绝历史误归属快照在客户端未登录状态下潜伏并在切号时恢复错号。
+fn vault_matches_account_identity(vault_dir: &Path, acc: &GeminiAccount) -> bool {
+    let Some(expected_sub) = account_gaia_sub(acc) else {
+        return true;
+    };
+    let Some(meta) = read_vault_meta(vault_dir) else {
+        return false;
+    };
+    match meta.gaia_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(vault_gaia) => vault_gaia == expected_sub,
+        None => false,
+    }
+}
+
+/// 返回本机 `Data/<alias>/auth` 最新一次修改距今的秒数（用于判断是否为刚落盘、尚在等待 Spotlight 写 GAIA ID 的新登录）。
+fn newest_live_auth_age_secs(app_sup: &Path) -> Option<u64> {
+    let now = SystemTime::now();
+    let data_dir = app_sup.join("Data");
+    let mut min_age: Option<u64> = None;
+    for alias in list_authenticated_user_data_aliases(&data_dir) {
+        let Ok(meta) = std::fs::metadata(data_dir.join(alias).join("auth")) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = now.duration_since(modified).unwrap_or_default().as_secs();
+        min_age = Some(min_age.map_or(age, |cur| cur.min(age)));
+    }
+    min_age
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,15 +394,21 @@ pub fn live_app_has_authenticated_session() -> bool {
     has_authenticated_session_in_root(&app_sup, "Data")
 }
 
-/// 判断指定 Swivox Gemini 账号是否已在本地保险库（或当前挂载目录）中绑定了 `Gemini.app` 原生加密会话。
+/// 判断指定 Swivox Gemini 账号是否已在本地保险库（或当前挂载目录）中绑定了匹配自身身份的 `Gemini.app` 原生加密会话。
 pub fn account_has_bound_app_session(account_id: &str, state: Option<&GeminiPluginState>) -> bool {
+    let acc_opt = state.and_then(|st| st.accounts.iter().find(|a| a.id == account_id));
     let vault_dir = account_vault_dir(account_id);
     if has_authenticated_session_in_root(&vault_dir, "data") {
+        if let Some(acc) = acc_opt
+            && !vault_matches_account_identity(&vault_dir, acc)
+        {
+            return false;
+        }
         return true;
     }
     if let Some(st) = state
         && st.mounted_app_account_id.as_deref() == Some(account_id)
-        && live_app_has_authenticated_session()
+        && live_session_owner_account_id(st).as_deref() == Some(account_id)
     {
         return true;
     }
@@ -362,6 +517,7 @@ fn copy_user_data_aliases(src_data_dir: &Path, dst_data_dir: &Path) -> anyhow::R
 fn snapshot_live_into_vault_dir(
     vault_dir: &Path,
     account_id: &str,
+    gaia_id: Option<String>,
     include_http_storages: bool,
 ) -> anyhow::Result<()> {
     let Some(app_sup) = effective_gemini_app_support_dir() else {
@@ -406,11 +562,13 @@ fn snapshot_live_into_vault_dir(
     let hashes: Vec<String> = collect_auth_hashes_in_root(vault_dir, "data")
         .into_iter()
         .collect();
+    let existing_gaia = read_vault_meta(vault_dir).and_then(|m| m.gaia_id);
     let meta = SessionVaultMeta {
         account_id: account_id.to_string(),
         captured_at: Utc::now().timestamp(),
         auth_aliases: aliases,
         auth_hashes: hashes,
+        gaia_id: gaia_id.or(existing_gaia),
     };
     if let Ok(json_bytes) = serde_json::to_vec_pretty(&meta) {
         let _ = swivox_core::settings::atomic_write(&vault_dir.join("meta.json"), &json_bytes);
@@ -418,22 +576,49 @@ fn snapshot_live_into_vault_dir(
     Ok(())
 }
 
-/// 根据现有保险库中的认证密文 SHA-256 指纹、传统唯一别名、`mounted_app_account_id` 与当前激活账号，
-/// 推断本机 `Gemini.app` 当前已登录会话归属的 Swivox 账号 ID。
-fn resolve_live_session_owner_id(state: &GeminiPluginState, app_sup: &Path) -> Option<String> {
+/// 根据本机 `Gemini.app` 实时 GAIA ID（最高优先级）、已有保险库认证密文 SHA-256 指纹、
+/// 传统唯一别名、`mounted_app_account_id` 与当前激活账号，推断当前已登录会话的真实归属 Swivox 账号 ID。
+fn resolve_live_session_owner_id_inner(
+    state: &GeminiPluginState,
+    app_sup: &Path,
+    allow_fresh_gaia_grace_defer: bool,
+) -> Option<String> {
     let live_hashes = collect_auth_hashes_in_root(app_sup, "Data");
     let live_legacy_aliases = extract_argo_auth_aliases(&app_sup.join("config"));
     if live_hashes.is_empty() && live_legacy_aliases.is_empty() {
         return None;
     }
 
-    // 1. 优先精确匹配已有保险库中具有相同认证密文 SHA-256 指纹的账号（即便多号同名为 Data/user1/auth 也能精准区分）
+    let live_gaia = read_live_gemini_app_gaia_id();
+
+    // 0. 最高优先级：权威 GAIA ID 精确匹配（直接比对 Gemini.app 实时 GAIA ID 与 Swivox 账号 id_token.sub）
+    if let Some(ref gaia) = live_gaia {
+        if let Some(matched) = state
+            .accounts
+            .iter()
+            .find(|acc| account_gaia_sub(acc).as_deref() == Some(gaia.as_str()))
+        {
+            return Some(matched.id.clone());
+        }
+        // 若所有 Swivox 账号都已有明确 GAIA ID 且均不等于当前客户端 GAIA ID，说明客户端登录的是外部 Google 账号，绝不可误归属给已挂载账号
+        let any_missing_sub = state.accounts.iter().any(|acc| account_gaia_sub(acc).is_none());
+        if !any_missing_sub {
+            return None;
+        }
+    }
+
+    // 1. 精确匹配已有合法保险库中具有相同认证密文 SHA-256 指纹的账号（即便多号同名为 Data/user1/auth 也能精准区分）
     if !live_hashes.is_empty() {
         let mut hash_matches: Vec<String> = state
             .accounts
             .iter()
+            .filter(|acc| account_compatible_with_gaia(acc, live_gaia.as_deref()))
             .filter(|acc| {
-                let vh = collect_auth_hashes_in_root(&account_vault_dir(&acc.id), "data");
+                let vdir = account_vault_dir(&acc.id);
+                if !vault_matches_account_identity(&vdir, acc) {
+                    return false;
+                }
+                let vh = collect_auth_hashes_in_root(&vdir, "data");
                 !vh.is_empty() && !vh.is_disjoint(&live_hashes)
             })
             .map(|acc| acc.id.clone())
@@ -453,6 +638,7 @@ fn resolve_live_session_owner_id(state: &GeminiPluginState, app_sup: &Path) -> O
         let mut alias_matches: Vec<String> = state
             .accounts
             .iter()
+            .filter(|acc| account_compatible_with_gaia(acc, live_gaia.as_deref()))
             .filter(|acc| {
                 let va = extract_argo_auth_aliases(&account_vault_dir(&acc.id).join("config"));
                 !va.is_empty() && !va.is_disjoint(&live_legacy_aliases)
@@ -469,17 +655,31 @@ fn resolve_live_session_owner_id(state: &GeminiPluginState, app_sup: &Path) -> O
         }
     }
 
-    // 3. 若 mounted_app_account_id 指向有效账号，归属给当前挂载账号（涵盖首次登录捕获与运行期 token 续期后密文变化）
+    // 3. macOS 实机新登录宽限：刚落盘 < 12 秒的新密文暂等 SpotlightIndexingService 写出 lastIndexedGaiaID（通常 2~3 秒），
+    //    避免用户在浏览器选错 Google 账号时被提前错误归档到目标账号保险库。
+    if allow_fresh_gaia_grace_defer
+        && cfg!(target_os = "macos")
+        && !is_in_test_sandbox()
+        && live_gaia.is_none()
+        && state.accounts.iter().any(|acc| account_gaia_sub(acc).is_some())
+        && newest_live_auth_age_secs(app_sup).is_some_and(|age| age < 12)
+    {
+        return None;
+    }
+
+    // 4. 若 mounted_app_account_id 指向有效且与 live_gaia 不冲突的账号，归属给当前挂载账号
     if let Some(ref mounted) = state.mounted_app_account_id
-        && state.accounts.iter().any(|a| &a.id == mounted)
+        && let Some(acc) = state.accounts.iter().find(|a| &a.id == mounted)
+        && account_compatible_with_gaia(acc, live_gaia.as_deref())
     {
         return Some(mounted.clone());
     }
 
-    // 4. 首次接管本机已有 Gemini.app 登录态：若从未挂载过且当前激活账号尚无保险库，则自动领养至当前激活账号
+    // 5. 首次接管本机已有 Gemini.app 登录态：若从未挂载过且当前激活账号尚无保险库且与 live_gaia 不冲突，则领养至当前激活账号
     if state.mounted_app_account_id.is_none()
         && let Some(ref active) = state.active_account_id
-        && state.accounts.iter().any(|a| &a.id == active)
+        && let Some(acc) = state.accounts.iter().find(|a| &a.id == active)
+        && account_compatible_with_gaia(acc, live_gaia.as_deref())
         && !has_authenticated_session_in_root(&account_vault_dir(active), "data")
     {
         return Some(active.clone());
@@ -488,36 +688,141 @@ fn resolve_live_session_owner_id(state: &GeminiPluginState, app_sup: &Path) -> O
     None
 }
 
-/// 非破坏性地将本机已登录的 `Gemini.app` 原生会话同步备份至对应账号的保险库。
+/// 只读推断本机当前已登录的 `Gemini.app` 真实归属的 Swivox 账号 ID（供界面状态卡片与诊断提示展示）。
+pub fn live_session_owner_account_id(state: &GeminiPluginState) -> Option<String> {
+    let app_sup = effective_gemini_app_support_dir()?;
+    if !has_authenticated_session_in_root(&app_sup, "Data") {
+        return None;
+    }
+    resolve_live_session_owner_id_inner(state, &app_sup, true)
+}
+
+/// 清理保险库中与账号自身 `id_token.sub` 冲突的误归属快照；若同时提供了已确认归属的 `confirmed_owner`，
+/// 一并清理其他账号下误存了相同 `gaia_id` 或相同加密 `auth` SHA-256 指纹的重复副本（自动自愈历史错绑）。
+fn reconcile_misattributed_vaults(
+    state: &GeminiPluginState,
+    confirmed_owner_id: Option<&str>,
+    confirmed_gaia: Option<&str>,
+    confirmed_hashes: &BTreeSet<String>,
+) {
+    for acc in &state.accounts {
+        let vdir = account_vault_dir(&acc.id);
+        if !vdir.is_dir() {
+            continue;
+        }
+        // 1. 任何保险库的 meta.gaia_id 若与所属账号自身 id_token.sub 冲突，立即清理
+        if !vault_matches_account_identity(&vdir, acc) {
+            remove_vault_dir_contents(&vdir);
+            continue;
+        }
+        // 2. 若已确定当前 live 会话归属 confirmed_owner_id，清理其他账号下持有同一 GAIA 或同一密文指纹的误归属保险库
+        if let Some(owner_id) = confirmed_owner_id
+            && acc.id != owner_id
+        {
+            let other_meta_gaia = read_vault_meta(&vdir).and_then(|m| m.gaia_id);
+            let same_gaia = confirmed_gaia.is_some() && other_meta_gaia.as_deref() == confirmed_gaia;
+            let other_hashes = collect_auth_hashes_in_root(&vdir, "data");
+            let same_hash = !confirmed_hashes.is_empty() && !other_hashes.is_disjoint(confirmed_hashes);
+            if same_gaia || same_hash {
+                remove_vault_dir_contents(&vdir);
+            }
+        }
+    }
+}
+
+fn sync_live_session_to_vault_inner(
+    state: &mut GeminiPluginState,
+    include_http_storages: bool,
+    allow_fresh_gaia_grace_defer: bool,
+) -> bool {
+    let Some(app_sup) = effective_gemini_app_support_dir() else {
+        reconcile_misattributed_vaults(state, None, None, &BTreeSet::new());
+        return false;
+    };
+    if !has_authenticated_session_in_root(&app_sup, "Data") {
+        reconcile_misattributed_vaults(state, None, None, &BTreeSet::new());
+        return false;
+    }
+
+    let live_gaia = read_live_gemini_app_gaia_id();
+    let live_hashes = collect_auth_hashes_in_root(&app_sup, "Data");
+
+    if let Some(owner_id) =
+        resolve_live_session_owner_id_inner(state, &app_sup, allow_fresh_gaia_grace_defer)
+    {
+        let owner_sub = state
+            .accounts
+            .iter()
+            .find(|a| a.id == owner_id)
+            .and_then(account_gaia_sub);
+        let effective_gaia = live_gaia.clone().or(owner_sub);
+        let vault_dir = account_vault_dir(&owner_id);
+        let _ = snapshot_live_into_vault_dir(
+            &vault_dir,
+            &owner_id,
+            effective_gaia.clone(),
+            include_http_storages,
+        );
+        reconcile_misattributed_vaults(
+            state,
+            Some(&owner_id),
+            effective_gaia.as_deref(),
+            &live_hashes,
+        );
+        if state.mounted_app_account_id.as_deref() != Some(owner_id.as_str()) {
+            state.mounted_app_account_id = Some(owner_id);
+            return true;
+        }
+        return false;
+    }
+
+    reconcile_misattributed_vaults(state, None, None, &BTreeSet::new());
+
+    // 若明确读取到了与所有 Swivox 账号均不匹配的外部 GAIA ID，备份到 _unassigned 并解除错误的 mounted_app_account_id
+    if live_gaia.is_some() {
+        let unassigned_dir = effective_app_sessions_root().join("_unassigned");
+        let _ = snapshot_live_into_vault_dir(
+            &unassigned_dir,
+            "_unassigned",
+            live_gaia.clone(),
+            include_http_storages,
+        );
+        if let Some(ref mounted) = state.mounted_app_account_id {
+            let still_compatible = state
+                .accounts
+                .iter()
+                .find(|a| &a.id == mounted)
+                .is_some_and(|a| account_compatible_with_gaia(a, live_gaia.as_deref()));
+            if !still_compatible {
+                state.mounted_app_account_id = None;
+                return true;
+            }
+        }
+    } else if !allow_fresh_gaia_grace_defer {
+        // 客户端已停止且确实无法归属：兜底保护备份到 _unassigned，绝不丢弃任何已登录会话
+        let unassigned_dir = effective_app_sessions_root().join("_unassigned");
+        let _ = snapshot_live_into_vault_dir(
+            &unassigned_dir,
+            "_unassigned",
+            None,
+            include_http_storages,
+        );
+    }
+    false
+}
+
+/// 非破坏性地将本机已登录的 `Gemini.app` 原生会话同步备份至对应账号的保险库，并自动自愈历史误归属快照。
 /// 返回 `true` 表示 `state.mounted_app_account_id` 发生了更新（调用方应持久化 `state`）。
 pub fn sync_live_session_to_vault_non_destructive(
     state: &mut GeminiPluginState,
     include_http_storages: bool,
 ) -> bool {
-    let Some(app_sup) = effective_gemini_app_support_dir() else {
-        return false;
-    };
-    if !has_authenticated_session_in_root(&app_sup, "Data") {
-        return false;
-    }
-
-    if let Some(owner_id) = resolve_live_session_owner_id(state, &app_sup) {
-        let vault_dir = account_vault_dir(&owner_id);
-        let _ = snapshot_live_into_vault_dir(&vault_dir, &owner_id, include_http_storages);
-        if state.mounted_app_account_id.as_deref() != Some(owner_id.as_str()) {
-            state.mounted_app_account_id = Some(owner_id);
-            return true;
-        }
-    } else {
-        // 兜底保护：绝不丢弃任何无法归属的已登录会话，备份到 _unassigned 供安全留存
-        let unassigned_dir = effective_app_sessions_root().join("_unassigned");
-        let _ = snapshot_live_into_vault_dir(&unassigned_dir, "_unassigned", include_http_storages);
-    }
-    false
+    sync_live_session_to_vault_inner(state, include_http_storages, true)
 }
 
 /// 清空本机 `Gemini.app` 实时登录目录（根级 `account_config`、`Data/<user_alias>/` 认证用户目录、
-/// 传统 `config/` 认证文件与 `HTTPStorages/` Cookie），不触碰全局应用设置，也不归档到保险库。
+/// 传统 `config/` 认证文件、`HTTPStorages/` Cookie 与 `spotlightIndexing.lastIndexedGaiaID`），
+/// 不触碰全局应用设置，也不归档到保险库。
 pub fn clear_live_gemini_app_session_files() {
     if let Some(app_sup) = effective_gemini_app_support_dir() {
         let root_cfg = app_sup.join("account_config");
@@ -533,18 +838,19 @@ pub fn clear_live_gemini_app_session_files() {
     if let Some(live_http) = effective_gemini_http_storages_dir() {
         clear_filtered_files(&live_http, is_http_storage_session_filename);
     }
+    clear_live_gemini_app_gaia_id();
 }
 
 /// 在 `Gemini.app` **已停止**的前提下，为目标账号挂载（或准备首次登录）原生客户端会话目录：
-/// 1. 先将当前磁盘上已有的任何已登录会话无损归档至原所属账号保险库；
-/// 2. 若目标账号已有绑定的加密会话快照，则原子恢复 `account_config` + `Data/<alias>/*`（及兼容 `config/`）与 `HTTPStorages/`；
-/// 3. 若目标账号尚未绑定客户端会话，则清空旧账号残留文件并记录 `mounted_app_account_id`，
-///    以便 `Gemini.app` 启动后直接展示干净的首次登录页并在登录完成瞬间由后台观察器自动绑定。
+/// 1. 先将当前磁盘上已有的任何已登录会话按 GAIA ID 核验后无损归档至真实所属账号保险库，并自愈错绑副本；
+/// 2. 若目标账号已有身份校验通过的加密会话快照，则清空旧残留与旧 GAIA 缓存后原子恢复目标快照；
+/// 3. 若目标账号尚未绑定客户端会话，则清空旧账号残留文件与旧 GAIA 缓存并记录 `mounted_app_account_id`，
+///    以便 `Gemini.app` 启动后直接展示干净的首次登录页并在登录完成且 GAIA 落盘后由后台观察器自动核验绑定。
 pub fn prepare_live_session_for_stopped_app(
     state: &mut GeminiPluginState,
     target_account_id: &str,
 ) -> anyhow::Result<SessionPrepareOutcome> {
-    let _ = sync_live_session_to_vault_non_destructive(state, true);
+    let _ = sync_live_session_to_vault_inner(state, true, false);
 
     let Some(app_sup) = effective_gemini_app_support_dir() else {
         state.mounted_app_account_id = Some(target_account_id.to_string());
@@ -553,8 +859,16 @@ pub fn prepare_live_session_for_stopped_app(
     let live_http = effective_gemini_http_storages_dir();
     let target_vault = account_vault_dir(target_account_id);
 
+    // 恢复前再次核验目标保险库的 GAIA 身份，绝不把损坏或错绑的快照恢复给目标账号
+    if let Some(target_acc) = state.accounts.iter().find(|a| a.id == target_account_id)
+        && target_vault.is_dir()
+        && !vault_matches_account_identity(&target_vault, target_acc)
+    {
+        remove_vault_dir_contents(&target_vault);
+    }
+
     if has_authenticated_session_in_root(&target_vault, "data") {
-        // 先清空当前 live 会话残留，再原子恢复目标账号快照（防止两号不同别名或新旧布局混叠）
+        // 先清空当前 live 会话残留与旧 GAIA 标记，再原子恢复目标账号快照（防止两号不同别名或新旧布局混叠）
         clear_live_gemini_app_session_files();
 
         let vault_root_cfg = target_vault.join("account_config");
@@ -646,8 +960,9 @@ pub fn purge_all_session_vaults(root: &Path) {
 }
 
 /// 后台监听首次客户端登录：当用户在 `Gemini.app` 弹窗中点击一次「登录」并完成浏览器回调后，
-/// `Argo` 会在 1 秒内写出加密的 `account_config` + `Data/<user_alias>/auth`，
-/// 本观察器立即自动捕获归档至 `target_account_id` 的保险库。
+/// `Argo` 会在 1 秒内写出加密的 `account_config` + `Data/<user_alias>/auth`，随后 2~3 秒内
+/// `SpotlightIndexingService` 写出真实登录账号的 `lastIndexedGaiaID`。
+/// 本观察器等待 GAIA ID 落盘（最长 12 秒宽限）后再归档核验，杜绝选错 Google 账号时污染目标保险库。
 pub fn spawn_post_launch_session_watcher(target_account_id: String) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -660,8 +975,14 @@ pub fn spawn_post_launch_session_watcher(target_account_id: String) {
                 return;
             }
             if live_app_has_authenticated_session() {
-                // 额外等待 800ms 让 Argo 完成 Sign-in Cookie Exchange 与 per-user store 落盘
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                // 等待 Argo 完成 Cookie 交换与 SpotlightIndexingService 写出 lastIndexedGaiaID（通常 2~3 秒）
+                for _ in 0..24 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if read_live_gemini_app_gaia_id().is_some() {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        break;
+                    }
+                }
                 crate::accounts::capture_live_gemini_app_session_now(true);
                 return;
             }

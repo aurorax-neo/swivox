@@ -34,9 +34,9 @@ use crate::quota::{
 };
 use crate::session_vault::{
     SessionPrepareOutcome, account_has_bound_app_session, clear_live_gemini_app_session_files,
-    live_app_has_authenticated_session, prepare_live_session_for_stopped_app,
-    remove_account_session_vault, spawn_post_launch_session_watcher,
-    sync_live_session_to_vault_non_destructive,
+    live_app_has_authenticated_session, live_session_owner_account_id,
+    prepare_live_session_for_stopped_app, remove_account_session_vault,
+    spawn_post_launch_session_watcher, sync_live_session_to_vault_non_destructive,
 };
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1006,12 +1006,22 @@ pub fn sync_running_proxy_bridge_for_current_state(
     Ok(Some(outcome))
 }
 
-/// 立即扫描并同步本机 `Gemini.app` 当前已登录的原生会话至所属账号保险库，返回 `(客户端是否已登录, 已绑定账号邮箱)`。
-pub fn sync_or_capture_live_gemini_session() -> (bool, Option<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSessionSyncReport {
+    pub live_authenticated: bool,
+    pub active_account_email: Option<String>,
+    pub active_account_bound: bool,
+    pub live_owner_email: Option<String>,
+    pub live_owner_matches_active: bool,
+}
+
+/// 立即扫描、按 GAIA ID 核验并同步本机 `Gemini.app` 当前已登录的原生会话至真实所属账号保险库，
+/// 返回详细的同步与归属比对报告（可准确识别“客户端登录了另一个账号”的场景）。
+pub fn sync_or_capture_live_gemini_session_detailed() -> LiveSessionSyncReport {
     let _guard = state_lock().lock().ok();
     let mut state = load_state_unlocked();
     let live_auth = live_app_has_authenticated_session();
-    if live_auth && sync_live_session_to_vault_non_destructive(&mut state, true) {
+    if sync_live_session_to_vault_non_destructive(&mut state, true) {
         let _ = save_state_unlocked(&state);
     }
     let active_acc = state
@@ -1019,13 +1029,41 @@ pub fn sync_or_capture_live_gemini_session() -> (bool, Option<String>) {
         .as_deref()
         .and_then(|id| state.accounts.iter().find(|a| a.id == id))
         .or_else(|| state.accounts.first());
-    let bound_email = active_acc.and_then(|acc| {
-        account_has_bound_app_session(&acc.id, Some(&state)).then(|| acc.email.clone())
+    let active_account_email = active_acc.map(|a| a.email.clone());
+    let active_account_bound =
+        active_acc.is_some_and(|acc| account_has_bound_app_session(&acc.id, Some(&state)));
+    let live_owner_id = live_auth.then(|| live_session_owner_account_id(&state)).flatten();
+    let live_owner_email = live_owner_id.as_deref().and_then(|oid| {
+        state
+            .accounts
+            .iter()
+            .find(|a| a.id == oid)
+            .map(|a| a.email.clone())
     });
-    (live_auth, bound_email)
+    let live_owner_matches_active = match (active_acc, live_owner_id.as_deref()) {
+        (Some(acc), Some(oid)) => acc.id == oid,
+        _ => false,
+    };
+    LiveSessionSyncReport {
+        live_authenticated: live_auth,
+        active_account_email,
+        active_account_bound,
+        live_owner_email,
+        live_owner_matches_active,
+    }
 }
 
-/// 清空当前激活账号的客户端加密会话绑定（同时停止 `Gemini.app` 并清理实时残留），以便用户重新登录绑定正确账号。
+/// 立即扫描并同步本机 `Gemini.app` 当前已登录的原生会话至所属账号保险库，返回 `(客户端是否已登录, 已绑定账号邮箱)`。
+pub fn sync_or_capture_live_gemini_session() -> (bool, Option<String>) {
+    let report = sync_or_capture_live_gemini_session_detailed();
+    let bound_email = report
+        .active_account_bound
+        .then_some(report.active_account_email)
+        .flatten();
+    (report.live_authenticated, bound_email)
+}
+
+/// 清空当前激活账号的客户端加密会话绑定（同时停止 `Gemini.app`、先无损归档其他账号实时会话并清理实时残留），以便用户重新登录绑定正确账号。
 pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
     let state_snap = load_gemini_state();
     let active = state_snap
@@ -1038,7 +1076,7 @@ pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
 
     let custom_path = state_snap.custom_app_path.clone();
     let install = discover_gemini_installation(Some(&custom_path));
-    if install.running {
+    if install.found {
         let stop_path = custom_path.clone();
         let _ = tokio::task::spawn_blocking(move || stop_gemini_app(Some(&stop_path)))
             .await
@@ -1047,6 +1085,8 @@ pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
 
     let _guard = state_lock().lock().ok();
     let mut state = load_state_unlocked();
+    // 若磁盘上实际登录的是另一账号，先无损归档至其真实保险库，再仅清除当前激活账号的绑定与 live 残留
+    let _ = sync_live_session_to_vault_non_destructive(&mut state, true);
     remove_account_session_vault(&active.id);
     clear_live_gemini_app_session_files();
     state.mounted_app_account_id = Some(active.id.clone());
@@ -1058,6 +1098,7 @@ pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
 pub async fn launch_active_gemini_client(
     restart_if_running: bool,
 ) -> anyhow::Result<GeminiLaunchOutcome> {
+    capture_live_gemini_app_session_now(false);
     let state = load_gemini_state();
     let candidate = state
         .active_account_id
@@ -1235,7 +1276,7 @@ pub async fn switch_gemini_account(
     let custom_probe = snapshot.custom_app_path.clone();
     let install = discover_gemini_installation(Some(&custom_probe));
 
-    if restart_app && install.found && install.running {
+    if restart_app && install.found {
         let stop_path = custom_probe.clone();
         let _ = tokio::task::spawn_blocking(move || stop_gemini_app(Some(&stop_path)))
             .await
@@ -1321,7 +1362,7 @@ pub async fn switch_gemini_account(
             )
         } else {
             format!(
-                "已同步 ~/.gemini/ 并启动 Gemini.app{}：请在弹出的「登录 Gemini」窗口点击一次「登录」完成「{}」首次会话加密绑定（绑定后支持免登录热切）。",
+                "已清空旧号并重启 Gemini.app{}：请在「登录 Gemini」窗口点击「登录」，并在浏览器中务必选择「{}」完成首次加密绑定（绑定后即可免登录热切）。",
                 bridge_suffix, acc.email
             )
         }

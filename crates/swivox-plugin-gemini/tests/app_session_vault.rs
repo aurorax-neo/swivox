@@ -1,21 +1,40 @@
 //! `Gemini.app` 原生加密会话保险库（`app-sessions/<account_id>/`）自动捕获、首次登录清理隔离与多账号免登录热切测试。
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use swivox_core::antigravity::AntigravityTokenData;
+use swivox_plugin_api::ProviderPlugin;
+use swivox_plugin_gemini::GeminiProviderPlugin;
 use swivox_plugin_gemini::accounts::{
     GeminiAccount, GeminiPluginState, capture_live_gemini_app_session_now, delete_gemini_account,
     load_gemini_state, reset_active_account_session_vault, save_gemini_state,
     set_dot_gemini_dir_for_tests, set_gemini_accounts_path_for_tests,
-    should_restart_running_app_on_launch, switch_gemini_account, sync_or_capture_live_gemini_session,
+    should_restart_running_app_on_launch, switch_gemini_account,
+    sync_or_capture_live_gemini_session, sync_or_capture_live_gemini_session_detailed,
 };
 use swivox_plugin_gemini::build_standard_gemini_accounts_snapshot;
 use swivox_plugin_gemini::oauth::GEMINI_MACOS_CLIENT_KEY;
 use swivox_plugin_gemini::process::set_force_gemini_stopped_for_tests;
 use swivox_plugin_gemini::session_vault::{
     SessionPrepareOutcome, account_has_bound_app_session, account_vault_dir,
-    has_authenticated_argo_config, prepare_live_session_for_stopped_app,
+    effective_app_sessions_root, extract_jwt_sub, has_authenticated_argo_config,
+    prepare_live_session_for_stopped_app, read_live_gemini_app_gaia_id,
     set_gemini_app_support_dir_for_tests, set_gemini_http_storages_dir_for_tests,
+    set_live_gemini_gaia_id_for_tests,
 };
+
+fn make_jwt_with_sub(sub: &str, email: &str) -> String {
+    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let body = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","email":"{email}"}}"#));
+    format!("{hdr}.{body}.sig")
+}
+
+fn make_native_account_with_gaia(id: &str, email: &str, gaia_sub: Option<&str>) -> GeminiAccount {
+    let mut acc = make_native_account(id, email);
+    acc.token.id_token = gaia_sub.map(|s| make_jwt_with_sub(s, email));
+    acc
+}
 
 fn make_native_account(id: &str, email: &str) -> GeminiAccount {
     let now = Utc::now().timestamp();
@@ -340,6 +359,196 @@ async fn real_gemini_app_root_account_config_and_data_user1_auth_hot_swap_two_ac
         b"GLOBAL_APP_SETTINGS"
     );
 
+    set_gemini_accounts_path_for_tests(prev_acc);
+    set_dot_gemini_dir_for_tests(prev_dot);
+    set_gemini_app_support_dir_for_tests(prev_sup);
+    set_gemini_http_storages_dir_for_tests(prev_http);
+    set_force_gemini_stopped_for_tests(prev_stopped);
+}
+
+#[test]
+fn extract_jwt_sub_parses_google_id_token_and_rejects_invalid_inputs() {
+    let jwt = make_jwt_with_sub("111309884666694655653", "aurorax.own@gmail.com");
+    assert_eq!(
+        extract_jwt_sub(Some(&jwt)).as_deref(),
+        Some("111309884666694655653")
+    );
+    assert_eq!(extract_jwt_sub(None), None);
+    assert_eq!(extract_jwt_sub(Some("not-a-jwt")), None);
+    assert_eq!(extract_jwt_sub(Some("a.!!!.c")), None);
+}
+
+#[tokio::test]
+async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_and_cleans_switch()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let accounts_path = tmp.path().join("plugin-data/accounts.json");
+    let dot_gemini_dir = tmp.path().join("dot-gemini");
+    let app_support_dir = tmp.path().join("Library/Application Support/com.google.GeminiMacOS");
+    let http_storages_dir = tmp.path().join("Library/HTTPStorages/com.google.GeminiMacOS");
+    let fake_custom_app = tmp.path().join("NonExistentGemini.app");
+
+    let prev_acc = set_gemini_accounts_path_for_tests(Some(accounts_path));
+    let prev_dot = set_dot_gemini_dir_for_tests(Some(dot_gemini_dir));
+    let prev_sup = set_gemini_app_support_dir_for_tests(Some(app_support_dir.clone()));
+    let prev_http = set_gemini_http_storages_dir_for_tests(Some(http_storages_dir.clone()));
+    let prev_stopped = set_force_gemini_stopped_for_tests(Some(true));
+    let prev_gaia = set_live_gemini_gaia_id_for_tests(Some(Some(
+        "111309884666694655653".to_string(),
+    )));
+
+    let acc_a = make_native_account_with_gaia(
+        "acc-aurora",
+        "aurorax.own@gmail.com",
+        Some("111309884666694655653"),
+    );
+    let acc_b = make_native_account_with_gaia(
+        "acc-marques",
+        "marquestarik340@gmail.com",
+        Some("112239466072982902756"),
+    );
+
+    // 精确复现线上错绑状态：active/mounted 都指向 B，且 B 的旧版保险库里错存了 A 的 Data/user1/auth（无 gaiaId）
+    save_gemini_state(&GeminiPluginState {
+        active_account_id: Some(acc_b.id.clone()),
+        mounted_app_account_id: Some(acc_b.id.clone()),
+        accounts: vec![acc_a.clone(), acc_b.clone()],
+        custom_app_path: fake_custom_app.display().to_string(),
+        launch_proxy_mode: "direct".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let live_user1 = app_support_dir.join("Data/user1");
+    std::fs::create_dir_all(&live_user1).unwrap();
+    std::fs::write(app_support_dir.join("account_config"), b"CFG_AURORA").unwrap();
+    std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_AURORA").unwrap();
+
+    let wrong_b_vault = account_vault_dir(&acc_b.id);
+    std::fs::create_dir_all(wrong_b_vault.join("data/user1")).unwrap();
+    std::fs::write(wrong_b_vault.join("account_config"), b"CFG_AURORA").unwrap();
+    std::fs::write(wrong_b_vault.join("data/user1/auth"), b"AEAD_AUTH_AURORA").unwrap();
+    std::fs::write(
+        wrong_b_vault.join("meta.json"),
+        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":[]}"#,
+    )
+    .unwrap();
+
+    // 1. 核验同步：必须按实时 GAIA ID 自动自愈——归档给 A、清理 B 的误归属副本、纠正 mounted_app_account_id 为 A
+    let report = sync_or_capture_live_gemini_session_detailed();
+    assert!(report.live_authenticated);
+    assert_eq!(report.active_account_email.as_deref(), Some("marquestarik340@gmail.com"));
+    assert!(!report.active_account_bound);
+    assert_eq!(report.live_owner_email.as_deref(), Some("aurorax.own@gmail.com"));
+    assert!(!report.live_owner_matches_active);
+
+    let st_healed = load_gemini_state();
+    assert_eq!(st_healed.mounted_app_account_id.as_deref(), Some("acc-aurora"));
+    assert!(account_has_bound_app_session(&acc_a.id, Some(&st_healed)));
+    assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_healed)));
+    assert!(!account_vault_dir(&acc_b.id).exists());
+
+    let meta_a = std::fs::read_to_string(account_vault_dir(&acc_a.id).join("meta.json")).unwrap();
+    assert!(meta_a.contains("111309884666694655653"), "meta_a={meta_a}");
+
+    // 健康卡片必须明确提示「不一致」供前端 watcher 与用户直观感知
+    let detect = GeminiProviderPlugin.detect_host_installation();
+    let acc_card = detect
+        .health_cards
+        .iter()
+        .find(|c| c.id == "gemini-accounts")
+        .unwrap();
+    assert_eq!(acc_card.status, "warn");
+    assert!(acc_card.detail.contains("不一致"), "detail={}", acc_card.detail);
+
+    // 2. 切到 B：必须保留 A 保险库、清空 live 文件与旧 GAIA 缓存、返回 NeedsInitialAppSignIn（而非恢复 A！）
+    let sw_b = switch_gemini_account(&acc_b.id, false).await.unwrap();
+    assert!(!sw_b.app_session_restored);
+    assert!(!app_support_dir.join("account_config").exists());
+    assert!(!live_user1.join("auth").exists());
+    assert_eq!(read_live_gemini_app_gaia_id(), None);
+    assert!(account_has_bound_app_session(&acc_a.id, None));
+
+    // 3. 模拟用户在浏览器登录 B 时误选了 A 的 Google 账号：必须拦截，绝不污染 B 的保险库
+    std::fs::create_dir_all(&live_user1).unwrap();
+    std::fs::write(app_support_dir.join("account_config"), b"CFG_AURORA_V2").unwrap();
+    std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_AURORA_V2").unwrap();
+    set_live_gemini_gaia_id_for_tests(Some(Some("111309884666694655653".to_string())));
+    capture_live_gemini_app_session_now(true);
+
+    let st_wrong_signin = load_gemini_state();
+    assert_eq!(
+        st_wrong_signin.mounted_app_account_id.as_deref(),
+        Some("acc-aurora")
+    );
+    assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_wrong_signin)));
+    assert_eq!(
+        std::fs::read(account_vault_dir(&acc_a.id).join("data/user1/auth")).unwrap(),
+        b"AEAD_AUTH_AURORA_V2"
+    );
+
+    // 4. 再次切到 B 并正确登录 B（GAIA 112239466072982902756）：两号均绑定成功且免登录自由热切
+    let sw_b2 = switch_gemini_account(&acc_b.id, false).await.unwrap();
+    assert!(!sw_b2.app_session_restored);
+    std::fs::create_dir_all(&live_user1).unwrap();
+    std::fs::write(app_support_dir.join("account_config"), b"CFG_MARQUES").unwrap();
+    std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_MARQUES").unwrap();
+    set_live_gemini_gaia_id_for_tests(Some(Some("112239466072982902756".to_string())));
+    capture_live_gemini_app_session_now(true);
+
+    let st_both = load_gemini_state();
+    assert!(account_has_bound_app_session(&acc_a.id, Some(&st_both)));
+    assert!(account_has_bound_app_session(&acc_b.id, Some(&st_both)));
+
+    let sw_a = switch_gemini_account(&acc_a.id, false).await.unwrap();
+    assert!(sw_a.app_session_restored);
+    assert_eq!(std::fs::read(live_user1.join("auth")).unwrap(), b"AEAD_AUTH_AURORA_V2");
+    assert_eq!(read_live_gemini_app_gaia_id(), None);
+
+    let sw_b_hot = switch_gemini_account(&acc_b.id, false).await.unwrap();
+    assert!(sw_b_hot.app_session_restored);
+    assert_eq!(std::fs::read(live_user1.join("auth")).unwrap(), b"AEAD_AUTH_MARQUES");
+
+    // 5. 外部未添加 Google 账号（未知 GAIA）：备份至 _unassigned 且绝不误绑给 A 或 B
+    std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_STRANGER").unwrap();
+    set_live_gemini_gaia_id_for_tests(Some(Some("999999999999999999999".to_string())));
+    capture_live_gemini_app_session_now(false);
+    let st_ext = load_gemini_state();
+    assert_eq!(st_ext.mounted_app_account_id, None);
+    assert_eq!(
+        std::fs::read(effective_app_sessions_root().join("_unassigned/data/user1/auth")).unwrap(),
+        b"AEAD_AUTH_STRANGER"
+    );
+
+    // 6. 损坏/GAIA 冲突的目标保险库必须在恢复前被剔除，禁止恢复错号
+    std::fs::write(
+        account_vault_dir(&acc_b.id).join("meta.json"),
+        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":[],"gaiaId":"111309884666694655653"}"#,
+    )
+    .unwrap();
+    let mut st_corrupt = load_gemini_state();
+    assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_corrupt)));
+    let prep_corrupt = prepare_live_session_for_stopped_app(&mut st_corrupt, &acc_b.id).unwrap();
+    assert_eq!(prep_corrupt, SessionPrepareOutcome::NeedsInitialAppSignIn);
+    assert!(!account_vault_dir(&acc_b.id).exists());
+
+    // 7. 历史旧版未带 gaiaId 的保险库（即便当前客户端已退出登录）也必须被自动清理，防止潜伏错号恢复
+    let legacy_unverified_b = account_vault_dir(&acc_b.id);
+    std::fs::create_dir_all(legacy_unverified_b.join("data/user1")).unwrap();
+    std::fs::write(legacy_unverified_b.join("account_config"), b"LEGACY_CFG").unwrap();
+    std::fs::write(legacy_unverified_b.join("data/user1/auth"), b"LEGACY_WRONG_AUTH").unwrap();
+    std::fs::write(
+        legacy_unverified_b.join("meta.json"),
+        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":["deadbeef"]}"#,
+    )
+    .unwrap();
+    set_live_gemini_gaia_id_for_tests(Some(None));
+    assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_corrupt)));
+    let report_offline = sync_or_capture_live_gemini_session_detailed();
+    assert!(!report_offline.live_authenticated);
+    assert!(!legacy_unverified_b.exists());
+
+    set_live_gemini_gaia_id_for_tests(prev_gaia);
     set_gemini_accounts_path_for_tests(prev_acc);
     set_dot_gemini_dir_for_tests(prev_dot);
     set_gemini_app_support_dir_for_tests(prev_sup);

@@ -43,7 +43,7 @@ use crate::accounts::{
     effective_proxy_for_gemini_account, effective_quota_proxy_for_gemini_account,
     ensure_fresh_gemini_account_token, load_gemini_state, reset_active_account_session_vault,
     set_gemini_proxy_bridge_dns_enabled, set_gemini_proxy_bridge_mode,
-    sync_or_capture_live_gemini_session, sync_running_proxy_bridge_for_current_state,
+    sync_or_capture_live_gemini_session_detailed, sync_running_proxy_bridge_for_current_state,
     update_cached_quota_from_lamplighter,
 };
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
@@ -60,7 +60,7 @@ use crate::proxy_bridge::{
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
 use crate::session_vault::{
     account_has_bound_app_session, effective_app_sessions_root, live_app_has_authenticated_session,
-    purge_all_session_vaults,
+    live_session_owner_account_id, purge_all_session_vaults, read_live_gemini_app_gaia_id,
 };
 use crate::skills::GeminiSkillsSnapshot;
 
@@ -119,6 +119,23 @@ impl ProviderPlugin for GeminiProviderPlugin {
             .or_else(|| state.accounts.first());
         let active_session_bound = active_acc
             .is_some_and(|acc| account_has_bound_app_session(&acc.id, Some(&state)));
+        let live_logged_in = live_app_has_authenticated_session();
+        let live_owner_id = live_logged_in
+            .then(|| live_session_owner_account_id(&state))
+            .flatten();
+        let live_owner_email = live_owner_id.as_deref().and_then(|oid| {
+            state
+                .accounts
+                .iter()
+                .find(|a| a.id == oid)
+                .map(|a| a.email.clone())
+        });
+        let live_mismatch_other = match (active_acc, live_owner_id.as_deref()) {
+            (Some(acc), Some(oid)) if acc.id != oid => live_owner_email.clone(),
+            _ => None,
+        };
+        let live_unknown_external =
+            live_logged_in && live_owner_id.is_none() && read_live_gemini_app_gaia_id().is_some();
         let extra_badge = if install.code_mode_agy_running {
             Some("Code Mode (agy) 运行中".to_string())
         } else if install.agy_helper_path.is_some() {
@@ -181,6 +198,23 @@ impl ProviderPlugin for GeminiProviderPlugin {
                 title_en: "Gemini Accounts & Client Session".to_string(),
                 detail: if state.accounts.is_empty() {
                     "尚未添加任何 Gemini 账号".to_string()
+                } else if let Some(ref other_email) = live_mismatch_other {
+                    let target_email = active_acc.map(|a| a.email.as_str()).unwrap_or("");
+                    if active_session_bound {
+                        format!(
+                            "已配置 {} 个账号 · 客户端当前停留在「{other_email}」，点击「切换并重启」可即时切至「{target_email}」",
+                            state.accounts.len()
+                        )
+                    } else {
+                        format!(
+                            "检测到 Gemini.app 当前实际登录为「{other_email}」，与选中账号「{target_email}」不一致 · 请对「{target_email}」点「切换并重启」并在浏览器选择「{target_email}」完成绑定"
+                        )
+                    }
+                } else if live_unknown_external && !active_session_bound {
+                    let target_email = active_acc.map(|a| a.email.as_str()).unwrap_or("");
+                    format!(
+                        "检测到 Gemini.app 登录的 Google 账号不在当前列表中，与选中账号「{target_email}」不一致 · 请点「切换并重启」改登「{target_email}」"
+                    )
                 } else if active_session_bound {
                     format!(
                         "已配置 {} 个账号 · Gemini.app 客户端登录态已绑定（支持免登录热切）",
@@ -192,7 +226,11 @@ impl ProviderPlugin for GeminiProviderPlugin {
                         state.accounts.len()
                     )
                 },
-                status: if state.accounts.is_empty() || !active_session_bound {
+                status: if state.accounts.is_empty()
+                    || !active_session_bound
+                    || (live_mismatch_other.is_some() && !active_session_bound)
+                    || (live_unknown_external && !active_session_bound)
+                {
                     "warn".to_string()
                 } else {
                     "ok".to_string()
@@ -412,9 +450,11 @@ fn gemini_tier_tone(tier: &str) -> &'static str {
 fn map_gemini_account_to_standard(
     acc: &GeminiAccount,
     state: &GeminiPluginState,
+    live_owner_id: Option<&str>,
 ) -> StandardAccountItem {
     let is_native = acc.is_native_gemini_oauth();
     let session_bound = account_has_bound_app_session(&acc.id, Some(state));
+    let is_live_client_account = live_owner_id == Some(acc.id.as_str());
     let tier_raw = acc
         .quota
         .as_ref()
@@ -463,7 +503,9 @@ fn map_gemini_account_to_standard(
     }
 
     let mut extra_meta = Vec::new();
-    if session_bound {
+    if is_live_client_account && session_bound {
+        extra_meta.push("Gemini.app 当前登录（已绑定 · 免登录热切）".to_string());
+    } else if session_bound {
         extra_meta.push("Gemini.app 会话：已绑定（免登录热切）".to_string());
     } else {
         extra_meta.push("Gemini.app 会话：待首次客户端内登录绑定".to_string());
@@ -559,13 +601,21 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
     let mut custom_paths_by_target = BTreeMap::new();
     custom_paths_by_target.insert("main".to_string(), state.custom_app_path.clone());
 
+    let live_owner_id = live_app_has_authenticated_session()
+        .then(|| live_session_owner_account_id(&state))
+        .flatten();
     let accounts = state
         .accounts
         .iter()
-        .map(|acc| map_gemini_account_to_standard(acc, &state))
+        .map(|acc| map_gemini_account_to_standard(acc, &state, live_owner_id.as_deref()))
         .collect();
 
-    let custom_cards = vec![build_gemini_proxy_bridge_custom_card(&state, &eff_proxy, &pb)];
+    let custom_cards = vec![build_gemini_proxy_bridge_custom_card(
+        &state,
+        &eff_proxy,
+        &pb,
+        live_owner_id.as_deref(),
+    )];
 
     StandardAccountsSnapshot {
         active_account_id: state.active_account_id.clone(),
@@ -582,6 +632,7 @@ fn build_gemini_proxy_bridge_custom_card(
     state: &GeminiPluginState,
     eff_proxy: &str,
     pb: &ProxyBridgeStatus,
+    live_owner_id: Option<&str>,
 ) -> StandardCustomCard {
     let install = discover_gemini_installation(Some(&state.custom_app_path));
     let target_pattern = if cfg!(target_os = "macos") {
@@ -603,6 +654,18 @@ fn build_gemini_proxy_bridge_custom_card(
     let active_session_bound = active_acc
         .is_some_and(|acc| account_has_bound_app_session(&acc.id, Some(state)));
     let live_logged_in = live_app_has_authenticated_session();
+    let live_owner_email = live_owner_id.and_then(|oid| {
+        state
+            .accounts
+            .iter()
+            .find(|a| a.id == oid)
+            .map(|a| a.email.clone())
+    });
+    let live_is_different_account = match (active_acc, live_owner_id) {
+        (Some(acc), Some(oid)) => acc.id != oid,
+        (Some(_), None) => live_logged_in && read_live_gemini_app_gaia_id().is_some(),
+        _ => false,
+    };
 
     let mut badges = Vec::new();
     if pb.managed_running {
@@ -682,17 +745,39 @@ fn build_gemini_proxy_bridge_custom_card(
     let step3_val = match active_acc {
         None => "尚未在「账号与配额」添加 Gemini 账号".to_string(),
         Some(acc) if active_session_bound => {
-            format!("✓ 已绑定「{}」（后续启动与多号切换免登录直达）", acc.email)
+            if live_owner_id == Some(acc.id.as_str()) {
+                format!("✓ 已绑定且客户端当前正登录「{}」（后续多号切换免登录直达）", acc.email)
+            } else if let Some(ref other_email) = live_owner_email {
+                format!(
+                    "✓ 已绑定「{}」（客户端当前仍登录「{other_email}」，点击「切换并重启」立即切换）",
+                    acc.email
+                )
+            } else {
+                format!("✓ 已绑定「{}」（后续启动与多号切换免登录直达）", acc.email)
+            }
+        }
+        Some(acc) if live_logged_in && live_is_different_account => {
+            if let Some(ref other_email) = live_owner_email {
+                format!(
+                    "⚠ 客户端实际登录的是「{other_email}」（已自动归档），非当前选中「{}」· 点「重启并登录绑定」并在浏览器选择「{}」",
+                    acc.email, acc.email
+                )
+            } else {
+                format!(
+                    "⚠ 客户端登录的 Google 账号不在当前账号列表中 · 请添加该账号或点「重启并登录绑定」改登「{}」",
+                    acc.email
+                )
+            }
         }
         Some(acc) if live_logged_in => {
             format!(
-                "检测到 Gemini.app 已登录 · 点击「同步客户端登录态」归档绑定至「{}」",
+                "检测到 Gemini.app 已登录 · 等待校验身份或点「同步客户端登录态」归档绑定至「{}」",
                 acc.email
             )
         }
         Some(acc) => format!(
-            "待首次登录绑定「{}」· 代理就绪后点「启动并登录绑定」，登录完成自动捕获",
-            acc.email
+            "待首次登录绑定「{}」· 代理就绪后点「启动 Gemini.app 并登录绑定」，在浏览器选择「{}」登录",
+            acc.email, acc.email
         ),
     };
 
@@ -797,7 +882,7 @@ fn build_gemini_proxy_bridge_custom_card(
         );
     } else if pb.managed_running {
         if active_acc.is_some() && !active_session_bound {
-            if live_logged_in {
+            if live_logged_in && !live_is_different_account {
                 push_act(
                     &mut actions,
                     "sync_gemini_session",
@@ -809,7 +894,11 @@ fn build_gemini_proxy_bridge_custom_card(
                 push_act(
                     &mut actions,
                     "launch_for_session_binding",
-                    "启动 Gemini.app 并登录绑定",
+                    if live_is_different_account {
+                        "重启并登录绑定"
+                    } else {
+                        "启动 Gemini.app 并登录绑定"
+                    },
                     "Launch Gemini.app to Sign In",
                     "primary",
                 );
@@ -889,7 +978,11 @@ fn build_gemini_proxy_bridge_custom_card(
             "Start No-TUN Proxy",
             "primary",
         );
-        if active_acc.is_some() && !active_session_bound && live_logged_in {
+        if active_acc.is_some()
+            && !active_session_bound
+            && live_logged_in
+            && !live_is_different_account
+        {
             push_act(
                 &mut actions,
                 "sync_gemini_session",
@@ -1148,7 +1241,14 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let out = crate::accounts::launch_active_gemini_client(restart).await?;
-                let has_accounts = !load_gemini_state().accounts.is_empty();
+                let st_after = load_gemini_state();
+                let has_accounts = !st_after.accounts.is_empty();
+                let active_email_hint = st_after
+                    .active_account_id
+                    .as_deref()
+                    .and_then(|id| st_after.accounts.iter().find(|a| a.id == id))
+                    .or_else(|| st_after.accounts.first())
+                    .map(|a| a.email.clone());
                 let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
                 let action_zh = if out.restarted { "已重启" } else { "已启动" };
                 let action_en = if out.restarted { "Restarted" } else { "Launched" };
@@ -1163,12 +1263,16 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                         format!("{action_en} Gemini.app (proxy: {proxy_desc}, restored native signed-in session)."),
                     )
                 } else if has_accounts {
+                    let choose_hint = active_email_hint
+                        .as_deref()
+                        .map(|e| format!("，并在浏览器中选择「{e}」"))
+                        .unwrap_or_default();
                     (
                         format!(
-                            "{action_zh} Gemini.app（代理：{proxy_desc}{bridge_tail_zh}）：该账号尚未绑定客户端加密会话，请在弹出的「登录 Gemini」窗口点击一次「登录」，Swivox 将自动捕获绑定，后续启动与切号均免登录直达。"
+                            "{action_zh} Gemini.app（代理：{proxy_desc}{bridge_tail_zh}）：该账号尚未绑定客户端加密会话，请在弹出的「登录 Gemini」窗口点击「登录」{choose_hint}，Swivox 将自动校验并绑定，后续启动与切号免登录直达。"
                         ),
                         format!(
-                            "{action_en} Gemini.app (proxy: {proxy_desc}): click \"Sign in\" once in the Gemini window to bind its encrypted session; subsequent launches and switches will sign in automatically."
+                            "{action_en} Gemini.app (proxy: {proxy_desc}): click \"Sign in\" once in the Gemini window and select the matching Google account to bind its encrypted session."
                         ),
                     )
                 } else {
@@ -1571,21 +1675,36 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                         })?)
                     }
                     "sync_gemini_session" => {
-                        let (live_auth, bound_email) =
-                            tokio::task::spawn_blocking(sync_or_capture_live_gemini_session)
+                        let report =
+                            tokio::task::spawn_blocking(sync_or_capture_live_gemini_session_detailed)
                                 .await?;
                         let pb = inspect_proxy_bridge_status();
-                        let (msg_zh, msg_en) = if let Some(email) = bound_email {
+                        let (msg_zh, msg_en) = if report.active_account_bound
+                            && (report.live_owner_matches_active || !report.live_authenticated)
+                        {
+                            let email = report.active_account_email.as_deref().unwrap_or("");
                             (
                                 format!(
                                     "已同步状态：客户端会话已绑定至「{email}」，后续启动与多账号切换免登录直达。"
                                 ),
                                 format!("Synced: Gemini.app session bound to {email}."),
                             )
-                        } else if live_auth {
+                        } else if let Some(ref live_email) = report.live_owner_email
+                            && report.active_account_email.as_deref() != Some(live_email.as_str())
+                        {
+                            let target_email = report.active_account_email.as_deref().unwrap_or("");
                             (
-                                "检测到 Gemini.app 已登录，但未能匹配归属账号；已安全备份到 _unassigned，请先在「账号与配额」添加对应账号后再同步。".to_string(),
-                                "Detected signed-in Gemini.app session (backed up to _unassigned); add the matching account first.".to_string(),
+                                format!(
+                                    "已核验：Gemini.app 当前实际登录的是「{live_email}」（已自动归档至该账号），与当前选中账号「{target_email}」不一致。请对「{target_email}」点击「切换并重启」，并在浏览器中选择「{target_email}」完成绑定。"
+                                ),
+                                format!(
+                                    "Verified: Gemini.app is currently signed into {live_email} (archived there), not {target_email}. Switch & Restart to bind {target_email}."
+                                ),
+                            )
+                        } else if report.live_authenticated {
+                            (
+                                "检测到 Gemini.app 已登录，但该 Google 账号与 Swivox 已有账号的 GAIA 身份不匹配（已安全备份到 _unassigned）；请先添加对应账号或重新切换登录。".to_string(),
+                                "Detected signed-in Gemini.app session for an unlisted Google account (backed up to _unassigned).".to_string(),
                             )
                         } else if pb.installed && pb.managed_running && !pb.awaiting_approval {
                             (
@@ -1612,6 +1731,13 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     }
                     "launch_for_session_binding" => {
                         let out = crate::accounts::launch_active_gemini_client(true).await?;
+                        let st_after = load_gemini_state();
+                        let active_email = st_after
+                            .active_account_id
+                            .as_deref()
+                            .and_then(|id| st_after.accounts.iter().find(|a| a.id == id))
+                            .or_else(|| st_after.accounts.first())
+                            .map(|a| a.email.clone());
                         let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
                         let bridge_tail = out
                             .proxy_bridge_note
@@ -1628,12 +1754,16 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                                 ),
                             )
                         } else {
+                            let choose_hint = active_email
+                                .as_deref()
+                                .map(|e| format!("，并在浏览器中务必选择「{e}」"))
+                                .unwrap_or_default();
                             (
                                 format!(
-                                    "已通过免 TUN 通道重启 Gemini.app（代理：{proxy_desc}{bridge_tail}）。请在弹出的窗口点击一次「登录」，完成浏览器授权后 Swivox 将自动捕获并绑定会话。"
+                                    "已清空旧号并重启 Gemini.app（代理：{proxy_desc}{bridge_tail}）。请在弹出的窗口点击「登录」{choose_hint}，完成授权后 Swivox 将自动校验并绑定会话。"
                                 ),
                                 format!(
-                                    "Relaunched Gemini.app over no-TUN proxy ({proxy_desc}). Click Sign in once; Swivox will auto-capture the session."
+                                    "Relaunched Gemini.app over no-TUN proxy ({proxy_desc}). Click Sign in once and pick the target Google account; Swivox will verify and capture the session."
                                 ),
                             )
                         };

@@ -4702,19 +4702,44 @@ impl AppStore {
                     .iter()
                     .find(|c| c.id == "gemini-accounts");
 
-                let done_notice: Option<&'static str> = match watch_kind {
+                let done_notice: Option<(&'static str, String, &'static str)> = match watch_kind {
                     "install_bridge" => bridge_card
                         .is_some_and(|c| {
                             matches!(c.status.as_str(), "ready" | "running" | "found")
                                 || !c.detail.contains("未安装")
                         })
-                        .then_some("已自动检测到 ProxyBridge 安装完成，现在可一键启动免 TUN 透明代理。"),
+                        .then(|| {
+                            (
+                                "Gemini 接入就绪",
+                                t("已自动检测到 ProxyBridge 安装完成，现在可一键启动免 TUN 透明代理。"),
+                                "ok",
+                            )
+                        }),
                     "await_approval" => bridge_card
                         .is_some_and(|c| c.status == "running")
-                        .then_some("ProxyBridge 系统扩展已授权生效，现在可直接登录 Gemini.app！"),
-                    "session_bind" => acc_card
-                        .is_some_and(|c| c.status == "ok")
-                        .then_some("已自动捕获并绑定 Gemini.app 客户端登录会话，后续启动与多号切换免登录直达！"),
+                        .then(|| {
+                            (
+                                "Gemini 接入就绪",
+                                t("ProxyBridge 系统扩展已授权生效，现在可直接登录 Gemini.app！"),
+                                "ok",
+                            )
+                        }),
+                    "session_bind" => {
+                        if acc_card.is_some_and(|c| c.status == "ok") {
+                            Some((
+                                "Gemini 接入就绪",
+                                t("已自动捕获并绑定 Gemini.app 客户端登录会话，后续启动与多号切换免登录直达！"),
+                                "ok",
+                            ))
+                        } else if let Some(card) = acc_card
+                            && card.status == "warn"
+                            && card.detail.contains("不一致")
+                        {
+                            Some(("Gemini 登录账号不一致", card.detail.clone(), "warn"))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
 
@@ -4724,8 +4749,8 @@ impl AppStore {
                             return true;
                         }
                         store.std_plugin_snapshot = Some(snap);
-                        if let Some(msg) = done_notice {
-                            store.set_notice(t("Gemini 接入就绪"), t(msg), "ok", cx);
+                        if let Some((title, msg, level)) = done_notice {
+                            store.set_notice(t(title), msg, level, cx);
                             true
                         } else {
                             cx.notify();

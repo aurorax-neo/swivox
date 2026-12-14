@@ -438,10 +438,13 @@ pub fn resolve_codex_app_dir(app_dir: Option<&Path>) -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        return find_linux_codex_app_default();
+        find_linux_codex_app_default()
     }
-    // Windows: try MS Store version first, then standalone install
-    find_latest_codex_app_dir_default().or_else(find_standalone_codex_app_dir)
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Windows: try MS Store version first, then standalone install
+        find_latest_codex_app_dir_default().or_else(find_standalone_codex_app_dir)
+    }
 }
 
 /// Search for standalone Codex installations (non-MS Store).

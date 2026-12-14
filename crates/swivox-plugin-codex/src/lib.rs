@@ -74,7 +74,7 @@ fn is_codex_process_running() -> bool {
         swivox_core::windows_enumerate_processes()
             .into_iter()
             .any(|p| {
-                let lower = p.name.to_ascii_lowercase();
+                let lower = p.exe_file.to_ascii_lowercase();
                 lower == "codex.exe" || lower == "chatgpt.exe"
             })
     }
@@ -82,6 +82,7 @@ fn is_codex_process_running() -> bool {
 
 fn collect_codex_cache_roots() -> Vec<PluginCacheRootSpec> {
     let codex_home = swivox_core::codex_home::default_codex_home_dir();
+    #[allow(unused_mut)]
     let mut roots = vec![PluginCacheRootSpec {
         id: "codex-home-cache".to_string(),
         title: "Codex".to_string(),

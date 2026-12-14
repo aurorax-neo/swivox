@@ -575,6 +575,7 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_plist_short_version(plist_path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(plist_path).ok()?;
     let key = "<key>CFBundleShortVersionString</key>";
@@ -1826,6 +1827,7 @@ pub async fn download_and_launch_proxy_bridge_installer(
     )
     .await?;
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let local_path = PathBuf::from(&outcome.local_path);
 
     #[cfg(target_os = "macos")]

@@ -251,6 +251,32 @@ pub fn parse_proxy_endpoint(proxy_url: &str) -> anyhow::Result<ParsedProxyEndpoi
     })
 }
 
+/// 将任意代理 URL 脱敏为仅含 `scheme://host[:port]` 的展示文本，确保账号密码绝不暴露在界面卡片、通知或探测详情中。
+pub fn redact_proxy_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("system (direct)")
+    {
+        return trimmed.to_string();
+    }
+    if let Ok(ep) = parse_proxy_endpoint(trimmed) {
+        return ep.redacted_display;
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    if let Some((_, after_at)) = trimmed.rsplit_once('@') {
+        if let Some((scheme, _)) = trimmed.split_once("://") {
+            return format!("{scheme}://{after_at}");
+        }
+        return after_at.to_string();
+    }
+    trimmed.to_string()
+}
+
 /// 构造 macOS `ProxyBridge` 规则的 `processNames` 字段（对齐上游 `AppRulePattern.swift`）。
 ///
 /// 主程序按 Bundle ID（`com.google.GeminiMacOS`）匹配，应用包内所有辅助进程（如 `Helpers/agy`、
@@ -851,6 +877,31 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// 解析 Windows `tasklist /FI "PID eq <pid>" /FO CSV /NH` 输出，校验目标 PID 的进程映像名确实属于 `ProxyBridge`，
+/// 彻底防止系统重启或进程异常退出后 PID 被其他无辜程序复用时误执行 `taskkill /T /F`。
+pub fn windows_tasklist_matches_proxy_bridge(csv_stdout: &str, expected_pid: u32) -> bool {
+    let target_pid_str = expected_pid.to_string();
+    for line in csv_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('"') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .split("\",\"")
+            .map(|s| s.trim_matches('"').trim())
+            .collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let image_lower = cols[0].to_ascii_lowercase();
+        let pid_col = cols[1];
+        if pid_col == target_pid_str && image_lower.contains("proxybridge") {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_managed_proxy_bridge_pid_valid(pid: u32) -> bool {
     if !is_pid_alive(pid) {
         return false;
@@ -879,7 +930,17 @@ fn is_managed_proxy_bridge_pid_valid(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        true
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && windows_tasklist_matches_proxy_bridge(
+                        &String::from_utf8_lossy(&o.stdout),
+                        pid,
+                    )
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -1685,7 +1746,7 @@ pub async fn download_and_verify_proxy_bridge_asset(
         }
     }
 
-    let dl_resp = client
+    let mut dl_resp = client
         .get(&asset.download_url)
         .send()
         .await
@@ -1697,15 +1758,30 @@ pub async fn download_and_verify_proxy_bridge_asset(
             asset.asset_name
         );
     }
-    let bytes = dl_resp
-        .bytes()
+    if let Some(len) = dl_resp.content_length()
+        && len > MAX_PROXY_BRIDGE_DOWNLOAD_BYTES as u64
+    {
+        bail!("下载的 ProxyBridge 安装包超过安全大小上限（64 MB）。");
+    }
+    let mut bytes = Vec::with_capacity(
+        dl_resp
+            .content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(256 * 1024)
+            .min(8 * 1024 * 1024),
+    );
+    while let Some(chunk) = dl_resp
+        .chunk()
         .await
-        .context("读取 ProxyBridge 安装包响应体失败")?;
+        .context("读取 ProxyBridge 安装包响应体失败")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_BRIDGE_DOWNLOAD_BYTES {
+            bail!("下载的 ProxyBridge 安装包超过安全大小上限（64 MB）。");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         bail!("下载的 ProxyBridge 安装包为空。");
-    }
-    if bytes.len() > MAX_PROXY_BRIDGE_DOWNLOAD_BYTES {
-        bail!("下载的 ProxyBridge 安装包超过安全大小上限（64 MB）。");
     }
 
     let sha256_verified = if let Some(expected) = asset.sha256_hex.as_deref() {
@@ -1897,6 +1973,7 @@ pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> O
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"));
     let (proxy_ok, proxy_detail) = if let Some(px_url) = clean_proxy {
+        let redacted_px = redact_proxy_url_for_display(px_url);
         match reqwest::Proxy::all(px_url).and_then(|px| {
             reqwest::Client::builder()
                 .proxy(px)
@@ -1906,12 +1983,15 @@ pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> O
             Ok(cli) => match cli.head(TARGET_URL).send().await {
                 Ok(resp) => (
                     Some(true),
-                    Some(format!("上游代理 {px_url} 连通正常（HTTP {}）", resp.status().as_u16())),
+                    Some(format!(
+                        "上游代理 {redacted_px} 连通正常（HTTP {}）",
+                        resp.status().as_u16()
+                    )),
                 ),
                 Err(err) => (
                     Some(false),
                     Some(format!(
-                        "上游代理 {px_url} 访问失败（{}）",
+                        "上游代理 {redacted_px} 访问失败（{}）",
                         summarize_reqwest_err(&err)
                     )),
                 ),

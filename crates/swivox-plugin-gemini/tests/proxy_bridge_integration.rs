@@ -9,10 +9,11 @@ use swivox_plugin_gemini::proxy_bridge::{
     build_win_linux_pbprofile_json, discover_bundled_proxy_bridge_for_os,
     download_and_verify_proxy_bridge_asset, ensure_proxy_bridge_for_gemini,
     inspect_proxy_bridge_status, parse_proxy_endpoint, proxy_bridge_profile_path,
-    proxy_bridge_spawn_working_dir, resolve_bundled_proxy_bridge_dir_from,
-    select_latest_platform_release_asset, set_proxy_bridge_binary_for_tests,
-    set_proxy_bridge_gui_running_for_tests, set_proxy_bridge_releases_api_url_for_tests,
-    set_proxy_bridge_runtime_dir_for_tests, stop_managed_proxy_bridge,
+    proxy_bridge_spawn_working_dir, redact_proxy_url_for_display,
+    resolve_bundled_proxy_bridge_dir_from, select_latest_platform_release_asset,
+    set_proxy_bridge_binary_for_tests, set_proxy_bridge_gui_running_for_tests,
+    set_proxy_bridge_releases_api_url_for_tests, set_proxy_bridge_runtime_dir_for_tests,
+    stop_managed_proxy_bridge, windows_tasklist_matches_proxy_bridge,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -639,4 +640,97 @@ fn formats_bundled_proxy_bridge_effective_proxy_labels() {
     let running_label =
         format_effective_gemini_target_proxy("socks5://127.0.0.1:7891", &bundled_running, true);
     assert!(running_label.contains("内置 ProxyBridge 免 TUN 接管中"));
+}
+
+#[test]
+fn validates_windows_tasklist_image_name_and_redacts_proxy_credentials_in_ui_labels() {
+    let pb_csv = "\"ProxyBridge_CLI.exe\",\"4242\",\"Console\",\"1\",\"8,432 K\"\r\n";
+    assert!(windows_tasklist_matches_proxy_bridge(pb_csv, 4242));
+    assert!(!windows_tasklist_matches_proxy_bridge(pb_csv, 9999));
+
+    // Reused PID belonging to an unrelated process MUST NOT match
+    let reused_csv = "\"chrome.exe\",\"4242\",\"Console\",\"1\",\"124,000 K\"\r\n";
+    assert!(!windows_tasklist_matches_proxy_bridge(reused_csv, 4242));
+    assert!(!windows_tasklist_matches_proxy_bridge(
+        "INFO: No tasks are running which match the specified criteria.\r\n",
+        4242
+    ));
+
+    // Proxy credentials must never leak into UI/toast labels
+    let raw_auth_proxy = "socks5://alice:top_s3cr3t_pw@127.0.0.1:7891";
+    assert_eq!(
+        redact_proxy_url_for_display(raw_auth_proxy),
+        "socks5://127.0.0.1:7891"
+    );
+    let st = ProxyBridgeStatus {
+        installed: true,
+        bundled: true,
+        ..Default::default()
+    };
+    let formatted = format_effective_gemini_target_proxy(raw_auth_proxy, &st, true);
+    assert!(formatted.contains("socks5://127.0.0.1:7891"));
+    assert!(
+        !formatted.contains("top_s3cr3t_pw") && !formatted.contains("alice"),
+        "formatted UI label leaked proxy credentials: {formatted}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_shutdown_and_eof_automatically_stop_managed_proxy_bridge() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+    use swivox_plugin_api::{PluginRuntimeContext, run_stdio_rpc_with_io};
+    use swivox_plugin_gemini::GeminiStdioRpcHandler;
+
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let stub_bin = tmp.path().join("fake-proxybridge-shutdown.sh");
+    let script = r#"#!/bin/sh
+trap 'exit 0' TERM INT
+cat > /dev/null
+echo "Redirecting traffic. Press Ctrl+C to stop."
+while true; do
+  sleep 1
+done
+"#;
+    std::fs::write(&stub_bin, script).unwrap();
+    std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prev_bin = set_proxy_bridge_binary_for_tests(Some(stub_bin));
+    let prev_dir = set_proxy_bridge_runtime_dir_for_tests(Some(runtime_dir.clone()));
+    let prev_gui = set_proxy_bridge_gui_running_for_tests(Some(false));
+
+    // Case 1: stdin EOF (host crash) stops managed ProxyBridge via fallback on_shutdown
+    ensure_proxy_bridge_for_gemini(
+        "auto",
+        Some("http://127.0.0.1:7890"),
+        Some("/Applications/Gemini.app"),
+        true,
+        false,
+    )
+    .expect("start stub before EOF test");
+    assert!(inspect_proxy_bridge_status().managed_running);
+
+    let (cli_io, srv_io) = tokio::io::duplex(4096);
+    let (srv_r, srv_w) = tokio::io::split(srv_io);
+    drop(cli_io); // Immediate EOF without lifecycle.shutdown
+    let ctx = PluginRuntimeContext {
+        plugin_dir: tmp.path().join("plugin"),
+        data_dir: runtime_dir,
+        swivox_dir: tmp.path().to_path_buf(),
+    };
+    run_stdio_rpc_with_io(Arc::new(GeminiStdioRpcHandler), ctx, srv_r, srv_w)
+        .await
+        .expect("rpc server exits cleanly on EOF");
+    assert!(
+        !inspect_proxy_bridge_status().managed_running,
+        "managed ProxyBridge must be stopped when plugin worker receives stdin EOF"
+    );
+
+    set_proxy_bridge_gui_running_for_tests(prev_gui);
+    set_proxy_bridge_runtime_dir_for_tests(prev_dir);
+    set_proxy_bridge_binary_for_tests(prev_bin);
 }

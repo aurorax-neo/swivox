@@ -912,7 +912,7 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                 {
-                    swivox_core::settings::atomic_write(Path::new(fp), json_str.as_bytes())?;
+                    swivox_core::settings::atomic_write_private(Path::new(fp), json_str.as_bytes())?;
                     Ok(serde_json::to_value(StandardExportResult {
                         json: String::new(),
                         count,

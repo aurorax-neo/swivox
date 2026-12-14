@@ -684,3 +684,68 @@ fn host_compatibility_falls_back_to_previous_releases_and_flags_blocked_upgrades
         swivox_core::plugin_runner::stop_plugin_worker("mock-compat").await;
     });
 }
+
+#[test]
+fn enforces_https_on_remote_plugin_urls_tightens_private_exports_and_detects_relay_legacy_data() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_scope, state_dir) = ScopedStateDir::new();
+
+    // 1. Remote plaintext http:// must be rejected; https:// and loopback http:// allowed
+    assert!(
+        swivox_core::plugin_installer::validate_remote_http_url_security(
+            "http://evil.example.com/plugins/index.json"
+        )
+        .is_err(),
+        "remote plaintext http:// must be blocked"
+    );
+    assert!(
+        swivox_core::plugin_installer::upsert_plugin_source(
+            "Insecure Feed",
+            "http://evil.example.com/index.json"
+        )
+        .is_err()
+    );
+    assert!(
+        swivox_core::plugin_installer::validate_remote_http_url_security(
+            "https://github.com/aurorax-neo/swivox/releases/download/plugins-catalog/plugins-index.json"
+        )
+        .is_ok()
+    );
+    assert!(
+        swivox_core::plugin_installer::validate_remote_http_url_security(
+            "http://127.0.0.1:18080/test-plugin.zip"
+        )
+        .is_ok()
+    );
+
+    // 2. Relay-only v0.2.5 upgraders (no official-accounts.json) still get Codex recovery badge
+    assert!(!swivox_core::plugin_registry::has_legacy_or_saved_plugin_data("codex"));
+    std::fs::write(
+        state_dir.join("settings.json"),
+        br#"{"relay_profiles":[{"id":"r1","name":"Custom Relay"}]}"#,
+    )
+    .unwrap();
+    assert!(swivox_core::plugin_registry::has_legacy_or_saved_plugin_data("codex"));
+
+    // 3. atomic_write_private forces 0600 even when overwriting an existing 0644 export target outside ~/.swivox
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ext_dir = TempDir::new().unwrap();
+        let export_file = ext_dir.path().join("exported-accounts.json");
+        std::fs::write(&export_file, b"old-public").unwrap();
+        std::fs::set_permissions(&export_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&export_file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        swivox_core::settings::atomic_write_private(&export_file, b"{\"secret\":\"1//0g\"}")
+            .expect("atomic_write_private");
+        assert_eq!(
+            std::fs::metadata(&export_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "atomic_write_private must tighten pre-existing 0644 file to 0600"
+        );
+    }
+}

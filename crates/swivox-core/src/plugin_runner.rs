@@ -338,11 +338,12 @@ pub async fn stop_plugin_worker(plugin_id: &str) {
         guard.remove(plugin_id)
     };
     if let Some(worker) = removed {
+        // 给予充足的优雅停机窗口（例如 Gemini 插件在 on_shutdown 中通过 SIGTERM / taskkill 回收托管 ProxyBridge 释放 Windows 文件锁）
         let _ = send_rpc_on_worker(
             &worker,
             "lifecycle.shutdown",
             json!({}),
-            Duration::from_millis(1200),
+            Duration::from_millis(5000),
         )
         .await;
         worker.alive.store(false, Ordering::SeqCst);

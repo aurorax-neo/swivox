@@ -4,7 +4,7 @@
   "name": "Gemini",
   "vendor": "Google",
   "version": "0.3.8",
-  "minHostVersion": "0.2.5",
+  "minHostVersion": "0.3.0",
   "releaseTag": "plugin-gemini-v0.3.8",
   "changelogZh": "按方案 B 落地全平台 ProxyBridge 免 TUN 代理交付：Windows / Linux 版 Gemini 插件包直接内嵌 MIT 开源 ProxyBridge 运行时（Windows 随包附带 ProxyBridge_CLI.exe + ProxyBridgeCore.dll + 微软签名 WinDivert 驱动；Linux 随包附带纯 glibc 自包含 eBPF 二进制），免外部安装器即装即用；macOS 继续零冲突借用上游已公证 /Applications/ProxyBridge.app（不改 /etc/hosts、不装 root 后台守护、不与 Clash/Surge 冲突）。",
   "changelogEn": "Scheme B cross-platform ProxyBridge delivery: Windows & Linux Gemini plugin packages now bundle the MIT-licensed ProxyBridge runtime directly inside runtime/proxybridge/ (Windows: ProxyBridge_CLI.exe + ProxyBridgeCore.dll + WinDivert; Linux: self-contained glibc eBPF binary) with zero external installer needed; macOS continues using upstream Apple-notarized /Applications/ProxyBridge.app with zero TUN/hosts conflicts.",

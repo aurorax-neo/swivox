@@ -1,6 +1,7 @@
 name: PR build artifacts
 
 on:
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -55,11 +56,16 @@ jobs:
           }
           if (-not $makensis) { throw "NSIS 安装失败或编译器不可用，停止 PR 构建。" }
 
-      - name: Rust tests
-        run: cargo test --workspace --lib --bins
+      - name: Plugin tooling & version checks
+        run: |
+          node scripts/plugin-version.mjs verify
+          node --test scripts/tests/plugin-tooling.test.mjs
 
-      - name: Build release application
-        run: cargo build --release -p swivox-gpui --bin swivox
+      - name: Rust tests
+        run: cargo test --workspace --locked
+
+      - name: Build release application & plugins
+        run: cargo build --release --locked -p swivox-gpui --bin swivox -p swivox-plugin-codex -p swivox-plugin-antigravity -p swivox-plugin-gemini
       - name: Stage Windows app files
         shell: pwsh
         run: |

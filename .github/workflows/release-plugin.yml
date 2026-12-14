@@ -96,6 +96,26 @@ jobs:
           security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
             -k "$RUNNER_TEMP/signing.keychain-db" -T /usr/bin/codesign
 
+      - name: Store notarization credentials
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_API_KEY_P8:-}" ] || [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            exit 0
+          fi
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          xcrun notarytool store-credentials "swivox-notary" \
+            --key "$KEY_PATH" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID"
+          rm -f "$KEY_PATH"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -110,6 +130,7 @@ jobs:
       - name: Build, codesign & package standalone plugin
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           CRATE_NAME: ${{ needs.verify-tag.outputs.crate_name }}
           PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
           PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
@@ -127,6 +148,10 @@ jobs:
             --platform "macos-${{ matrix.arch }}" \
             --bin-dir "target/${{ matrix.target }}/release" \
             --expect-version "$PLUGIN_VERSION"
+          ZIP_PATH="dist/plugins/swivox-plugin-${PLUGIN_ID}-v${PLUGIN_VERSION}-macos-${{ matrix.arch }}.zip"
+          if [ -n "${APPLE_API_KEY_P8:-}" ] && [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            xcrun notarytool submit "$ZIP_PATH" --keychain-profile "swivox-notary" --wait
+          fi
 
       - name: Upload macOS plugin artifact
         uses: actions/upload-artifact@v4
@@ -325,7 +350,8 @@ jobs:
             gh release download "$CATALOG_TAG" --pattern "plugins-index.json" --dir catalog-work --clobber --repo "$REPO"
             echo "Fetched existing plugins-index.json from $CATALOG_TAG"
           else
-            cp plugins/index.json catalog-work/plugins-index.json
+            # 首次创建 plugins-catalog 时从空目录起步，绝不拷入尚未构建上传的其它插件条目（杜绝 404 与缺失 sha256）
+            printf '{"schemaVersion":1,"repository":"%s","plugins":[]}\n' "$REPO" > catalog-work/plugins-index.json
           fi
 
           node scripts/package-plugins.mjs \

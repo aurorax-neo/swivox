@@ -57,7 +57,8 @@ use crate::proxy_bridge::{
     download_and_launch_proxy_bridge_installer, ensure_proxy_bridge_for_gemini,
     inspect_proxy_bridge_status, open_macos_system_extension_settings,
     open_proxy_bridge_releases_in_browser, probe_gemini_oauth_connectivity,
-    purge_proxy_bridge_artifacts, quit_proxy_bridge_gui, stop_managed_proxy_bridge,
+    purge_proxy_bridge_artifacts, quit_proxy_bridge_gui, redact_proxy_url_for_display,
+    stop_managed_proxy_bridge,
 };
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
 use crate::session_vault::{
@@ -576,8 +577,13 @@ pub fn format_effective_gemini_target_proxy(
     {
         return "直连 (direct)".to_string();
     }
+    let safe_proxy = redact_proxy_url_for_display(trimmed);
     if pb.managed_running {
-        let active_px = pb.active_proxy_display.as_deref().unwrap_or(trimmed);
+        let active_px = pb
+            .active_proxy_display
+            .as_deref()
+            .map(redact_proxy_url_for_display)
+            .unwrap_or_else(|| safe_proxy.clone());
         if pb.awaiting_approval {
             return format!("{active_px}（ProxyBridge 等待系统设置授权）");
         }
@@ -590,17 +596,17 @@ pub fn format_effective_gemini_target_proxy(
     if pb.installed {
         if auto_enabled {
             if pb.bundled {
-                format!("{trimmed}（内置 ProxyBridge 就绪，启动/切号自动接管）")
+                format!("{safe_proxy}（内置 ProxyBridge 就绪，启动/切号自动接管）")
             } else {
-                format!("{trimmed}（ProxyBridge 就绪，启动/切号自动接管）")
+                format!("{safe_proxy}（ProxyBridge 就绪，启动/切号自动接管）")
             }
         } else if pb.bundled {
-            format!("{trimmed}（内置 ProxyBridge 自动联动已关，仅环境变量）")
+            format!("{safe_proxy}（内置 ProxyBridge 自动联动已关，仅环境变量）")
         } else {
-            format!("{trimmed}（ProxyBridge 自动联动已关，仅环境变量）")
+            format!("{safe_proxy}（ProxyBridge 自动联动已关，仅环境变量）")
         }
     } else {
-        format!("{trimmed}（未装 ProxyBridge：仅环境变量，登录需一键安装或开 TUN）")
+        format!("{safe_proxy}（未装 ProxyBridge：仅环境变量，登录需一键安装或开 TUN）")
     }
 }
 
@@ -729,13 +735,17 @@ fn build_gemini_proxy_bridge_custom_card(
     }
 
     let step1_val = if has_proxy {
-        format!("✓ {eff_proxy}")
+        format!("✓ {}", redact_proxy_url_for_display(eff_proxy))
     } else {
         "未分配（直连）· 如网络无法直连 Google，请在下方为 Gemini 选择代理节点".to_string()
     };
 
     let step2_val = if pb.managed_running {
-        let active_px = pb.active_proxy_display.as_deref().unwrap_or(eff_proxy);
+        let active_px = pb
+            .active_proxy_display
+            .as_deref()
+            .map(redact_proxy_url_for_display)
+            .unwrap_or_else(|| redact_proxy_url_for_display(eff_proxy));
         if pb.awaiting_approval {
             format!(
                 "⏳ 等待授权（PID {} -> {active_px}）· 点「打开系统设置授权」→ 通用 → 登录项与扩展 → 网络扩展 → 开启 ProxyBridge",
@@ -1275,6 +1285,29 @@ fn map_gemini_skills_to_standard(snap: GeminiSkillsSnapshot) -> StandardSkillsSn
     }
 }
 
+fn gemini_lifecycle_op_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn is_mutating_lifecycle_rpc(method: &str, params: &Value) -> bool {
+    match method {
+        "host.launch" | "host.stop" | "lifecycle.purge_data" | "accounts.switch" => true,
+        "host.custom_action" => matches!(
+            params.get("actionId").and_then(Value::as_str).unwrap_or(""),
+            "launch_for_session_binding"
+                | "reset_gemini_session_vault"
+                | "start_proxy_bridge"
+                | "restart_proxy_bridge"
+                | "stop_proxy_bridge"
+                | "sync_proxy_bridge_slot"
+                | "toggle_proxy_bridge_auto"
+                | "toggle_proxy_bridge_dns"
+        ),
+        _ => false,
+    }
+}
+
 pub struct GeminiStdioRpcHandler;
 
 #[async_trait]
@@ -1286,6 +1319,11 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
         ctx: &PluginRuntimeContext,
     ) -> anyhow::Result<Value> {
         bind_gemini_runtime_context(ctx);
+        let _op_guard = if is_mutating_lifecycle_rpc(method, &params) {
+            Some(gemini_lifecycle_op_lock().lock().await)
+        } else {
+            None
+        };
         let provider = GeminiProviderPlugin;
 
         match method {
@@ -1306,7 +1344,11 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .and_then(|id| st_after.accounts.iter().find(|a| a.id == id))
                     .or_else(|| st_after.accounts.first())
                     .map(|a| a.email.clone());
-                let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
+                let proxy_desc = out
+                    .proxy_applied
+                    .as_deref()
+                    .map(redact_proxy_url_for_display)
+                    .unwrap_or_else(|| "system (direct)".to_string());
                 let action_zh = if out.restarted { "已重启" } else { "已启动" };
                 let action_en = if out.restarted { "Restarted" } else { "Launched" };
                 let bridge_tail_zh = out
@@ -1795,7 +1837,11 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                             .and_then(|id| st_after.accounts.iter().find(|a| a.id == id))
                             .or_else(|| st_after.accounts.first())
                             .map(|a| a.email.clone());
-                        let proxy_desc = out.proxy_applied.as_deref().unwrap_or("system (direct)");
+                        let proxy_desc = out
+                            .proxy_applied
+                            .as_deref()
+                            .map(redact_proxy_url_for_display)
+                            .unwrap_or_else(|| "system (direct)".to_string());
                         let bridge_tail = out
                             .proxy_bridge_note
                             .as_deref()
@@ -2280,6 +2326,12 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
             }
             other => bail!("Gemini 插件不支持的 RPC 方法: {other}"),
         }
+    }
+
+    async fn on_shutdown(&self, ctx: &PluginRuntimeContext) {
+        bind_gemini_runtime_context(ctx);
+        crate::accounts::cancel_gemini_oauth();
+        let _ = tokio::task::spawn_blocking(stop_managed_proxy_bridge).await;
     }
 }
 

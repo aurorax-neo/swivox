@@ -109,12 +109,10 @@ pub fn upsert_plugin_source(name: &str, index_url: &str) -> anyhow::Result<Vec<P
     if clean_name.is_empty() || clean_url.is_empty() {
         bail!("插件源名称与索引地址不能为空");
     }
-    if !(clean_url.starts_with("https://")
-        || clean_url.starts_with("http://")
-        || clean_url.starts_with("file://")
-        || Path::new(clean_url).is_absolute())
-    {
-        bail!("插件源索引地址须为 https://、http://、file:// 或本地绝对路径");
+    if clean_url.starts_with("https://") || clean_url.starts_with("http://") {
+        validate_remote_http_url_security(clean_url)?;
+    } else if !(clean_url.starts_with("file://") || Path::new(clean_url).is_absolute()) {
+        bail!("插件源索引地址须为 https://（或本机回环 http://）、file:// 或本地绝对路径");
     }
     let mut list = load_plugin_sources();
     if let Some(existing) = list
@@ -183,6 +181,57 @@ pub fn load_cached_remote_catalog() -> Vec<CachedRemoteCatalogEntry> {
     Vec::new()
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+/// 校验远程 HTTP(S) 插件源或插件包下载链接安全性：远程主机强制要求 `https://`，仅本机回环允许 `http://`。
+pub fn validate_remote_http_url_security(raw_url: &str) -> anyhow::Result<()> {
+    let parsed = Url::parse(raw_url.trim())
+        .with_context(|| format!("无效的插件 URL: {}", raw_url.trim()))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if is_loopback_host(host) {
+                Ok(())
+            } else {
+                bail!(
+                    "安全拦截：远程插件源与安装包必须使用 https:// 加密传输（仅本机回环 127.0.0.1 / localhost 允许使用 http://）"
+                )
+            }
+        }
+        other => bail!("不支持的插件 URL 协议: {other}"),
+    }
+}
+
+/// 流式分块读取 HTTP 响应体并严格限制最大字节数，防止恶意超大响应引发宿主 OOM。
+async fn download_http_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("{label}体积超过安全上限 ({} MB)", max_bytes / (1024 * 1024));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(64 * 1024)
+        .min(8 * 1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.with_context(|| format!("读取{label}响应流失败"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{label}体积超过安全上限 ({} MB)", max_bytes / (1024 * 1024));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 fn discover_local_dev_index_path() -> Option<PathBuf> {
     if let Ok(ov) = std::env::var(PLUGIN_INDEX_ENV_OVERRIDE) {
         let trimmed = ov.trim();
@@ -192,22 +241,36 @@ fn discover_local_dev_index_path() -> Option<PathBuf> {
             return Some(local);
         }
     }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("dist/plugins/index.json"));
-        candidates.push(cwd.join("plugins/index.json"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..6 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("dist/plugins/index.json"));
-                candidates.push(dir.join("plugins/index.json"));
-                cur = dir.parent();
+    // 安全收口：Release 生产构建绝不自动扫描工作目录或可执行文件父目录，彻底杜绝本地 dist/plugins/index.json 劫持官方源。
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            // 若位于 macOS .app 包内则绝不向外遍历父目录
+            let inside_app_bundle = exe.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.ends_with(".app"))
+            });
+            if !inside_app_bundle {
+                let mut cur = exe.parent();
+                for _ in 0..4 {
+                    if let Some(dir) = cur {
+                        if dir.join("Cargo.toml").is_file() {
+                            for rel in ["dist/plugins/index.json", "plugins/index.json"] {
+                                let cand = dir.join(rel);
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                            break;
+                        }
+                        cur = dir.parent();
+                    }
+                }
             }
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    None
 }
 
 fn file_url_or_local_path(raw: &str) -> Option<PathBuf> {
@@ -255,7 +318,7 @@ fn resolve_relative_package_urls(entry: &mut RemotePluginEntry, base_dir: Option
 fn build_plugin_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
     let dur = Duration::from_secs(timeout_secs);
     let builder = reqwest::Client::builder()
-        .user_agent("Swivox-PluginInstaller/0.2.5")
+        .user_agent(concat!("Swivox-PluginInstaller/", env!("CARGO_PKG_VERSION")))
         .timeout(dur);
     let builder = match crate::network_proxies::resolve_app_self_proxy_spec().as_deref() {
         Some(spec) if spec.eq_ignore_ascii_case("direct") => builder.no_proxy(),
@@ -302,6 +365,7 @@ async fn fetch_single_catalog_source(src: &PluginSourceConfig) -> anyhow::Result
         return Ok(list);
     }
 
+    validate_remote_http_url_security(&src.index_url)?;
     let client = build_plugin_http_client(20)?;
     if src.official
         && std::env::var(PLUGIN_INDEX_ENV_OVERRIDE).is_err()
@@ -696,6 +760,17 @@ fn validate_staged_plugin_dir(package_root: &Path) -> anyhow::Result<PluginPacka
         std::fs::set_permissions(&entry_path, perms)?;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // 若用户通过浏览器离线下载插件包再本地导入，清理受控暂存目录的 quarantine 属性以避免 Gatekeeper 误拦
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(package_root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
     Ok(manifest)
 }
 
@@ -1014,8 +1089,8 @@ pub fn install_plugin_from_zip_bytes(
                 continue;
             }
 
-            total_uncompressed = total_uncompressed.saturating_add(file.size());
-            if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES {
+            let remaining = MAX_UNCOMPRESSED_ZIP_BYTES.saturating_sub(total_uncompressed);
+            if file.size() > remaining {
                 bail!("插件包解压后总大小超过安全上限 (512 MB)");
             }
 
@@ -1023,11 +1098,13 @@ pub fn install_plugin_from_zip_bytes(
                 std::fs::create_dir_all(parent)?;
             }
             let mut out_file = std::fs::File::create(&out_path)?;
-            let mut limited = (&mut file).take(MAX_UNCOMPRESSED_ZIP_BYTES + 1);
+            let mut limited = (&mut file).take(remaining + 1);
             let copied = std::io::copy(&mut limited, &mut out_file)?;
-            if copied > MAX_UNCOMPRESSED_ZIP_BYTES {
-                bail!("单文件解压大小超过安全上限");
+            if copied > remaining {
+                bail!("插件包解压后总大小超过安全上限 (512 MB)");
             }
+            // 必须按实际解压写盘字节数累加，防止伪造 ZIP Header size=0 绕过总大小限额（Zip Bomb）。
+            total_uncompressed = total_uncompressed.saturating_add(copied);
 
             #[cfg(unix)]
             if let Some(mode) = file.unix_mode() {
@@ -1106,8 +1183,9 @@ pub async fn install_plugin_from_url(
     }
 
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("插件包下载直链必须以 https:// 或 http:// 开头");
+        bail!("插件包下载直链必须以 https://（或本机回环 http://）开头");
     }
+    validate_remote_http_url_security(trimmed)?;
 
     let client = build_plugin_http_client(180)?;
     let resp = client
@@ -1119,7 +1197,7 @@ pub async fn install_plugin_from_url(
     if !status.is_success() {
         bail!("下载插件包失败 (HTTP {status}): {trimmed}");
     }
-    let bytes = resp.bytes().await.context("读取插件包响应流失败")?;
+    let bytes = download_http_bytes_bounded(resp, MAX_COMPRESSED_ZIP_BYTES, "插件压缩包").await?;
     let manifest = install_plugin_from_zip_bytes(&bytes, expected_sha256, source_label)?;
     crate::plugin_runner::stop_plugin_worker(&manifest.id).await;
     crate::plugin_runner::sync_single_plugin_caches(&manifest.id).await;

@@ -170,7 +170,7 @@ export function buildRepoBranchPluginEntry(manifest, repo) {
     version: manifest.version,
     apiVersion: manifest.apiVersion || 1,
     official: true,
-    minHostVersion: manifest.minHostVersion || "0.2.5",
+    minHostVersion: manifest.minHostVersion || "0.3.0",
     ...(manifest.maxHostVersion ? { maxHostVersion: manifest.maxHostVersion } : {}),
     releaseTag,
     ...(manifest.releasedAt ? { releasedAt: manifest.releasedAt } : {}),

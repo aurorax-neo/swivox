@@ -110,6 +110,7 @@ where
     let out = Arc::new(Mutex::new(writer));
     let mut lines = BufReader::new(reader).lines();
     let mut in_flight = Vec::new();
+    let mut shutdown_called = false;
 
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
@@ -153,6 +154,7 @@ where
         });
 
         if is_shutdown {
+            shutdown_called = true;
             let _ = task.await;
             break;
         }
@@ -160,8 +162,22 @@ where
         in_flight.push(task);
     }
 
-    for t in in_flight {
-        let _ = t.await;
+    if shutdown_called {
+        for t in in_flight {
+            t.abort();
+            let _ = t.await;
+        }
+    } else {
+        for mut t in in_flight {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+        handler.on_shutdown(&ctx).await;
     }
     Ok(())
 }
@@ -188,6 +204,7 @@ pub async fn run_stdio_rpc_main<H: StdioPluginHandler>(handler: Arc<H>) -> anyho
 
     let stdout_mutex = Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let mut in_flight = Vec::new();
+    let mut shutdown_called = false;
 
     while let Some(line) = line_rx.recv().await {
         let trimmed = line.trim();
@@ -226,6 +243,7 @@ pub async fn run_stdio_rpc_main<H: StdioPluginHandler>(handler: Arc<H>) -> anyho
         });
 
         if is_shutdown {
+            shutdown_called = true;
             let _ = task.await;
             break;
         }
@@ -233,7 +251,12 @@ pub async fn run_stdio_rpc_main<H: StdioPluginHandler>(handler: Arc<H>) -> anyho
         in_flight.push(task);
     }
 
+    // 宿主异常退出或崩溃导致 stdin EOF 时，兜底执行 on_shutdown 清理插件托管的后台隧道子进程，并终止残留长轮询任务。
+    if !shutdown_called {
+        handler.on_shutdown(&ctx).await;
+    }
     for t in in_flight {
+        t.abort();
         let _ = t.await;
     }
     Ok(())

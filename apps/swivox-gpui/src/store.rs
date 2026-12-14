@@ -1611,7 +1611,7 @@ impl AppStore {
                 store.official_export_saving = false;
                 if let Some(handle) = dialog_res {
                     let path = handle.path().to_path_buf();
-                    match swivox_core::settings::atomic_write(&path, json_payload.as_bytes()) {
+                    match swivox_core::settings::atomic_write_private(&path, json_payload.as_bytes()) {
                         Ok(()) => {
                             store.official_export_modal_open = false;
                             let path_str = path.to_string_lossy().to_string();

@@ -711,7 +711,7 @@ pub fn export_gemini_accounts_to_file(
     target_path: &Path,
 ) -> anyhow::Result<usize> {
     let (json, count) = export_gemini_accounts_json(account_ids)?;
-    swivox_core::settings::atomic_write(target_path, json.as_bytes())
+    swivox_core::settings::atomic_write_private(target_path, json.as_bytes())
         .with_context(|| format!("导出 Gemini 账号至 {} 失败", target_path.display()))?;
     Ok(count)
 }
@@ -1243,6 +1243,18 @@ pub async fn launch_active_gemini_client(
     }
 
     let app_is_stopped = !install.running || should_stop_first;
+    // 在进入 state_lock() 临界区前先行预热 macOS 钥匙串主密钥缓存：
+    // 若首次弹窗等待用户点击「始终允许」，绝不持有 GEMINI_STATE_LOCK 阻塞后台状态与额度轮询 RPC。
+    if app_is_stopped
+        && active_acc.is_some()
+        && !active_vault_bound
+        && !is_test_thread_override_active()
+    {
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = crate::argo_crypt::load_argo_credentials_key(true);
+        })
+        .await;
+    }
     let active_acc_id_for_prep = active_acc.as_ref().map(|a| a.id.clone());
     let prep_task = move || {
         let _guard = state_lock().lock().ok();
@@ -1351,6 +1363,12 @@ pub async fn switch_gemini_account(
     let now = Utc::now().timestamp();
     let acc_id_for_prep = acc.id.clone();
     let allow_prompt = restart_app;
+    if app_is_stopped && allow_prompt && !is_test_thread_override_active() {
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = crate::argo_crypt::load_argo_credentials_key(true);
+        })
+        .await;
+    }
     let switch_prep_task = move || {
         let _guard = state_lock().lock().ok();
         let mut state = load_state_unlocked();

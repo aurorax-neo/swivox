@@ -71,12 +71,12 @@ function createTempRepoFixture() {
   return root;
 }
 
-test("decoupled repository versions: host is 0.2.5 while official plugins version independently", () => {
+test("decoupled repository versions: host is 0.3.0 while official plugins version independently", () => {
   const out = execFileSync(process.execPath, [PLUGIN_VERSION_SCRIPT, "list", "--json"], {
     encoding: "utf8",
   });
   const info = JSON.parse(out);
-  assert.equal(info.hostVersion, "0.2.5");
+  assert.equal(info.hostVersion, "0.3.0");
   assert.equal(info.plugins.length, 3);
   for (const p of info.plugins) {
     const manifest = JSON.parse(
@@ -84,10 +84,10 @@ test("decoupled repository versions: host is 0.2.5 while official plugins versio
     );
     assert.equal(p.cargoVersion, manifest.version);
     assert.equal(p.manifestVersion, manifest.version);
-    assert.equal(p.minHostVersion, "0.2.5");
-    assert.notEqual(p.manifestVersion, info.hostVersion);
+    assert.equal(p.minHostVersion, "0.3.0");
   }
   const gemini = info.plugins.find((p) => p.id === "gemini");
+  assert.notEqual(gemini.manifestVersion, info.hostVersion);
   assert.equal(gemini.macosOnly, false);
   assert.deepEqual(gemini.targets, [
     "macos-arm64",
@@ -129,7 +129,7 @@ test("plugin-version.mjs verify validates single-plugin tags and writes GitHub A
   assert.throws(() => {
     execFileSync(
       process.execPath,
-      [PLUGIN_VERSION_SCRIPT, "verify", "--tag", "v0.2.5"],
+      [PLUGIN_VERSION_SCRIPT, "verify", "--tag", "v0.3.0"],
       { stdio: "pipe" },
     );
   });
@@ -334,6 +334,8 @@ test("CI workflows keep host releases/latest isolated from single-plugin release
     "utf8",
   );
   assert.match(hostWf, /v\[0-9\]\*/);
+  assert.match(hostWf, /verify-release-tag:/);
+  assert.match(hostWf, /matrix\.hostVersion !== tagVer/);
   assert.doesNotMatch(hostWf, /swivox-plugin-/);
   assert.doesNotMatch(hostWf, /plugins-index\.json/);
 
@@ -348,6 +350,11 @@ test("CI workflows keep host releases/latest isolated from single-plugin release
   // Must check `gh release view "$CATALOG_TAG"` first and NOT swallow `gh release download` errors via `if gh release download`
   assert.doesNotMatch(pluginWf, /if\s+gh\s+release\s+download\s+"\$CATALOG_TAG"/);
   assert.match(pluginWf, /if\s+gh\s+release\s+view\s+"\$CATALOG_TAG"/);
+  // First-run plugins-catalog must start empty (never copying unbuilt plugins/index.json entries)
+  assert.doesNotMatch(pluginWf, /cp\s+plugins\/index\.json\s+catalog-work\/plugins-index\.json/);
+  assert.match(pluginWf, /"plugins":\[\]/);
+  // macOS plugin archives must support Apple Notarization
+  assert.match(pluginWf, /xcrun\s+notarytool\s+submit\s+"\$ZIP_PATH"/);
   // Scheme B: Windows and Linux Gemini builds must fetch & bundle ProxyBridge runtime
   assert.match(pluginWf, /linux-plugin:/);
   assert.match(pluginWf, /fetch-proxybridge-runtime\.mjs/);

@@ -2169,10 +2169,23 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
 
+/// 强制以私有 `0600` 权限原子写入敏感凭据或账号导出文件（即便覆盖已存在的 `0644` 文件也绝不继承宽松权限）。
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    atomic_write_with_mode(path, true, |file| file.write_all(bytes))
+}
+
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
 /// 完整字节拼在内存里。大文件（如历史会话的 rollout JSONL）走这条路径。
 pub fn atomic_write_with(
     path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    atomic_write_with_mode(path, false, write_contents)
+}
+
+fn atomic_write_with_mode(
+    path: &Path,
+    force_private: bool,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     let resolved = resolve_symlink_target(path);
@@ -2193,7 +2206,7 @@ pub fn atomic_write_with(
         }
     };
     let temp_path = temp_path_for(path);
-    let sensitive = is_sensitive_state_file(path);
+    let sensitive = force_private || is_sensitive_state_file(path);
     let write_result = (|| -> std::io::Result<()> {
         // 临时文件独占新建（create_new），且 Unix 上一开始就是 0600：
         // 内容可能是令牌/API Key，不能先以 umask 默认权限落盘再 chmod。
@@ -2312,6 +2325,8 @@ fn is_sensitive_state_file(path: &Path) -> bool {
             | "antigravity-oauth-clients.json"
             | "network-proxies.json"
             | "oauth_creds.json"
+            | "jetski-standalone-oauth-token"
+            | "google_accounts.json"
     ) || path.starts_with(crate::paths::default_app_state_dir())
 }
 

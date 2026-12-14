@@ -587,11 +587,11 @@ mod tests {
         assert_eq!(parsed_key.key, key_v2);
 
         let input = ArgoStoredCredentialInput::native_gemini_default(
-            "112239466072982902756".to_string(),
-            "marquestarik340@gmail.com".to_string(),
+            "100000000000000000002".to_string(),
+            "bob@example.com".to_string(),
             "1//0g_test_refresh_token".to_string(),
-            Some("eyJ.eyJzdWIiOiIxMTIyMzk0NjYwNzI5ODI5MDI3NTYifQ.sig".to_string()),
-            Some("Marques".to_string()),
+            Some("eyJ.eyJzdWIiOiIxMDAwMDAwMDAwMDAwMDAwMDAwMDIifQ.sig".to_string()),
+            Some("Bob".to_string()),
         );
         let pt = encode_stored_credential_data(&input).unwrap();
         let nonce = [0xabu8; 12];

@@ -78,6 +78,20 @@ Swivox's built-in **Lamplighter（点灯人）** engine (`crates/swivox-core/src
 
 ---
 
-## 8. Trademarks & Disclaimer
+## 8. Cross-Platform Transparent Process Proxy — ProxyBridge & WinDivert
+
+Swivox's **Gemini** provider plugin (`crates/swivox-plugin-gemini`) integrates with **ProxyBridge** to route per-process client traffic without requiring a system-wide TUN virtual adapter:
+
+- **ProxyBridge**: <https://github.com/InterceptSuite/ProxyBridge>
+  - **License**: MIT License — Copyright (c) 2025 Anof-cyber/InterceptSuite
+  - **Distribution**: On Windows and Linux, the official `swivox-plugin-gemini` release archive bundles unmodified `ProxyBridge` runtime binaries under `runtime/proxybridge/` alongside `LICENSE-ProxyBridge-MIT.txt`. On macOS, Swivox interoperates with the user-installed, Apple-notarized `/Applications/ProxyBridge.app` (`NETransparentProxyProvider`) via CLI.
+- **WinDivert** (`WinDivert.dll` / `WinDivert64.sys`, bundled inside the Windows `swivox-plugin-gemini` archive):
+  - **Upstream Repository & Source Code**: <https://github.com/basil00/Divert> (<https://reqrypt.org/windivert.html>)
+  - **License**: GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`) — Copyright (C) 2018 basil
+  - **Notice**: Distributed unmodified alongside `LICENSE-WinDivert-LGPL-3.0.txt` in `runtime/proxybridge/`; `ProxyBridgeCore.dll` links dynamically to `WinDivert.dll`, allowing users to inspect or substitute compatible builds in accordance with LGPL-3.0.
+
+---
+
+## 9. Trademarks & Disclaimer
 
 OpenAI, ChatGPT, and Codex are trademarks of OpenAI, L.L.C. Google, Gemini, and Antigravity are trademarks of Google LLC. Anthropic and Claude are trademarks of Anthropic, PBC. Swivox is an independent open-source project and is not affiliated with, sponsored by, or endorsed by OpenAI, Google, or Anthropic.

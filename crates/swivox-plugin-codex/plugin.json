@@ -4,7 +4,7 @@
   "name": "Codex",
   "vendor": "OpenAI",
   "version": "0.3.0",
-  "minHostVersion": "0.2.5",
+  "minHostVersion": "0.3.0",
   "releaseTag": "plugin-codex-v0.3.0",
   "changelogZh": "支持插件独立发版、冒烟自检与一键回退上一版本。",
   "changelogEn": "Independent plugin release with smoke-test verification and 1-click rollback.",
@@ -35,8 +35,7 @@
   ],
   "supportedPlatforms": [
     "macOS",
-    "Windows",
-    "Linux"
+    "Windows"
   ],
   "uiMode": "codex_native",
   "features": {

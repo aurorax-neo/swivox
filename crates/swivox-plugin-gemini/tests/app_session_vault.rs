@@ -373,10 +373,10 @@ async fn real_gemini_app_root_account_config_and_data_user1_auth_hot_swap_two_ac
 
 #[test]
 fn extract_jwt_sub_parses_google_id_token_and_rejects_invalid_inputs() {
-    let jwt = make_jwt_with_sub("111309884666694655653", "aurorax.own@gmail.com");
+    let jwt = make_jwt_with_sub("100000000000000000001", "alice@example.com");
     assert_eq!(
         extract_jwt_sub(Some(&jwt)).as_deref(),
-        Some("111309884666694655653")
+        Some("100000000000000000001")
     );
     assert_eq!(extract_jwt_sub(None), None);
     assert_eq!(extract_jwt_sub(Some("not-a-jwt")), None);
@@ -399,18 +399,18 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     let prev_http = set_gemini_http_storages_dir_for_tests(Some(http_storages_dir.clone()));
     let prev_stopped = set_force_gemini_stopped_for_tests(Some(true));
     let prev_gaia = set_live_gemini_gaia_id_for_tests(Some(Some(
-        "111309884666694655653".to_string(),
+        "100000000000000000001".to_string(),
     )));
 
     let acc_a = make_native_account_with_gaia(
-        "acc-aurora",
-        "aurorax.own@gmail.com",
-        Some("111309884666694655653"),
+        "acc-alice",
+        "alice@example.com",
+        Some("100000000000000000001"),
     );
     let acc_b = make_native_account_with_gaia(
-        "acc-marques",
-        "marquestarik340@gmail.com",
-        Some("112239466072982902756"),
+        "acc-bob",
+        "bob@example.com",
+        Some("100000000000000000002"),
     );
 
     // 精确复现线上错绑状态：active/mounted 都指向 B，且 B 的旧版保险库里错存了 A 的 Data/user1/auth（无 gaiaId）
@@ -435,26 +435,26 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     std::fs::write(wrong_b_vault.join("data/user1/auth"), b"AEAD_AUTH_AURORA").unwrap();
     std::fs::write(
         wrong_b_vault.join("meta.json"),
-        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":[]}"#,
+        r#"{"accountId":"acc-bob","capturedAt":1,"authAliases":["user1"],"authHashes":[]}"#,
     )
     .unwrap();
 
     // 1. 核验同步：必须按实时 GAIA ID 自动自愈——归档给 A、清理 B 的误归属副本、纠正 mounted_app_account_id 为 A
     let report = sync_or_capture_live_gemini_session_detailed();
     assert!(report.live_authenticated);
-    assert_eq!(report.active_account_email.as_deref(), Some("marquestarik340@gmail.com"));
+    assert_eq!(report.active_account_email.as_deref(), Some("bob@example.com"));
     assert!(!report.active_account_bound);
-    assert_eq!(report.live_owner_email.as_deref(), Some("aurorax.own@gmail.com"));
+    assert_eq!(report.live_owner_email.as_deref(), Some("alice@example.com"));
     assert!(!report.live_owner_matches_active);
 
     let st_healed = load_gemini_state();
-    assert_eq!(st_healed.mounted_app_account_id.as_deref(), Some("acc-aurora"));
+    assert_eq!(st_healed.mounted_app_account_id.as_deref(), Some("acc-alice"));
     assert!(account_has_bound_app_session(&acc_a.id, Some(&st_healed)));
     assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_healed)));
     assert!(!account_vault_dir(&acc_b.id).exists());
 
     let meta_a = std::fs::read_to_string(account_vault_dir(&acc_a.id).join("meta.json")).unwrap();
-    assert!(meta_a.contains("111309884666694655653"), "meta_a={meta_a}");
+    assert!(meta_a.contains("100000000000000000001"), "meta_a={meta_a}");
 
     // 健康卡片必须明确提示「不一致」供前端 watcher 与用户直观感知
     let detect = GeminiProviderPlugin.detect_host_installation();
@@ -478,13 +478,13 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     std::fs::create_dir_all(&live_user1).unwrap();
     std::fs::write(app_support_dir.join("account_config"), b"CFG_AURORA_V2").unwrap();
     std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_AURORA_V2").unwrap();
-    set_live_gemini_gaia_id_for_tests(Some(Some("111309884666694655653".to_string())));
+    set_live_gemini_gaia_id_for_tests(Some(Some("100000000000000000001".to_string())));
     capture_live_gemini_app_session_now(true);
 
     let st_wrong_signin = load_gemini_state();
     assert_eq!(
         st_wrong_signin.mounted_app_account_id.as_deref(),
-        Some("acc-aurora")
+        Some("acc-alice")
     );
     assert!(!account_has_bound_app_session(&acc_b.id, Some(&st_wrong_signin)));
     assert_eq!(
@@ -492,13 +492,13 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
         b"AEAD_AUTH_AURORA_V2"
     );
 
-    // 4. 再次切到 B 并正确登录 B（GAIA 112239466072982902756）：两号均绑定成功且免登录自由热切
+    // 4. 再次切到 B 并正确登录 B（GAIA 100000000000000000002）：两号均绑定成功且免登录自由热切
     let sw_b2 = switch_gemini_account(&acc_b.id, false).await.unwrap();
     assert!(!sw_b2.app_session_restored);
     std::fs::create_dir_all(&live_user1).unwrap();
     std::fs::write(app_support_dir.join("account_config"), b"CFG_MARQUES").unwrap();
     std::fs::write(live_user1.join("auth"), b"AEAD_AUTH_MARQUES").unwrap();
-    set_live_gemini_gaia_id_for_tests(Some(Some("112239466072982902756".to_string())));
+    set_live_gemini_gaia_id_for_tests(Some(Some("100000000000000000002".to_string())));
     capture_live_gemini_app_session_now(true);
 
     let st_both = load_gemini_state();
@@ -528,7 +528,7 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     // 6. 损坏/GAIA 冲突的目标保险库必须在恢复前被剔除，禁止恢复错号
     std::fs::write(
         account_vault_dir(&acc_b.id).join("meta.json"),
-        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":[],"gaiaId":"111309884666694655653"}"#,
+        r#"{"accountId":"acc-bob","capturedAt":1,"authAliases":["user1"],"authHashes":[],"gaiaId":"100000000000000000001"}"#,
     )
     .unwrap();
     let mut st_corrupt = load_gemini_state();
@@ -544,7 +544,7 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     std::fs::write(legacy_unverified_b.join("data/user1/auth"), b"LEGACY_WRONG_AUTH").unwrap();
     std::fs::write(
         legacy_unverified_b.join("meta.json"),
-        r#"{"accountId":"acc-marques","capturedAt":1,"authAliases":["user1"],"authHashes":["deadbeef"]}"#,
+        r#"{"accountId":"acc-bob","capturedAt":1,"authAliases":["user1"],"authHashes":["deadbeef"]}"#,
     )
     .unwrap();
     set_live_gemini_gaia_id_for_tests(Some(None));
@@ -586,19 +586,19 @@ async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_br
     let prev_ks = set_argo_keystore_bytes_for_tests(Some(Some(ks_raw)));
 
     let acc_a = make_native_account_with_gaia(
-        "acc-aurora",
-        "aurorax.own@gmail.com",
-        Some("111309884666694655653"),
+        "acc-alice",
+        "alice@example.com",
+        Some("100000000000000000001"),
     );
     let acc_b = make_native_account_with_gaia(
-        "acc-marques",
-        "marquestarik340@gmail.com",
-        Some("112239466072982902756"),
+        "acc-bob",
+        "bob@example.com",
+        Some("100000000000000000002"),
     );
     let acc_c = make_native_account_with_gaia(
         "acc-charlie",
-        "charlie@gmail.com",
-        Some("113333333333333333333"),
+        "charlie@example.com",
+        Some("100000000000000000003"),
     );
 
     save_gemini_state(&GeminiPluginState {
@@ -629,9 +629,9 @@ async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_br
     let ct_a = std::fs::read(app_support_dir.join("Data/user1/auth")).unwrap();
     let pt_a = decrypt_argo_credentials_container(&creds_key, &ct_a).unwrap();
     let cred_a = decode_stored_credential_data(&pt_a).unwrap();
-    assert_eq!(cred_a.gaia_id, "111309884666694655653");
-    assert_eq!(cred_a.email, "aurorax.own@gmail.com");
-    assert_eq!(cred_a.refresh_token, "1//0g_rt_acc-aurora");
+    assert_eq!(cred_a.gaia_id, "100000000000000000001");
+    assert_eq!(cred_a.email, "alice@example.com");
+    assert_eq!(cred_a.refresh_token, "1//0g_rt_acc-alice");
     assert!(cred_a.is_fst);
     assert_eq!(cred_a.device_bind_mode, DEVICE_BIND_MODE_NONE);
     assert!(account_has_bound_app_session(&acc_a.id, None));
@@ -642,9 +642,9 @@ async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_br
     let ct_b = std::fs::read(app_support_dir.join("Data/user1/auth")).unwrap();
     let pt_b = decrypt_argo_credentials_container(&creds_key, &ct_b).unwrap();
     let cred_b = decode_stored_credential_data(&pt_b).unwrap();
-    assert_eq!(cred_b.gaia_id, "112239466072982902756");
-    assert_eq!(cred_b.email, "marquestarik340@gmail.com");
-    assert_eq!(cred_b.refresh_token, "1//0g_rt_acc-marques");
+    assert_eq!(cred_b.gaia_id, "100000000000000000002");
+    assert_eq!(cred_b.email, "bob@example.com");
+    assert_eq!(cred_b.refresh_token, "1//0g_rt_acc-bob");
     assert!(account_has_bound_app_session(&acc_b.id, None));
 
     // 4. 即使后续不再访问钥匙串，已归档的 A 与 B 之间仍可直接从保险库免弹窗热切
@@ -655,7 +655,7 @@ async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_br
     let cred_a2 =
         decode_stored_credential_data(&decrypt_argo_credentials_container(&creds_key, &ct_a2).unwrap())
             .unwrap();
-    assert_eq!(cred_a2.email, "aurorax.own@gmail.com");
+    assert_eq!(cred_a2.email, "alice@example.com");
 
     // 5. 若钥匙串拒绝访问且目标 C 无保险库：优雅回退到干净的首次登录状态，不崩溃不残留 A 凭据
     let sw_c = switch_gemini_account(&acc_c.id, false).await.unwrap();

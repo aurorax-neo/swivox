@@ -59,6 +59,25 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 `;
 
+export const UPSTREAM_WINDIVERT_LGPL_NOTICE_TEXT = `WinDivert (WinDivert.dll / WinDivert64.sys) — Third-Party License Notice
+
+WinDivert is Copyright (C) 2018 basil (https://reqrypt.org/windivert.html)
+and is distributed under the GNU Lesser General Public License v3.0 or later
+(LGPL-3.0-or-later).
+
+Upstream Repository & Complete Corresponding Source Code:
+  https://github.com/basil00/Divert
+
+License Text (GNU Lesser General Public License v3.0):
+  https://www.gnu.org/licenses/lgpl-3.0.txt
+  https://github.com/basil00/Divert/blob/master/LICENSE
+
+ProxyBridge_CLI.exe / ProxyBridgeCore.dll dynamically link against unmodified,
+Microsoft WHQL-signed WinDivert.dll and WinDivert64.sys binaries extracted from
+the official InterceptSuite/ProxyBridge Windows release. Users may replace
+WinDivert.dll inside runtime/proxybridge/ with a compatible modified LGPL build.
+`;
+
 export function parseSha256DigestHex(raw) {
   if (typeof raw !== "string") return null;
   const stripped = raw.trim().replace(/^sha256:/i, "").trim().toLowerCase();
@@ -399,6 +418,13 @@ export async function fetchAndStageProxyBridgeRuntime(opts) {
 
     const licensePath = path.join(outDir, "LICENSE-ProxyBridge-MIT.txt");
     fs.writeFileSync(licensePath, UPSTREAM_MIT_LICENSE_TEXT, "utf8");
+    if (platform.startsWith("windows-")) {
+      fs.writeFileSync(
+        path.join(outDir, "LICENSE-WinDivert-LGPL-3.0.txt"),
+        UPSTREAM_WINDIVERT_LGPL_NOTICE_TEXT,
+        "utf8",
+      );
+    }
 
     const metadata = {
       schemaVersion: 1,

@@ -35,7 +35,49 @@ permissions:
   contents: write
 
 jobs:
+  verify-release-tag:
+    name: Verify host version & CHANGELOG
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Verify RELEASE_TAG matches Cargo.toml and CHANGELOG.md
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("fs");
+          const { execFileSync } = require("child_process");
+          const tag = (process.env.TAG || "").trim();
+          if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(tag)) {
+            throw new Error(`主体发布标签格式非法: "${tag}"（必须形如 v0.3.0）`);
+          }
+          const tagVer = tag.replace(/^v/, "");
+          const matrix = JSON.parse(
+            execFileSync(process.execPath, ["scripts/plugin-version.mjs", "list", "--json"], {
+              encoding: "utf8",
+            }),
+          );
+          if (matrix.hostVersion !== tagVer) {
+            throw new Error(
+              `主体发布标签 (${tagVer}) 与 Cargo.toml [workspace.package] version (${matrix.hostVersion}) 不一致，拒绝构建以防止客户端无限自更新死循环`,
+            );
+          }
+          const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+          const escaped = tagVer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const headingRe = new RegExp(`^##\\s+${escaped}(?:\\s|$)`, "m");
+          if (!headingRe.test(changelog)) {
+            throw new Error(`CHANGELOG.md 中缺少 "## ${tagVer}" 发版说明段落`);
+          }
+          console.log(`verified host release tag ${tag} == Cargo.toml v${matrix.hostVersion}`);
+          NODE
+
   windows-installer:
+    needs: verify-release-tag
     if: github.event_name == 'push' || inputs.platform != 'macos'
     runs-on: windows-latest
     steps:
@@ -128,6 +170,7 @@ jobs:
             dist/windows/*.zip
 
   macos-dmg:
+    needs: verify-release-tag
     if: github.event_name == 'push' || inputs.platform != 'windows'
     # Apple Silicon (arm64) 与 Intel (x64) 分架构独立构建打包，不再 lipo 合并通用包，
     # 单包体积减半且双架构并行编译更省时；应用内更新器按本机架构自动匹配对应 DMG。

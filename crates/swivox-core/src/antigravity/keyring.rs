@@ -125,23 +125,7 @@ fn gemini_dir() -> Option<PathBuf> {
 }
 
 fn write_secure_file(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("swivox-tmp");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        let _ = file.sync_all();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::settings::atomic_write_private(path, contents.as_bytes())
 }
 
 /// 写入 `~/.gemini/` 文件级凭据（`jetski-standalone-oauth-token`、`oauth_creds.json`、`google_accounts.json`）的入参。

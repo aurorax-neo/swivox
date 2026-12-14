@@ -285,6 +285,17 @@ pub fn has_legacy_or_saved_plugin_data(plugin_id: &str) -> bool {
             {
                 return true;
             }
+            let st = crate::paths::default_settings_path();
+            if let Ok(raw) = std::fs::read_to_string(st)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && val
+                    .get("relay_profiles")
+                    .or_else(|| val.get("relayProfiles"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
             false
         }
         "antigravity" => {

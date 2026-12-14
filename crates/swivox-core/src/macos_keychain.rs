@@ -6,10 +6,13 @@
 //!    `/usr/bin/security -i` 管道写入带 `-A` 的新条目，使其 `partition_id` 为 `apple-tool:` 且 `applications` 为 `<null>`，
 //!    与 Antigravity `language_server`（`go-keyring` -> `/usr/bin/security`）完全同分区，双向读写均零弹窗。
 
+#[cfg(target_os = "macos")]
 use std::io::Write;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 /// `/usr/bin/security -i` 单行输入安全上限（预留余量低于 4096 字节行缓冲上限）。
+#[cfg(target_os = "macos")]
 const SECURITY_INTERACTIVE_MAX_LINE_BYTES: usize = 3900;
 
 /// 交互模式参数加双引号；服务名/账户名里的 `"` 与 `\` 需要转义。
@@ -430,7 +433,10 @@ mod imp {
             let _ = SecKeychainSetUserInteractionAllowed(prev);
             CFRelease(kc_ref);
 
-            if status == ERR_SEC_SUCCESS && !pw_data.is_null() {
+            if status == ERR_SEC_SUCCESS {
+                if pw_data.is_null() {
+                    return Ok(Vec::new());
+                }
                 let bytes = if pw_len == 0 {
                     Vec::new()
                 } else {

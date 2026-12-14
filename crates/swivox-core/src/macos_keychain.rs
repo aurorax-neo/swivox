@@ -81,6 +81,22 @@ pub fn find_generic_password_silent(service: &str, account: &str) -> Option<Vec<
     }
 }
 
+/// 读取钥匙串通用密码条目（仅限用户显式触发操作调用，绝不可在后台轮询中调用）：
+/// 1. 优先尝试零弹窗静默读取（若用户已点「始终允许」，毫秒级返回且无弹窗）；
+/// 2. 仅当默认登录钥匙串已解锁、目标条目确实存在且需要用户授权时，通过 macOS 官方
+///    `SecKeychainFindGenericPassword` 发起一次系统原生授权确认弹窗。
+pub fn find_generic_password_interactive(service: &str, account: &str) -> anyhow::Result<Vec<u8>> {
+    validate_service_and_account(service, account)?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::find_generic_password_interactive_native(service, account)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("macOS Keychain 仅在 macOS 平台可用")
+    }
+}
+
 /// 静默检测指定钥匙串条目是否存在（不解密密码数据，绝不弹窗）。
 pub fn has_generic_password_silent(service: &str, account: &str) -> bool {
     if validate_service_and_account(service, account).is_err() {
@@ -179,6 +195,8 @@ mod imp {
     use std::sync::Mutex;
 
     const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_USER_CANCELED: i32 = -128;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
@@ -368,6 +386,73 @@ mod imp {
             let _ = SecKeychainItemFreeContent(std::ptr::null(), pw_data);
             Some(bytes)
         })
+    }
+
+    pub(super) fn find_generic_password_interactive_native(
+        service: &str,
+        account: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        if let Some(bytes) = find_generic_password_silent_native(service, account) {
+            return Ok(bytes);
+        }
+        anyhow::ensure!(
+            is_default_keychain_unlocked_native(),
+            "macOS 默认登录钥匙串当前未解锁"
+        );
+        anyhow::ensure!(
+            has_generic_password_silent_native(service, account),
+            "钥匙串中未找到条目 ({service}/{account})"
+        );
+
+        let _guard = KEYCHAIN_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut kc_ref: *mut c_void = std::ptr::null_mut();
+            if SecKeychainCopyDefault(&mut kc_ref) != ERR_SEC_SUCCESS || kc_ref.is_null() {
+                anyhow::bail!("无法打开 macOS 默认登录钥匙串");
+            }
+            let mut prev: u8 = 1;
+            let _ = SecKeychainGetUserInteractionAllowed(&mut prev);
+            let _ = SecKeychainSetUserInteractionAllowed(1);
+
+            let mut pw_len: u32 = 0;
+            let mut pw_data: *mut c_void = std::ptr::null_mut();
+            let status = SecKeychainFindGenericPassword(
+                kc_ref,
+                service.len() as u32,
+                service.as_ptr().cast(),
+                account.len() as u32,
+                account.as_ptr().cast(),
+                &mut pw_len,
+                &mut pw_data,
+                std::ptr::null_mut(),
+            );
+
+            let _ = SecKeychainSetUserInteractionAllowed(prev);
+            CFRelease(kc_ref);
+
+            if status == ERR_SEC_SUCCESS && !pw_data.is_null() {
+                let bytes = if pw_len == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(pw_data.cast::<u8>(), pw_len as usize).to_vec()
+                };
+                let _ = SecKeychainItemFreeContent(std::ptr::null(), pw_data);
+                return Ok(bytes);
+            }
+
+            match status {
+                ERR_SEC_USER_CANCELED => {
+                    anyhow::bail!("用户取消了钥匙串访问授权 (errSecUserCanceled)")
+                }
+                ERR_SEC_AUTH_FAILED => {
+                    anyhow::bail!("钥匙串访问授权被拒绝 (errSecAuthFailed)")
+                }
+                ERR_SEC_ITEM_NOT_FOUND => {
+                    anyhow::bail!("钥匙串中未找到条目 ({service}/{account})")
+                }
+                other => anyhow::bail!("读取钥匙串条目失败 (OSStatus={other})"),
+            }
+        }
     }
 
     pub(super) fn delete_generic_password_native(service: &str, account: &str) {

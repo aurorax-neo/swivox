@@ -55,7 +55,7 @@ pub fn set_live_gemini_gaia_id_for_tests(
     TEST_LIVE_GAIA_ID.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), gaia_id))
 }
 
-fn is_in_test_sandbox() -> bool {
+pub(crate) fn is_in_test_sandbox() -> bool {
     TEST_APP_SUPPORT_DIR.with(|slot| slot.borrow().is_some())
 }
 
@@ -256,8 +256,19 @@ fn newest_live_auth_age_secs(app_sup: &Path) -> Option<u64> {
 pub enum SessionPrepareOutcome {
     /// 已从该账号的加密会话快照恢复至 `Gemini.app` 目录，启动后直接处于已登录状态。
     RestoredBoundSession,
-    /// 该账号尚未绑定 `Gemini.app` 原生加密会话，已清空旧号残留以供首次登录自动捕获绑定。
+    /// 已直接利用本机 `Gemini Safe Storage` 主密钥将 Swivox 原生 OAuth 凭据加密写入 `account_config` + `Data/user1/auth` 并归档，启动即登录目标账号。
+    DirectInjectedNativeSession,
+    /// 该账号尚未绑定 `Gemini.app` 原生加密会话且当前无法直写，已清空旧号残留以供首次登录自动捕获绑定。
     NeedsInitialAppSignIn,
+}
+
+impl SessionPrepareOutcome {
+    pub fn is_authenticated(self) -> bool {
+        matches!(
+            self,
+            Self::RestoredBoundSession | Self::DirectInjectedNativeSession
+        )
+    }
 }
 
 fn is_legacy_argo_auth_filename(name: &str) -> bool {
@@ -841,28 +852,83 @@ pub fn clear_live_gemini_app_session_files() {
     clear_live_gemini_app_gaia_id();
 }
 
-/// 在 `Gemini.app` **已停止**的前提下，为目标账号挂载（或准备首次登录）原生客户端会话目录：
-/// 1. 先将当前磁盘上已有的任何已登录会话按 GAIA ID 核验后无损归档至真实所属账号保险库，并自愈错绑副本；
-/// 2. 若目标账号已有身份校验通过的加密会话快照，则清空旧残留与旧 GAIA 缓存后原子恢复目标快照；
-/// 3. 若目标账号尚未绑定客户端会话，则清空旧账号残留文件与旧 GAIA 缓存并记录 `mounted_app_account_id`，
-///    以便 `Gemini.app` 启动后直接展示干净的首次登录页并在登录完成且 GAIA 落盘后由后台观察器自动核验绑定。
-pub fn prepare_live_session_for_stopped_app(
+/// 尝试直接利用本机 `Gemini Safe Storage / Gemini Keys` 主密钥，将 Swivox 已授权的原生 OAuth 凭据
+/// 加密写入 `~/Library/Application Support/com.google.GeminiMacOS/account_config` 与 `Data/user1/auth`，
+/// 并同步归档到 `app-sessions/<account_id>/`（含 GAIA ID 标记），实现零浏览器重登的一键直切。
+fn try_direct_inject_native_gemini_session(
+    app_sup: &Path,
+    acc: &GeminiAccount,
+    allow_keychain_prompt: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        acc.is_native_gemini_oauth(),
+        "账号未使用 Gemini.app 原生 OAuth 客户端凭据"
+    );
+    let rt = acc.token.refresh_token.trim();
+    anyhow::ensure!(!rt.is_empty(), "账号缺少 refresh_token");
+    let gaia_id = account_gaia_sub(acc).context("账号缺少 id_token.sub (GAIA ID)")?;
+
+    let creds_key = crate::argo_crypt::load_argo_credentials_key(allow_keychain_prompt)?;
+    let stored_input = crate::argo_crypt::ArgoStoredCredentialInput::native_gemini_default(
+        gaia_id.clone(),
+        acc.email.clone(),
+        rt.to_string(),
+        acc.token.id_token.clone(),
+        acc.name.clone(),
+    );
+    let plaintext = crate::argo_crypt::encode_stored_credential_data(&stored_input)?;
+    let nonce = crate::argo_crypt::random_gcm_nonce();
+    let auth_container =
+        crate::argo_crypt::encrypt_argo_credentials_container(&creds_key, &nonce, &plaintext)?;
+    let account_cfg_bytes = crate::argo_crypt::encode_account_manager_config(
+        crate::argo_crypt::DEFAULT_ARGO_USER_ALIAS,
+        crate::argo_crypt::CREDENTIAL_CONTEXT_PROD,
+    );
+
+    // 先彻底清空旧账号残留文件、旧 Cookie 与旧 GAIA 标记，再原子写入新账号原生凭据
+    clear_live_gemini_app_session_files();
+
+    let user_dir = app_sup
+        .join("Data")
+        .join(crate::argo_crypt::DEFAULT_ARGO_USER_ALIAS);
+    std::fs::create_dir_all(&user_dir)
+        .with_context(|| format!("创建 Gemini 账号数据目录失败: {}", user_dir.display()))?;
+    swivox_core::settings::atomic_write(&app_sup.join("account_config"), &account_cfg_bytes)
+        .context("写入 Gemini account_config 失败")?;
+    swivox_core::settings::atomic_write(&user_dir.join("auth"), &auth_container)
+        .context("写入 Gemini Data/user1/auth 加密凭据失败")?;
+
+    // 同步归档到该账号的保险库，后续同号热切完全无需再次读取钥匙串
+    let vault_dir = account_vault_dir(&acc.id);
+    let _ = snapshot_live_into_vault_dir(&vault_dir, &acc.id, Some(gaia_id), false);
+    Ok(())
+}
+
+/// 在 `Gemini.app` **已停止**的前提下，为目标账号挂载（优先恢复已验证保险库，其次钥匙串直写原生加密凭据，
+/// 最终兜底清空准备首次登录）原生客户端会话目录，并返回 `(结果枚举, 可选回退原因说明)`。
+pub fn prepare_live_session_for_stopped_app_with_note(
     state: &mut GeminiPluginState,
     target_account_id: &str,
-) -> anyhow::Result<SessionPrepareOutcome> {
+    allow_keychain_prompt: bool,
+) -> anyhow::Result<(SessionPrepareOutcome, Option<String>)> {
     let _ = sync_live_session_to_vault_inner(state, true, false);
 
     let Some(app_sup) = effective_gemini_app_support_dir() else {
         state.mounted_app_account_id = Some(target_account_id.to_string());
-        return Ok(SessionPrepareOutcome::NeedsInitialAppSignIn);
+        return Ok((SessionPrepareOutcome::NeedsInitialAppSignIn, None));
     };
     let live_http = effective_gemini_http_storages_dir();
     let target_vault = account_vault_dir(target_account_id);
+    let target_acc = state
+        .accounts
+        .iter()
+        .find(|a| a.id == target_account_id)
+        .cloned();
 
     // 恢复前再次核验目标保险库的 GAIA 身份，绝不把损坏或错绑的快照恢复给目标账号
-    if let Some(target_acc) = state.accounts.iter().find(|a| a.id == target_account_id)
+    if let Some(ref acc) = target_acc
         && target_vault.is_dir()
-        && !vault_matches_account_identity(&target_vault, target_acc)
+        && !vault_matches_account_identity(&target_vault, acc)
     {
         remove_vault_dir_contents(&target_vault);
     }
@@ -905,12 +971,39 @@ pub fn prepare_live_session_for_stopped_app(
             }
         }
         state.mounted_app_account_id = Some(target_account_id.to_string());
-        Ok(SessionPrepareOutcome::RestoredBoundSession)
-    } else {
-        clear_live_gemini_app_session_files();
-        state.mounted_app_account_id = Some(target_account_id.to_string());
-        Ok(SessionPrepareOutcome::NeedsInitialAppSignIn)
+        return Ok((SessionPrepareOutcome::RestoredBoundSession, None));
     }
+
+    // 保险库尚未绑定该账号时，优先尝试利用本机 Gemini Safe Storage 密钥直接加密写入原生凭据，实现免二次登录直切
+    let mut fallback_note = None;
+    if let Some(ref acc) = target_acc {
+        match try_direct_inject_native_gemini_session(&app_sup, acc, allow_keychain_prompt) {
+            Ok(()) => {
+                state.mounted_app_account_id = Some(target_account_id.to_string());
+                return Ok((SessionPrepareOutcome::DirectInjectedNativeSession, None));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("取消") || msg.contains("拒绝") || msg.contains("未解锁") {
+                    fallback_note = Some(msg);
+                }
+            }
+        }
+    }
+
+    clear_live_gemini_app_session_files();
+    state.mounted_app_account_id = Some(target_account_id.to_string());
+    Ok((SessionPrepareOutcome::NeedsInitialAppSignIn, fallback_note))
+}
+
+/// 在 `Gemini.app` **已停止**的前提下，为目标账号挂载原生客户端会话目录（兼容旧调用签名）。
+pub fn prepare_live_session_for_stopped_app(
+    state: &mut GeminiPluginState,
+    target_account_id: &str,
+) -> anyhow::Result<SessionPrepareOutcome> {
+    let (outcome, _) =
+        prepare_live_session_for_stopped_app_with_note(state, target_account_id, true)?;
+    Ok(outcome)
 }
 
 fn remove_vault_dir_contents(vault_dir: &Path) {

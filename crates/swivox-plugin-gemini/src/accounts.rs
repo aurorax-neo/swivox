@@ -34,8 +34,8 @@ use crate::quota::{
 };
 use crate::session_vault::{
     SessionPrepareOutcome, account_has_bound_app_session, clear_live_gemini_app_session_files,
-    live_app_has_authenticated_session, live_session_owner_account_id,
-    prepare_live_session_for_stopped_app, remove_account_session_vault,
+    extract_jwt_sub, live_app_has_authenticated_session, live_session_owner_account_id,
+    prepare_live_session_for_stopped_app_with_note, remove_account_session_vault,
     spawn_post_launch_session_watcher, sync_live_session_to_vault_non_destructive,
 };
 
@@ -104,6 +104,11 @@ pub fn set_gemini_accounts_path_for_tests(path: Option<PathBuf>) -> Option<PathB
 #[doc(hidden)]
 pub fn set_dot_gemini_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_DOT_GEMINI_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+fn is_test_thread_override_active() -> bool {
+    TEST_ACCOUNTS_PATH.with(|slot| slot.borrow().is_some())
+        || crate::session_vault::is_in_test_sandbox()
 }
 
 pub fn effective_gemini_accounts_path() -> PathBuf {
@@ -1115,7 +1120,9 @@ pub async fn launch_active_gemini_client(
 
     let active_acc = match candidate {
         Some(acc) if acc.is_native_gemini_oauth() => {
-            let fresh = ensure_fresh_gemini_account_token(&acc.id, false, None)
+            let need_id_token = !is_test_thread_override_active()
+                && extract_jwt_sub(acc.token.id_token.as_deref()).is_none();
+            let fresh = ensure_fresh_gemini_account_token(&acc.id, need_id_token, None)
                 .await
                 .unwrap_or(acc);
             let _ = sync_account_to_dot_gemini_files(&fresh);
@@ -1199,28 +1206,46 @@ pub async fn launch_active_gemini_client(
     }
 
     let app_is_stopped = !install.running || should_stop_first;
-    let mut account_injected = false;
-    let custom_path = {
+    let active_acc_id_for_prep = active_acc.as_ref().map(|a| a.id.clone());
+    let prep_task = move || {
         let _guard = state_lock().lock().ok();
         let mut state_mut = load_state_unlocked();
-        if let Some(ref acc) = active_acc {
+        let mut injected = false;
+        let mut prep_out = SessionPrepareOutcome::NeedsInitialAppSignIn;
+        if let Some(ref acc_id) = active_acc_id_for_prep {
             if state_mut.active_account_id.is_none() {
-                state_mut.active_account_id = Some(acc.id.clone());
+                state_mut.active_account_id = Some(acc_id.clone());
             }
             if app_is_stopped {
-                let prep = prepare_live_session_for_stopped_app(&mut state_mut, &acc.id)?;
-                account_injected = prep == SessionPrepareOutcome::RestoredBoundSession;
+                let (prep, _) =
+                    prepare_live_session_for_stopped_app_with_note(&mut state_mut, acc_id, true)?;
+                injected = prep.is_authenticated();
+                prep_out = prep;
                 save_state_unlocked(&state_mut)?;
             } else {
                 let changed = sync_live_session_to_vault_non_destructive(&mut state_mut, false);
                 if changed {
                     save_state_unlocked(&state_mut)?;
                 }
-                account_injected = account_has_bound_app_session(&acc.id, Some(&state_mut))
+                injected = account_has_bound_app_session(acc_id, Some(&state_mut))
                     && live_app_has_authenticated_session();
+                if injected {
+                    prep_out = SessionPrepareOutcome::RestoredBoundSession;
+                }
             }
         }
-        state_mut.custom_app_path.clone()
+        Ok::<(String, bool, SessionPrepareOutcome), anyhow::Error>((
+            state_mut.custom_app_path.clone(),
+            injected,
+            prep_out,
+        ))
+    };
+    let (custom_path, account_injected, _prep_outcome) = if is_test_thread_override_active() {
+        prep_task()?
+    } else {
+        tokio::task::spawn_blocking(prep_task)
+            .await
+            .context("准备 Gemini.app 会话凭据任务失败")??
     };
 
     let mut outcome = tokio::task::spawn_blocking(move || {
@@ -1268,7 +1293,9 @@ pub async fn switch_gemini_account(
         );
     }
 
-    let acc = ensure_fresh_gemini_account_token(account_id, false, None)
+    let need_id_token = !is_test_thread_override_active()
+        && extract_jwt_sub(target.token.id_token.as_deref()).is_none();
+    let acc = ensure_fresh_gemini_account_token(account_id, need_id_token, None)
         .await
         .unwrap_or(target);
 
@@ -1285,23 +1312,43 @@ pub async fn switch_gemini_account(
 
     let app_is_stopped = !install.running || (restart_app && install.found);
     let now = Utc::now().timestamp();
-    let (state_after, app_session_restored) = {
+    let acc_id_for_prep = acc.id.clone();
+    let allow_prompt = restart_app;
+    let switch_prep_task = move || {
         let _guard = state_lock().lock().ok();
         let mut state = load_state_unlocked();
-        let restored = if app_is_stopped {
-            let prep = prepare_live_session_for_stopped_app(&mut state, &acc.id)?;
-            prep == SessionPrepareOutcome::RestoredBoundSession
+        let (outcome, note) = if app_is_stopped {
+            prepare_live_session_for_stopped_app_with_note(
+                &mut state,
+                &acc_id_for_prep,
+                allow_prompt,
+            )?
         } else {
             let _ = sync_live_session_to_vault_non_destructive(&mut state, false);
-            account_has_bound_app_session(&acc.id, Some(&state))
+            let out = if account_has_bound_app_session(&acc_id_for_prep, Some(&state)) {
+                SessionPrepareOutcome::RestoredBoundSession
+            } else {
+                SessionPrepareOutcome::NeedsInitialAppSignIn
+            };
+            (out, None)
         };
-        state.active_account_id = Some(acc.id.clone());
-        if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == acc.id) {
+        state.active_account_id = Some(acc_id_for_prep.clone());
+        if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == acc_id_for_prep) {
             slot.last_used = now;
         }
         save_state_unlocked(&state)?;
-        (state, restored)
+        Ok::<(GeminiPluginState, SessionPrepareOutcome, Option<String>), anyhow::Error>((
+            state, outcome, note,
+        ))
     };
+    let (state_after, prep_outcome, fallback_note) = if is_test_thread_override_active() {
+        switch_prep_task()?
+    } else {
+        tokio::task::spawn_blocking(switch_prep_task)
+            .await
+            .context("切换 Gemini.app 会话凭据任务失败")??
+    };
+    let app_session_restored = prep_outcome.is_authenticated();
 
     let proxy = effective_proxy_for_gemini_account(Some(&acc), &state_after)?;
     let mut restarted_app = false;
@@ -1355,16 +1402,28 @@ pub async fn switch_gemini_account(
     }
 
     let main_window_sso_note = if restarted_app {
-        if app_session_restored {
-            format!(
+        match prep_outcome {
+            SessionPrepareOutcome::DirectInjectedNativeSession => format!(
+                "已通过本机钥匙串直写「{}」原生加密凭据、同步 ~/.gemini/ 并重启 Gemini.app，启动即已登录该账号{}。",
+                acc.email, bridge_suffix
+            ),
+            SessionPrepareOutcome::RestoredBoundSession => format!(
                 "已恢复「{}」的 Gemini.app 原生客户端登录态与 ~/.gemini/，并按隔离代理重启生效{}。",
                 acc.email, bridge_suffix
-            )
-        } else {
-            format!(
-                "已清空旧号并重启 Gemini.app{}：请在「登录 Gemini」窗口点击「登录」，并在浏览器中务必选择「{}」完成首次加密绑定（绑定后即可免登录热切）。",
-                bridge_suffix, acc.email
-            )
+            ),
+            SessionPrepareOutcome::NeedsInitialAppSignIn => {
+                if let Some(ref reason) = fallback_note {
+                    format!(
+                        "已清空旧号并重启 Gemini.app{}（{}，无法直写加密凭据）：下次切号在系统钥匙串弹窗点「始终允许」可实现免登录直切，或现在直接点「登录」并在浏览器选择「{}」完成绑定。",
+                        bridge_suffix, reason, acc.email
+                    )
+                } else {
+                    format!(
+                        "已清空旧号并重启 Gemini.app{}：请在「登录 Gemini」窗口点击「登录」，并在浏览器中务必选择「{}」完成首次加密绑定（绑定后即可免登录热切）。",
+                        bridge_suffix, acc.email
+                    )
+                }
+            }
         }
     } else {
         format!(

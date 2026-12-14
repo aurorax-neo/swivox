@@ -216,7 +216,7 @@ pub async fn launch_standard_plugin_target(
             "restartIfRunning": restart_if_running,
             "cleanConflict": clean_conflict,
         }),
-        Duration::from_secs(40),
+        Duration::from_secs(90),
     )
     .await;
 
@@ -410,7 +410,7 @@ pub async fn switch_standard_plugin_account(
             "accountId": account_id,
             "mode": mode,
         }),
-        Duration::from_secs(45),
+        Duration::from_secs(90),
     )
     .await;
     apply_action_result(&plugin_id, res).await

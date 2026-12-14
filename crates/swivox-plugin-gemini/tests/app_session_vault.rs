@@ -13,6 +13,11 @@ use swivox_plugin_gemini::accounts::{
     should_restart_running_app_on_launch, switch_gemini_account,
     sync_or_capture_live_gemini_session, sync_or_capture_live_gemini_session_detailed,
 };
+use swivox_plugin_gemini::argo_crypt::{
+    ArgoCredentialsKey, DEVICE_BIND_MODE_NONE, KEY_ID_CREDENTIALS, decode_stored_credential_data,
+    decrypt_argo_credentials_container, encode_argo_keystore_for_tests,
+    set_argo_keystore_bytes_for_tests,
+};
 use swivox_plugin_gemini::build_standard_gemini_accounts_snapshot;
 use swivox_plugin_gemini::oauth::GEMINI_MACOS_CLIENT_KEY;
 use swivox_plugin_gemini::process::set_force_gemini_stopped_for_tests;
@@ -548,6 +553,117 @@ async fn gaia_id_reconciles_misattributed_vault_prevents_wrong_signin_poisoning_
     assert!(!report_offline.live_authenticated);
     assert!(!legacy_unverified_b.exists());
 
+    set_live_gemini_gaia_id_for_tests(prev_gaia);
+    set_gemini_accounts_path_for_tests(prev_acc);
+    set_dot_gemini_dir_for_tests(prev_dot);
+    set_gemini_app_support_dir_for_tests(prev_sup);
+    set_gemini_http_storages_dir_for_tests(prev_http);
+    set_force_gemini_stopped_for_tests(prev_stopped);
+}
+
+#[tokio::test]
+async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_browser_signin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let accounts_path = tmp.path().join("plugin-data/accounts.json");
+    let dot_gemini_dir = tmp.path().join("dot-gemini");
+    let app_support_dir = tmp.path().join("Library/Application Support/com.google.GeminiMacOS");
+    let http_storages_dir = tmp.path().join("Library/HTTPStorages/com.google.GeminiMacOS");
+    let fake_custom_app = tmp.path().join("NonExistentGemini.app");
+
+    let key_bytes = [0x5au8; 32];
+    let ks_raw = encode_argo_keystore_for_tests(&[(KEY_ID_CREDENTIALS, 3, &key_bytes)]);
+    let creds_key = ArgoCredentialsKey {
+        version: 3,
+        key: key_bytes,
+    };
+
+    let prev_acc = set_gemini_accounts_path_for_tests(Some(accounts_path));
+    let prev_dot = set_dot_gemini_dir_for_tests(Some(dot_gemini_dir));
+    let prev_sup = set_gemini_app_support_dir_for_tests(Some(app_support_dir.clone()));
+    let prev_http = set_gemini_http_storages_dir_for_tests(Some(http_storages_dir.clone()));
+    let prev_stopped = set_force_gemini_stopped_for_tests(Some(true));
+    let prev_gaia = set_live_gemini_gaia_id_for_tests(Some(None));
+    let prev_ks = set_argo_keystore_bytes_for_tests(Some(Some(ks_raw)));
+
+    let acc_a = make_native_account_with_gaia(
+        "acc-aurora",
+        "aurorax.own@gmail.com",
+        Some("111309884666694655653"),
+    );
+    let acc_b = make_native_account_with_gaia(
+        "acc-marques",
+        "marquestarik340@gmail.com",
+        Some("112239466072982902756"),
+    );
+    let acc_c = make_native_account_with_gaia(
+        "acc-charlie",
+        "charlie@gmail.com",
+        Some("113333333333333333333"),
+    );
+
+    save_gemini_state(&GeminiPluginState {
+        active_account_id: Some(acc_a.id.clone()),
+        mounted_app_account_id: None,
+        accounts: vec![acc_a.clone(), acc_b.clone(), acc_c.clone()],
+        custom_app_path: fake_custom_app.display().to_string(),
+        launch_proxy_mode: "direct".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. 两个账号均未曾登录过 Gemini.app，UI 应展示「支持一键钥匙串直写热切」
+    let snap0 = build_standard_gemini_accounts_snapshot();
+    assert!(
+        snap0.accounts[0]
+            .extra_meta
+            .iter()
+            .any(|m| m.contains("支持一键钥匙串直写热切")),
+        "extra_meta={:?}",
+        snap0.accounts[0].extra_meta
+    );
+
+    // 2. 直接切到 A：自动通过 ArgoLib AES-256-GCM 写入 account_config(18B) + Data/user1/auth 并归档保险库
+    let sw_a = switch_gemini_account(&acc_a.id, false).await.unwrap();
+    assert!(sw_a.app_session_restored);
+    assert_eq!(std::fs::read(app_support_dir.join("account_config")).unwrap().len(), 18);
+    let ct_a = std::fs::read(app_support_dir.join("Data/user1/auth")).unwrap();
+    let pt_a = decrypt_argo_credentials_container(&creds_key, &ct_a).unwrap();
+    let cred_a = decode_stored_credential_data(&pt_a).unwrap();
+    assert_eq!(cred_a.gaia_id, "111309884666694655653");
+    assert_eq!(cred_a.email, "aurorax.own@gmail.com");
+    assert_eq!(cred_a.refresh_token, "1//0g_rt_acc-aurora");
+    assert!(cred_a.is_fst);
+    assert_eq!(cred_a.device_bind_mode, DEVICE_BIND_MODE_NONE);
+    assert!(account_has_bound_app_session(&acc_a.id, None));
+
+    // 3. 直接切到未绑定过的 B：自动直写 B 的加密凭据，零浏览器重登
+    let sw_b = switch_gemini_account(&acc_b.id, false).await.unwrap();
+    assert!(sw_b.app_session_restored);
+    let ct_b = std::fs::read(app_support_dir.join("Data/user1/auth")).unwrap();
+    let pt_b = decrypt_argo_credentials_container(&creds_key, &ct_b).unwrap();
+    let cred_b = decode_stored_credential_data(&pt_b).unwrap();
+    assert_eq!(cred_b.gaia_id, "112239466072982902756");
+    assert_eq!(cred_b.email, "marquestarik340@gmail.com");
+    assert_eq!(cred_b.refresh_token, "1//0g_rt_acc-marques");
+    assert!(account_has_bound_app_session(&acc_b.id, None));
+
+    // 4. 即使后续不再访问钥匙串，已归档的 A 与 B 之间仍可直接从保险库免弹窗热切
+    set_argo_keystore_bytes_for_tests(Some(None));
+    let sw_a_again = switch_gemini_account(&acc_a.id, false).await.unwrap();
+    assert!(sw_a_again.app_session_restored);
+    let ct_a2 = std::fs::read(app_support_dir.join("Data/user1/auth")).unwrap();
+    let cred_a2 =
+        decode_stored_credential_data(&decrypt_argo_credentials_container(&creds_key, &ct_a2).unwrap())
+            .unwrap();
+    assert_eq!(cred_a2.email, "aurorax.own@gmail.com");
+
+    // 5. 若钥匙串拒绝访问且目标 C 无保险库：优雅回退到干净的首次登录状态，不崩溃不残留 A 凭据
+    let sw_c = switch_gemini_account(&acc_c.id, false).await.unwrap();
+    assert!(!sw_c.app_session_restored);
+    assert!(!app_support_dir.join("Data/user1/auth").exists());
+    assert!(!app_support_dir.join("account_config").exists());
+
+    set_argo_keystore_bytes_for_tests(prev_ks);
     set_live_gemini_gaia_id_for_tests(prev_gaia);
     set_gemini_accounts_path_for_tests(prev_acc);
     set_dot_gemini_dir_for_tests(prev_dot);

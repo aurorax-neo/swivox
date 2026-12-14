@@ -98,13 +98,13 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.6",
+      "version": "0.3.7",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
-      "releaseTag": "plugin-gemini-v0.3.6",
-      "changelogZh": "彻底修复 Gemini.app 多账号切换错绑与未生效问题：通过比对客户端实时 GAIA ID 与账号 id_token.sub 权威识别当前登录账号、自动自愈历史误归属会话保险库、切号前清空旧 GAIA 缓存并核验恢复目标身份，同时在浏览器选错 Google 账号时主动拦截防污染并在界面明确提示。",
-      "changelogEn": "Fix Gemini.app multi-account switching and session mis-attribution: verify live client GAIA ID against OAuth id_token.sub, self-heal mis-attributed session vaults automatically, clear stale GAIA state on switch, validate vault identity before restore, and surface mismatch warnings if the wrong Google account is signed in.",
+      "releaseTag": "plugin-gemini-v0.3.7",
+      "changelogZh": "支持 Gemini.app 原生加密凭据一键直写切换：通过 macOS 官方钥匙串读取 Gemini Safe Storage 主密钥（仅驻留内存，首次点「始终允许」），按 ArgoLib 原生 AES-256-GCM 容器格式直接生成 account_config 与 Data/user1/auth，点击「切换并重启」即直达目标账号已登录状态，无需在客户端逐个重新浏览器登录。",
+      "changelogEn": "Direct native Gemini.app credential injection on account switch: reads Gemini Safe Storage master key via macOS Keychain (RAM-only, one-time Always Allow) and writes native ArgoLib AES-256-GCM Data/user1/auth + account_config directly from Swivox OAuth tokens for true 1-click zero-login account switching.",
       "summaryZh": "Google Gemini 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、全平台 ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
       "summaryEn": "Google Gemini desktop client & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota, encrypted session hot-switching, cross-platform ProxyBridge no-TUN transparent proxy, MCP & Skills.",
       "capabilitiesZh": [
@@ -130,10 +130,10 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.6/swivox-plugin-gemini-v0.3.6-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.7/swivox-plugin-gemini-v0.3.7-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.6/swivox-plugin-gemini-v0.3.6-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.7/swivox-plugin-gemini-v0.3.7-macos-x64.zip"
         }
       }
     }

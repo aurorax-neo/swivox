@@ -1,3 +1,4 @@
+pub mod aead;
 pub mod aggregate_catalog;
 pub mod agent_cache;
 pub mod antigravity;

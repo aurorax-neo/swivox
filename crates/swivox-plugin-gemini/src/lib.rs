@@ -8,6 +8,7 @@
 //! - `~/.gemini/config/skills/` 技能仓库安装、启停软链与备份恢复
 
 pub mod accounts;
+pub mod argo_crypt;
 pub mod mcp;
 pub mod oauth;
 pub mod process;
@@ -46,6 +47,7 @@ use crate::accounts::{
     sync_or_capture_live_gemini_session_detailed, sync_running_proxy_bridge_for_current_state,
     update_cached_quota_from_lamplighter,
 };
+use crate::argo_crypt::gemini_safe_storage_available_silent;
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
 use crate::proxy_bridge::{
@@ -59,8 +61,9 @@ use crate::proxy_bridge::{
 };
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
 use crate::session_vault::{
-    account_has_bound_app_session, effective_app_sessions_root, live_app_has_authenticated_session,
-    live_session_owner_account_id, purge_all_session_vaults, read_live_gemini_app_gaia_id,
+    account_has_bound_app_session, effective_app_sessions_root, extract_jwt_sub,
+    live_app_has_authenticated_session, live_session_owner_account_id, purge_all_session_vaults,
+    read_live_gemini_app_gaia_id,
 };
 use crate::skills::GeminiSkillsSnapshot;
 
@@ -503,10 +506,16 @@ fn map_gemini_account_to_standard(
     }
 
     let mut extra_meta = Vec::new();
+    let can_direct_inject = is_native
+        && extract_jwt_sub(acc.token.id_token.as_deref()).is_some()
+        && !acc.token.refresh_token.trim().is_empty()
+        && gemini_safe_storage_available_silent();
     if is_live_client_account && session_bound {
         extra_meta.push("Gemini.app 当前登录（已绑定 · 免登录热切）".to_string());
     } else if session_bound {
         extra_meta.push("Gemini.app 会话：已绑定（免登录热切）".to_string());
+    } else if can_direct_inject {
+        extra_meta.push("Gemini.app 切换：支持一键钥匙串直写热切".to_string());
     } else {
         extra_meta.push("Gemini.app 会话：待首次客户端内登录绑定".to_string());
     }
@@ -775,10 +784,22 @@ fn build_gemini_proxy_bridge_custom_card(
                 acc.email
             )
         }
-        Some(acc) => format!(
-            "待首次登录绑定「{}」· 代理就绪后点「启动 Gemini.app 并登录绑定」，在浏览器选择「{}」登录",
-            acc.email, acc.email
-        ),
+        Some(acc) => {
+            if acc.is_native_gemini_oauth()
+                && extract_jwt_sub(acc.token.id_token.as_deref()).is_some()
+                && gemini_safe_storage_available_silent()
+            {
+                format!(
+                    "就绪：点「切换并重启」或「启动 Gemini.app」将自动通过本机钥匙串直写「{}」加密凭据（首次弹窗点「始终允许」即可免登录直达）",
+                    acc.email
+                )
+            } else {
+                format!(
+                    "待首次登录绑定「{}」· 代理就绪后点「启动 Gemini.app 并登录绑定」，在浏览器选择「{}」登录",
+                    acc.email, acc.email
+                )
+            }
+        }
     };
 
     let mut info_rows = vec![

@@ -521,16 +521,34 @@ pub async fn invoke_standard_plugin_custom_action(
 
 // ==================== 标准插件 MCP 命令 ====================
 
+fn pick_mcp_sync_note(snap: &StandardMcpSnapshot, fallback_zh: String, fallback_en: String) -> String {
+    match (
+        snap.last_sync_note_zh.as_deref().filter(|s| !s.trim().is_empty()),
+        snap.last_sync_note_en.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(zh), en_opt) => pick_lang_msg(zh, en_opt.unwrap_or(zh)),
+        (None, Some(en)) => en.to_string(),
+        (None, None) => pick_lang_msg(&fallback_zh, &fallback_en),
+    }
+}
+
 pub async fn load_standard_plugin_mcp(plugin_id: String) -> CommandResult<StandardMcpPayload> {
     match call_plugin_rpc::<StandardMcpSnapshot>(
         &plugin_id,
         "mcp.snapshot",
         json!({}),
-        Duration::from_secs(10),
+        Duration::from_secs(25),
     )
     .await
     {
-        Ok(snap) => ok("已加载 MCP 配置。", StandardMcpPayload { mcp: Some(snap) }),
+        Ok(snap) => {
+            let msg = pick_mcp_sync_note(
+                &snap,
+                "已加载 MCP 配置。".to_string(),
+                "Loaded MCP configuration.".to_string(),
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
@@ -544,14 +562,18 @@ pub async fn upsert_standard_plugin_mcp(
         &plugin_id,
         "mcp.upsert",
         json!({ "server": entry }),
-        Duration::from_secs(10),
+        Duration::from_secs(25),
     )
     .await
     {
-        Ok(snap) => ok(
-            format!("已保存 MCP Server：{id}"),
-            StandardMcpPayload { mcp: Some(snap) },
-        ),
+        Ok(snap) => {
+            let msg = pick_mcp_sync_note(
+                &snap,
+                format!("已保存 MCP Server：{id}"),
+                format!("Saved MCP Server: {id}"),
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
@@ -565,18 +587,26 @@ pub async fn toggle_standard_plugin_mcp(
         &plugin_id,
         "mcp.toggle",
         json!({ "id": server_id, "enabled": enabled }),
-        Duration::from_secs(10),
+        Duration::from_secs(25),
     )
     .await
     {
-        Ok(snap) => ok(
-            if enabled {
-                format!("已启用 MCP Server：{server_id}")
-            } else {
-                format!("已停用 MCP Server：{server_id}")
-            },
-            StandardMcpPayload { mcp: Some(snap) },
-        ),
+        Ok(snap) => {
+            let msg = pick_mcp_sync_note(
+                &snap,
+                if enabled {
+                    format!("已启用 MCP Server：{server_id}")
+                } else {
+                    format!("已停用 MCP Server：{server_id}")
+                },
+                if enabled {
+                    format!("Enabled MCP Server: {server_id}")
+                } else {
+                    format!("Disabled MCP Server: {server_id}")
+                },
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
@@ -589,12 +619,15 @@ pub async fn delete_standard_plugin_mcp(
         &plugin_id,
         "mcp.delete",
         json!({ "id": server_id }),
-        Duration::from_secs(10),
+        Duration::from_secs(15),
     )
     .await
     {
         Ok(snap) => ok(
-            format!("已删除 MCP Server：{server_id}"),
+            pick_lang_msg(
+                &format!("已删除 MCP Server：{server_id}"),
+                &format!("Deleted MCP Server: {server_id}"),
+            ),
             StandardMcpPayload { mcp: Some(snap) },
         ),
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
@@ -609,14 +642,18 @@ pub async fn install_standard_plugin_mcp_preset(
         &plugin_id,
         "mcp.install_preset",
         json!({ "presetId": preset_id }),
-        Duration::from_secs(10),
+        Duration::from_secs(25),
     )
     .await
     {
-        Ok(snap) => ok(
-            format!("已一键挂载内置 MCP Server：{preset_id}"),
-            StandardMcpPayload { mcp: Some(snap) },
-        ),
+        Ok(snap) => {
+            let msg = pick_mcp_sync_note(
+                &snap,
+                format!("已一键挂载内置 MCP Server：{preset_id}"),
+                format!("Mounted bundled MCP Server: {preset_id}"),
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }
@@ -629,14 +666,54 @@ pub async fn import_standard_plugin_mcp_json(
         &plugin_id,
         "mcp.import_json",
         json!({ "rawJson": raw_json }),
-        Duration::from_secs(10),
+        Duration::from_secs(35),
     )
     .await
     {
-        Ok(snap) => ok(
-            "已批量导入 MCP Server JSON 配置。",
-            StandardMcpPayload { mcp: Some(snap) },
-        ),
+        Ok(snap) => {
+            let msg = pick_mcp_sync_note(
+                &snap,
+                "已批量导入 MCP Server JSON 配置。".to_string(),
+                "Imported MCP Server JSON configuration.".to_string(),
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
+        Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
+    }
+}
+
+pub async fn sync_standard_plugin_mcp_tools(
+    plugin_id: String,
+    server_id: Option<String>,
+    restart_client: bool,
+) -> CommandResult<StandardMcpPayload> {
+    let timeout = if restart_client {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(35)
+    };
+    match call_plugin_rpc::<StandardMcpSnapshot>(
+        &plugin_id,
+        "mcp.sync_tools",
+        json!({
+            "id": server_id,
+            "restartClient": restart_client,
+        }),
+        timeout,
+    )
+    .await
+    {
+        Ok(snap) => {
+            if restart_client {
+                sync_single_plugin_caches(&plugin_id).await;
+            }
+            let msg = pick_mcp_sync_note(
+                &snap,
+                "已同步 MCP 工具清单。".to_string(),
+                "Synced MCP tool metadata.".to_string(),
+            );
+            ok(msg, StandardMcpPayload { mcp: Some(snap) })
+        }
         Err(err) => failed(format!("{err:#}"), StandardMcpPayload { mcp: None }),
     }
 }

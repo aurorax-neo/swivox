@@ -52,8 +52,10 @@ impl GeminiMcpView {
         let env_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("KEY=VALUE（每行一条环境变量，可选）")
         });
-        let url_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/mcp"));
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("http://127.0.0.1:28766/mcp（主对话需本地回环地址）"))
+        });
         let headers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Authorization=Bearer xxx（每行一条请求头，可选）")
@@ -182,6 +184,7 @@ impl GeminiMcpView {
             headers,
             enabled: self.enabled,
             bundled_helper: false,
+            ..Default::default()
         }
     }
 
@@ -370,12 +373,13 @@ impl GeminiMcpView {
 impl Render for GeminiMcpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_seed_if_needed(window, cx);
-        let (snap, query, lang) = {
+        let (snap, query, lang, syncing) = {
             let s = self.store.read(cx);
             (
                 s.std_mcp_snapshot.clone(),
                 s.std_mcp_search_query.clone(),
                 s.prefs.language,
+                s.std_mcp_syncing,
             )
         };
 
@@ -384,6 +388,17 @@ impl Render for GeminiMcpView {
             .map(|s| s.config_path.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "mcp_config.json".to_string());
+        let supports_schema_sync = snap
+            .as_ref()
+            .is_some_and(|s| s.supports_schema_sync);
+        let client_running = snap.as_ref().is_some_and(|s| s.client_running);
+        let banner_tip = snap.as_ref().and_then(|s| {
+            if lang == Language::En {
+                s.banner_tip_en.clone().or_else(|| s.banner_tip_zh.clone())
+            } else {
+                s.banner_tip_zh.clone().or_else(|| s.banner_tip_en.clone())
+            }
+        });
         let presets = snap
             .as_ref()
             .map(|s| s.presets.clone())
@@ -492,10 +507,12 @@ impl Render for GeminiMcpView {
                 .map(|srv| {
                     let sid_sw = srv.id.clone();
                     let sid_del = srv.id.clone();
+                    let sid_sync = srv.id.clone();
                     let entry_edit = srv.clone();
                     let st_sw = self.store.clone();
                     let st_edit = self.store.clone();
                     let st_del = self.store.clone();
+                    let st_sync_one = self.store.clone();
                     let is_http = srv.transport.eq_ignore_ascii_case("http");
                     let summary = if is_http {
                         srv.url.clone()
@@ -503,6 +520,28 @@ impl Render for GeminiMcpView {
                         srv.command.clone()
                     } else {
                         format!("{} {}", srv.command, srv.args.join(" "))
+                    };
+                    let status_badge_label = if lang == Language::En {
+                        srv.status_badge_en
+                            .clone()
+                            .or_else(|| srv.status_badge_zh.clone())
+                    } else {
+                        srv.status_badge_zh
+                            .clone()
+                            .or_else(|| srv.status_badge_en.clone())
+                    };
+                    let status_tone = srv.status_tone.as_deref().unwrap_or("secondary");
+                    let status_badge_el = status_badge_label.map(|lbl| match status_tone {
+                        "good" => AppBadge::good(lbl),
+                        "warn" => AppBadge::warn(lbl),
+                        "bad" => AppBadge::bad(lbl),
+                        "info" => AppBadge::info(lbl),
+                        _ => AppBadge::secondary(lbl),
+                    });
+                    let warning_text = if lang == Language::En {
+                        srv.warning_en.clone().or_else(|| srv.warning_zh.clone())
+                    } else {
+                        srv.warning_zh.clone().or_else(|| srv.warning_en.clone())
                     };
                     let initial = srv
                         .id
@@ -561,7 +600,8 @@ impl Render for GeminiMcpView {
                                                 }))
                                                 .when(srv.bundled_helper, |r| {
                                                     r.child(AppBadge::info("Bundled Helper"))
-                                                }),
+                                                })
+                                                .when_some(status_badge_el, |r, b| r.child(b)),
                                         )
                                         .child(
                                             div()
@@ -569,7 +609,15 @@ impl Render for GeminiMcpView {
                                                 .truncate()
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(summary),
-                                        ),
+                                        )
+                                        .when_some(warning_text, |col, warn_msg| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().warning)
+                                                    .child(warn_msg),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
@@ -592,6 +640,25 @@ impl Render for GeminiMcpView {
                                         });
                                     }),
                                 )
+                                .when(supports_schema_sync, |row| {
+                                    row.child(
+                                        AppButton::new(SharedString::from(format!(
+                                            "std-mcp-sync-{}",
+                                            srv.id
+                                        )))
+                                        .ghost()
+                                        .small_icon()
+                                        .disabled(syncing)
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip(t("探测并同步工具清单"))
+                                        .on_click(move |_, _, cx| {
+                                            let id = sid_sync.clone();
+                                            st_sync_one.update(cx, |s, cx| {
+                                                s.sync_standard_mcp_tools(Some(id), false, cx)
+                                            });
+                                        }),
+                                    )
+                                })
                                 .child(
                                     AppButton::new(SharedString::from(format!(
                                         "std-mcp-edit-{}",
@@ -637,6 +704,8 @@ impl Render for GeminiMcpView {
         let st_new = self.store.clone();
         let st_imp = self.store.clone();
         let st_ref = self.store.clone();
+        let st_sync_all = self.store.clone();
+        let st_sync_restart = self.store.clone();
 
         div()
             .v_flex()
@@ -672,12 +741,51 @@ impl Render for GeminiMcpView {
                                 AppButton::new("std-mcp-refresh")
                                     .outline()
                                     .small()
+                                    .disabled(syncing)
                                     .icon(IconName::RefreshCw)
                                     .label(t("刷新"))
                                     .on_click(move |_, _, cx| {
                                         st_ref.update(cx, |s, cx| s.refresh_standard_mcp(cx));
                                     }),
                             )
+                            .when(supports_schema_sync && total_server_count > 0, |bar| {
+                                bar.child(
+                                    AppButton::new("std-mcp-sync-all")
+                                        .outline()
+                                        .small()
+                                        .disabled(syncing)
+                                        .icon(IconName::RefreshCw)
+                                        .label(if syncing {
+                                            t("同步中...")
+                                        } else {
+                                            t("同步工具")
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_sync_all.update(cx, |s, cx| {
+                                                s.sync_standard_mcp_tools(None, false, cx)
+                                            });
+                                        }),
+                                )
+                                .when(client_running, |bar2| {
+                                    bar2.child(
+                                        AppButton::new("std-mcp-sync-restart")
+                                            .secondary()
+                                            .small()
+                                            .disabled(syncing)
+                                            .icon(IconName::RefreshCw)
+                                            .label(if syncing {
+                                                t("同步中...")
+                                            } else {
+                                                t("同步并重启生效")
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                st_sync_restart.update(cx, |s, cx| {
+                                                    s.sync_standard_mcp_tools(None, true, cx)
+                                                });
+                                            }),
+                                    )
+                                })
+                            })
                             .child(
                                 AppButton::new("std-mcp-open-import")
                                     .outline()
@@ -705,6 +813,20 @@ impl Render for GeminiMcpView {
                             ),
                     ),
             )
+            .when_some(banner_tip, |root, tip| {
+                root.child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(cx.theme().secondary.opacity(0.24))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tip),
+                )
+            })
             .child(panel_card(
                 cx,
                 div()

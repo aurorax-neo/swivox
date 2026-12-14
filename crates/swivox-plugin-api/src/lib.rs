@@ -827,6 +827,21 @@ pub struct StandardMcpServerEntry {
     pub enabled: bool,
     #[serde(default)]
     pub bundled_helper: bool,
+    /// 客户端本地工具元数据缓存中已同步的工具数量（例如 `Gemini.app` 的 `ZSUPPORTEDOPERATIONSDATA`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_tool_count: Option<usize>,
+    /// 状态徽章文案（中文 / 英文）与色调（`"good"` | `"warn"` | `"bad"` | `"info"` | `"secondary"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_badge_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_badge_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_tone: Option<String>,
+    /// 条目级告警或使用提示（如非回环 HTTP URL、待启动服务以同步工具清单、与内置 1P ID 冲突等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_en: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +866,22 @@ pub struct StandardMcpSnapshot {
     pub presets: Vec<StandardMcpBundledPreset>,
     #[serde(default)]
     pub raw_json: String,
+    /// 插件是否支持探测 MCP `tools/list` 并同步客户端工具元数据缓存（`mcp.sync_tools`）。
+    #[serde(default)]
+    pub supports_schema_sync: bool,
+    /// 目标宿主客户端当前是否正在运行（用于提示「同步并重启生效」）。
+    #[serde(default)]
+    pub client_running: bool,
+    /// 顶部客户端 MCP 生效机制提示横幅（可选，仅在插件提供时渲染）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_tip_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_tip_en: Option<String>,
+    /// 最近一次保存 / 切换 / 同步工具清单的结果摘要（供后端通知直接使用更精准的提示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_note_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_note_en: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

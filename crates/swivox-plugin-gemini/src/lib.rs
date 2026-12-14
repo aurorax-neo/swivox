@@ -1181,6 +1181,12 @@ fn map_gemini_mcp_to_standard(snap: GeminiMcpSnapshot) -> StandardMcpSnapshot {
                 cwd: (!s.cwd.trim().is_empty()).then_some(s.cwd),
                 enabled: s.enabled,
                 bundled_helper: s.bundled_helper,
+                synced_tool_count: s.synced_tool_count,
+                status_badge_zh: s.status_badge_zh,
+                status_badge_en: s.status_badge_en,
+                status_tone: s.status_tone,
+                warning_zh: s.warning_zh,
+                warning_en: s.warning_en,
             })
             .collect(),
         presets: snap
@@ -1197,6 +1203,18 @@ fn map_gemini_mcp_to_standard(snap: GeminiMcpSnapshot) -> StandardMcpSnapshot {
             })
             .collect(),
         raw_json: snap.raw_json,
+        supports_schema_sync: true,
+        client_running: snap.client_running,
+        banner_tip_zh: Some(
+            "生效提示：① Gemini.app 仅在启动时加载已同步的工具元数据，新增/修改 MCP 后请确保服务正在运行并点击「同步并重启客户端」（HTTP 类型主对话仅支持 127.0.0.1 / localhost 本地回环）；② 对话时请切换至「任务（Task）模式」或 Code Mode，普通快速问答模式不挂载本地 MCP，手打 @名称 纯文本不会触发挂载。"
+                .to_string(),
+        ),
+        banner_tip_en: Some(
+            "Notes: (1) Gemini.app loads synced tool metadata at startup — ensure your MCP server is running and click 'Sync & Restart Client' after changes (HTTP servers in main chat must use 127.0.0.1 / localhost); (2) Local MCP tools run only in Task / Agent mode or Code Mode, and typing literal '@name' text does not mount a server."
+                .to_string(),
+        ),
+        last_sync_note_zh: snap.last_sync_note_zh,
+        last_sync_note_en: snap.last_sync_note_en,
     }
 }
 
@@ -1230,6 +1248,7 @@ fn map_standard_mcp_entry_to_gemini(entry: StandardMcpServerEntry) -> GeminiMcpS
             .collect(),
         enabled: entry.enabled,
         bundled_helper: entry.bundled_helper,
+        ..Default::default()
     }
 }
 
@@ -1293,6 +1312,10 @@ fn gemini_lifecycle_op_lock() -> &'static tokio::sync::Mutex<()> {
 fn is_mutating_lifecycle_rpc(method: &str, params: &Value) -> bool {
     match method {
         "host.launch" | "host.stop" | "lifecycle.purge_data" | "accounts.switch" => true,
+        "mcp.sync_tools" => params
+            .get("restartClient")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         "custom.invoke" => matches!(
             params.get("actionId").and_then(Value::as_str).unwrap_or(""),
             "launch_for_session_binding"
@@ -2170,17 +2193,18 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
             }
             "mcp.snapshot" => {
                 let custom = load_gemini_state().custom_app_path;
-                let snap = crate::mcp::load_gemini_mcp_snapshot(Some(&custom))?;
+                let snap = crate::mcp::load_and_heal_gemini_mcp_snapshot(Some(&custom)).await?;
                 Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
             }
             "mcp.upsert" => {
                 let custom = load_gemini_state().custom_app_path;
                 let entry_val = params.get("server").cloned().unwrap_or(params);
                 let std_entry: StandardMcpServerEntry = serde_json::from_value(entry_val)?;
-                let snap = crate::mcp::upsert_gemini_mcp_server(
+                let snap = crate::mcp::upsert_and_sync_gemini_mcp_server(
                     map_standard_mcp_entry_to_gemini(std_entry),
                     Some(&custom),
-                )?;
+                )
+                .await?;
                 Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
             }
             "mcp.toggle" => {
@@ -2191,7 +2215,8 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 let snap =
-                    crate::mcp::set_gemini_mcp_server_enabled(id, enabled, Some(&custom))?;
+                    crate::mcp::toggle_and_sync_gemini_mcp_server(id, enabled, Some(&custom))
+                        .await?;
                 Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
             }
             "mcp.delete" => {
@@ -2206,7 +2231,9 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .get("presetId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let snap = crate::mcp::install_bundled_mcp_preset(preset_id, Some(&custom))?;
+                let snap =
+                    crate::mcp::install_and_sync_bundled_mcp_preset(preset_id, Some(&custom))
+                        .await?;
                 Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
             }
             "mcp.import_json" => {
@@ -2215,7 +2242,24 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .get("rawJson")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let snap = crate::mcp::import_gemini_mcp_json(raw_json, Some(&custom))?;
+                let snap =
+                    crate::mcp::import_and_sync_gemini_mcp_json(raw_json, Some(&custom)).await?;
+                Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
+            }
+            "mcp.sync_tools" => {
+                let custom = load_gemini_state().custom_app_path;
+                let target_id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let restart_client = params
+                    .get("restartClient")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let snap =
+                    crate::mcp::sync_gemini_mcp_tools(target_id, restart_client, Some(&custom))
+                        .await?;
                 Ok(serde_json::to_value(map_gemini_mcp_to_standard(snap))?)
             }
             "skills.snapshot" => {
@@ -2608,6 +2652,203 @@ mod tests {
         assert_eq!(load_gemini_mcp_snapshot(None).unwrap().servers.len(), 3);
 
         set_gemini_mcp_config_path_for_tests(prev);
+    }
+
+    #[test]
+    fn probes_loopback_http_mcp_and_hydrates_swiftdata_operations_without_touching_1p_rows() {
+        use swivox_core::rusqlite::{Connection, params};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::mcp::{
+            convert_mcp_tools_json_to_operations, delete_swiftdata_mcp_server_at,
+            is_gemini_loopback_http_url, parse_mcp_http_rpc_body,
+            set_gemini_mcp_swiftdata_store_path_for_tests, upsert_and_sync_gemini_mcp_server,
+        };
+
+        assert!(is_gemini_loopback_http_url("http://127.0.0.1:28766/mcp"));
+        assert!(is_gemini_loopback_http_url("http://localhost:8080/mcp"));
+        assert!(is_gemini_loopback_http_url("http://[::1]:9000/mcp"));
+        assert!(!is_gemini_loopback_http_url("https://mcp.example.com/sse"));
+
+        // 验证 SSE Streamable HTTP 帧解析
+        let sse_frame = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\r\n\r\n";
+        let parsed_sse = parse_mcp_http_rpc_body(sse_frame, 2).expect("parse SSE JSON-RPC");
+        assert_eq!(parsed_sse["id"], 2);
+
+        // 验证 McpOperationInfo 序列化精确键名（尤其 inputSchemaJSON 大写 JSON）
+        let ops = convert_mcp_tools_json_to_operations(&[serde_json::json!({
+            "name": "read_file",
+            "description": "Read file contents",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+        })]);
+        assert_eq!(ops.len(), 1);
+        let serialized = serde_json::to_value(&ops[0]).unwrap();
+        assert_eq!(serialized["name"], "read_file");
+        assert_eq!(serialized["readOnlyHint"], true);
+        assert_eq!(serialized["destructiveHint"], false);
+        assert!(
+            serialized["inputSchemaJSON"]
+                .as_str()
+                .unwrap()
+                .contains("\"path\"")
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let mcp_path = tmp.path().join(".gemini/config/mcp_config.json");
+        let store_path = tmp.path().join("Data/custom-local-mcp-servers.store");
+        std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+
+        // 构造对齐 Gemini.app SwiftData 的 SQLite 表结构与 1P 内置行（git, ZISBUNDLED=1）
+        {
+            let conn = Connection::open(&store_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_SUPER INTEGER, Z_MAX INTEGER);
+                 INSERT INTO Z_PRIMARYKEY VALUES (1, 'PersistentCustomLocalMcpServer', 0, 8);
+                 CREATE TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER (
+                     Z_PK INTEGER PRIMARY KEY,
+                     Z_ENT INTEGER,
+                     Z_OPT INTEGER,
+                     ZISBUNDLED INTEGER,
+                     ZCOMMAND VARCHAR,
+                     ZID VARCHAR,
+                     ZNAME VARCHAR,
+                     ZSERVERDESCRIPTION VARCHAR,
+                     ZARGUMENTS BLOB,
+                     ZENVIRONMENTVARIABLES BLOB,
+                     ZSANDBOXCONFIGDATA BLOB,
+                     ZSUPPORTEDOPERATIONSDATA BLOB
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES (1, 1, 1, 1, 'git_mcp_server', 'git', 'Git', '1P rule', X'7B7D', X'7B7D', X'', ?1)",
+                params![br#"[{"name":"git_status","readOnlyHint":true}]"#.to_vec()],
+            )
+            .unwrap();
+        }
+
+        let prev_mcp = set_gemini_mcp_config_path_for_tests(Some(mcp_path));
+        let prev_store = set_gemini_mcp_swiftdata_store_path_for_tests(Some(store_path.clone()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((hdrs, body)) = text.split_once("\r\n\r\n") {
+                            let expected_len = hdrs
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= expected_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw);
+                    let body_json = if req_text.contains("\"initialize\"") {
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"instructions":"Local HTML1 workspace tools"}}"#
+                    } else if req_text.contains("\"tools/list\"") {
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"server_info","description":"Server metadata","annotations":{"readOnlyHint":true,"destructiveHint":false},"inputSchema":{"type":"object","properties":{}}},{"name":"exec_command","description":"Execute command","annotations":{"readOnlyHint":false,"destructiveHint":true},"inputSchema":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}]}}"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-demo\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_json.len(),
+                        body_json
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let snap = upsert_and_sync_gemini_mcp_server(
+                GeminiMcpServerEntry {
+                    id: "html1".to_string(),
+                    transport: McpTransport::Http,
+                    url: format!("http://{addr}/mcp"),
+                    enabled: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("upsert and sync html1");
+
+            server_task.abort();
+
+            let html1 = snap.servers.iter().find(|s| s.id == "html1").unwrap();
+            assert_eq!(html1.synced_tool_count, Some(2));
+            assert_eq!(html1.status_tone.as_deref(), Some("good"));
+
+            // 校验 SwiftData 表已写入 Z_PK=9 的 html1 行且 Z_PRIMARYKEY.Z_MAX 已推进到 9，1P git 行完好无损
+            let conn = Connection::open(&store_path).unwrap();
+            let (pk, is_bundled, desc, ops_raw): (i64, i64, String, Vec<u8>) = conn
+                .query_row(
+                    "SELECT Z_PK, ZISBUNDLED, ZSERVERDESCRIPTION, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(pk, 9);
+            assert_eq!(is_bundled, 0);
+            assert_eq!(desc, "Local HTML1 workspace tools");
+            let ops_str = String::from_utf8(ops_raw).unwrap();
+            assert!(ops_str.contains("\"server_info\""));
+            assert!(ops_str.contains("\"exec_command\""));
+            assert!(ops_str.contains("\"inputSchemaJSON\""));
+
+            let z_max: i64 = conn
+                .query_row(
+                    "SELECT Z_MAX FROM Z_PRIMARYKEY WHERE Z_ENT = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(z_max, 9);
+
+            // 尝试删除 1P 保留 ID 必须被拒绝，而删除 html1 应清理 ZISBUNDLED=0 行
+            assert!(!delete_swiftdata_mcp_server_at(&store_path, "git").unwrap());
+            assert!(delete_swiftdata_mcp_server_at(&store_path, "html1").unwrap());
+            let git_still_there: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'git' AND ZISBUNDLED = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(git_still_there, 1);
+        });
+
+        set_gemini_mcp_swiftdata_store_path_for_tests(prev_store);
+        set_gemini_mcp_config_path_for_tests(prev_mcp);
     }
 
     #[test]

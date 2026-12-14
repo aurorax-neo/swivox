@@ -390,6 +390,7 @@ pub struct AppStore {
     pub std_mcp_editor_seed: Option<(u64, StandardMcpServerEntry, bool)>,
     pub std_mcp_editor_seq: u64,
     pub std_mcp_import_open: bool,
+    pub std_mcp_syncing: bool,
     pub std_skills_snapshot: Option<StandardSkillsSnapshot>,
     pub std_skills_loading: bool,
     pub std_skills_busy_id: Option<String>,
@@ -604,6 +605,7 @@ impl AppStore {
             std_mcp_editor_seed: None,
             std_mcp_editor_seq: 0,
             std_mcp_import_open: false,
+            std_mcp_syncing: false,
             std_skills_snapshot: None,
             std_skills_loading: false,
             std_skills_busy_id: None,
@@ -750,6 +752,7 @@ impl AppStore {
         self.std_mcp_search_query.clear();
         self.std_mcp_editor_open = false;
         self.std_mcp_import_open = false;
+        self.std_mcp_syncing = false;
         self.std_skills_snapshot = None;
         self.std_skills_loading = false;
         self.std_skills_busy_id = None;
@@ -906,6 +909,7 @@ impl AppStore {
         self.std_import_open = false;
         self.std_mcp_editor_open = false;
         self.std_mcp_import_open = false;
+        self.std_mcp_syncing = false;
         self.std_skills_repos_open = false;
         self.plugin_3p_modal_open = false;
         self.pending_3p_plugin_trust = None;
@@ -4980,6 +4984,41 @@ impl AppStore {
                     store.std_mcp_snapshot = res.payload.mcp;
                 }
                 store.set_notice(t("导入 MCP JSON"), res.message, &res.status, cx);
+            },
+        );
+    }
+
+    pub fn sync_standard_mcp_tools(
+        &mut self,
+        server_id: Option<String>,
+        restart_client: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.std_mcp_syncing {
+            return;
+        }
+        let Some(plugin_id) = self.current_standard_plugin_id() else {
+            return;
+        };
+        self.std_mcp_syncing = true;
+        cx.notify();
+        let expected_id = plugin_id.clone();
+        self.spawn_tokio(
+            cx,
+            async move {
+                gemini_commands::sync_standard_plugin_mcp_tools(plugin_id, server_id, restart_client)
+                    .await
+            },
+            move |store, res, cx| {
+                store.std_mcp_syncing = false;
+                if store.active_tool == expected_id && res.payload.mcp.is_some() {
+                    store.std_mcp_snapshot = res.payload.mcp;
+                }
+                if restart_client {
+                    store.refresh_standard_plugin_workspace(cx);
+                }
+                store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);
+                cx.notify();
             },
         );
     }

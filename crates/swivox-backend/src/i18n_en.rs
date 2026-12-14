@@ -1960,6 +1960,15 @@ pub const EN_PLAIN_ENTRIES: &[(&str, &str)] = &[
     ("CDP 端口需为 1024–65535 之间的整数。", "CDP port must be an integer between 1024 and 65535."),
     ("CDP 待连接", "CDP Idle"),
     ("立即同步", "Sync now"),
+    ("客户端代理分配", "Client Proxy Assignment"),
+    ("点选代理池节点即时生效，无需额外保存", "Selecting a proxy pool node applies immediately"),
+    ("高级路径与代理覆盖", "Advanced Paths & Proxy Override"),
+    ("展开高级选项", "Show Advanced"),
+    ("收起高级选项", "Hide Advanced"),
+    ("已自动检测到 ProxyBridge 安装完成，现在可一键启动免 TUN 透明代理。", "Detected ProxyBridge installation; you can now start No-TUN transparent proxy."),
+    ("ProxyBridge 系统扩展已授权生效，现在可直接登录 Gemini.app！", "ProxyBridge system extension approved and active; you can now sign in to Gemini.app!"),
+    ("已自动捕获并绑定 Gemini.app 客户端登录会话，后续启动与多号切换免登录直达！", "Captured and bound Gemini.app client session; future launches and switches sign in automatically!"),
+    ("Gemini 接入就绪", "Gemini Ready"),
 ];
 
 pub const EN_TEMPLATE_ENTRIES: &[(&str, &str)] = &[

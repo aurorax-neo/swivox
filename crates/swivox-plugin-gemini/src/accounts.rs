@@ -33,9 +33,10 @@ use crate::quota::{
     GeminiQuotaSnapshot, deserialize_optional_gemini_quota, fetch_native_gemini_quota,
 };
 use crate::session_vault::{
-    SessionPrepareOutcome, account_has_bound_app_session, live_app_has_authenticated_session,
-    prepare_live_session_for_stopped_app, remove_account_session_vault,
-    spawn_post_launch_session_watcher, sync_live_session_to_vault_non_destructive,
+    SessionPrepareOutcome, account_has_bound_app_session, clear_live_gemini_app_session_files,
+    live_app_has_authenticated_session, prepare_live_session_for_stopped_app,
+    remove_account_session_vault, spawn_post_launch_session_watcher,
+    sync_live_session_to_vault_non_destructive,
 };
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -945,6 +946,114 @@ pub fn sync_account_to_dot_gemini_files(account: &GeminiAccount) -> anyhow::Resu
     Ok(dir)
 }
 
+/// 判断已运行的 `Gemini.app` 在普通「启动」操作下是否需要平滑重启以重新挂载会话或接管新拉起的 ProxyBridge 隧道。
+pub fn should_restart_running_app_on_launch(
+    active_account_id: Option<&str>,
+    mounted_app_account_id: Option<&str>,
+    active_vault_bound: bool,
+    live_authenticated: bool,
+    proxy_bridge_newly_started: bool,
+) -> bool {
+    if let Some(acc_id) = active_account_id {
+        if mounted_app_account_id != Some(acc_id) {
+            return true;
+        }
+        if active_vault_bound && !live_authenticated {
+            return true;
+        }
+    }
+    !live_authenticated && proxy_bridge_newly_started
+}
+
+/// 同步运行中的 ProxyBridge 与当前最新代理池分配（切换 `gemini_app` 槽位时由宿主调用）：
+/// 若 `clear_plugin_override` 为真，先清除旧版插件级自定义代理覆盖，保证代理池槽位选择即时生效。
+pub fn sync_running_proxy_bridge_for_current_state(
+    clear_plugin_override: bool,
+) -> anyhow::Result<Option<ProxyBridgeStartOutcome>> {
+    let state = {
+        let _guard = state_lock().lock().ok();
+        let mut st = load_state_unlocked();
+        if clear_plugin_override && st.launch_proxy_mode != "inherit" {
+            st.launch_proxy_mode = "inherit".to_string();
+            save_state_unlocked(&st)?;
+        }
+        st
+    };
+
+    let pb = inspect_proxy_bridge_status();
+    if !pb.managed_running {
+        return Ok(None);
+    }
+
+    let active_acc = state
+        .active_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+    let eff_proxy = effective_proxy_for_gemini_account(active_acc, &state)?;
+    let install = discover_gemini_installation(Some(&state.custom_app_path));
+    let target_path = if cfg!(target_os = "macos") {
+        install.bundle_path
+    } else {
+        install.executable_path
+    };
+    let outcome = ensure_proxy_bridge_for_gemini(
+        &state.proxy_bridge_mode,
+        eff_proxy.as_deref(),
+        target_path.as_deref(),
+        state.proxy_bridge_dns_enabled,
+        false,
+    )?;
+    Ok(Some(outcome))
+}
+
+/// 立即扫描并同步本机 `Gemini.app` 当前已登录的原生会话至所属账号保险库，返回 `(客户端是否已登录, 已绑定账号邮箱)`。
+pub fn sync_or_capture_live_gemini_session() -> (bool, Option<String>) {
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    let live_auth = live_app_has_authenticated_session();
+    if live_auth && sync_live_session_to_vault_non_destructive(&mut state, true) {
+        let _ = save_state_unlocked(&state);
+    }
+    let active_acc = state
+        .active_account_id
+        .as_deref()
+        .and_then(|id| state.accounts.iter().find(|a| a.id == id))
+        .or_else(|| state.accounts.first());
+    let bound_email = active_acc.and_then(|acc| {
+        account_has_bound_app_session(&acc.id, Some(&state)).then(|| acc.email.clone())
+    });
+    (live_auth, bound_email)
+}
+
+/// 清空当前激活账号的客户端加密会话绑定（同时停止 `Gemini.app` 并清理实时残留），以便用户重新登录绑定正确账号。
+pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
+    let state_snap = load_gemini_state();
+    let active = state_snap
+        .active_account_id
+        .as_deref()
+        .and_then(|id| state_snap.accounts.iter().find(|a| a.id == id))
+        .or_else(|| state_snap.accounts.first())
+        .cloned()
+        .context("当前没有可重置会话绑定的 Gemini 账号。")?;
+
+    let custom_path = state_snap.custom_app_path.clone();
+    let install = discover_gemini_installation(Some(&custom_path));
+    if install.running {
+        let stop_path = custom_path.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_gemini_app(Some(&stop_path)))
+            .await
+            .context("停止运行中的 Gemini.app 失败")??;
+    }
+
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    remove_account_session_vault(&active.id);
+    clear_live_gemini_app_session_files();
+    state.mounted_app_account_id = Some(active.id.clone());
+    save_state_unlocked(&state)?;
+    Ok(active.email)
+}
+
 /// 按当前激活的 Gemini 账号挂载其专属原生加密会话快照（`app-sessions/<account_id>/`）与免 TUN 代理，启动或重启 `/Applications/Gemini.app`。
 pub async fn launch_active_gemini_client(
     restart_if_running: bool,
@@ -977,12 +1086,69 @@ pub async fn launch_active_gemini_client(
     let state_before_launch = load_gemini_state();
     let custom_path_probe = state_before_launch.custom_app_path.clone();
     let install = discover_gemini_installation(Some(&custom_path_probe));
+    let proxy = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_before_launch)?;
+    let bridge_mode = state_before_launch.proxy_bridge_mode.clone();
+    let bridge_dns_enabled = state_before_launch.proxy_bridge_dns_enabled;
 
-    // 若 Gemini.app 正在运行，但挂载的客户端会话与当前激活账号不一致（或保险库已有会话而运行目录仍未登录），自动平滑重启以挂载会话
-    let needs_session_remount = active_acc.as_ref().is_some_and(|acc| {
-        state_before_launch.mounted_app_account_id.as_deref() != Some(acc.id.as_str())
-            || (account_has_bound_app_session(&acc.id, None) && !live_app_has_authenticated_session())
-    });
+    // 先确保 ProxyBridge 透明代理就绪，再决定是否重启/启动 Gemini.app，杜绝客户端启动早于隧道生效的竞态
+    let target_for_bridge = if cfg!(target_os = "macos") {
+        install.bundle_path.clone()
+    } else {
+        install.executable_path.clone()
+    };
+    let proxy_for_bridge = proxy.clone();
+    let bridge_mode_for_task = bridge_mode.clone();
+    let bridge_res = tokio::task::spawn_blocking(move || {
+        ensure_proxy_bridge_for_gemini(
+            &bridge_mode_for_task,
+            proxy_for_bridge.as_deref(),
+            target_for_bridge.as_deref(),
+            bridge_dns_enabled,
+            false,
+        )
+    })
+    .await
+    .context("执行 ProxyBridge 透明代理准备任务失败")?;
+
+    let (proxy_bridge_active, proxy_bridge_newly_started, proxy_bridge_note) = match bridge_res {
+        Ok(ProxyBridgeStartOutcome::Running {
+            reused_existing,
+            redacted_proxy,
+            ..
+        }) => (
+            true,
+            !reused_existing,
+            Some(format!("ProxyBridge 免 TUN 透明代理已接管（{redacted_proxy}）")),
+        ),
+        Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval {
+            redacted_proxy, ..
+        }) => (
+            true,
+            true,
+            Some(format!(
+                "ProxyBridge 尚未放行（{redacted_proxy}）：请先在「系统设置 → 通用 → 登录项与扩展 → 网络扩展 (i)」开启 ProxyBridge 开关后再点登录"
+            )),
+        ),
+        Ok(_) => (false, false, None),
+        Err(err) => {
+            if bridge_mode.eq_ignore_ascii_case("enabled") {
+                return Err(err);
+            }
+            (false, false, Some(format!("ProxyBridge 未接管（{err}）")))
+        }
+    };
+
+    let live_authenticated = live_app_has_authenticated_session();
+    let active_vault_bound = active_acc
+        .as_ref()
+        .is_some_and(|acc| account_has_bound_app_session(&acc.id, None));
+    let needs_session_remount = should_restart_running_app_on_launch(
+        active_acc.as_ref().map(|a| a.id.as_str()),
+        state_before_launch.mounted_app_account_id.as_deref(),
+        active_vault_bound,
+        live_authenticated,
+        proxy_bridge_newly_started,
+    );
     let should_stop_first = install.running && (restart_if_running || needs_session_remount);
     if should_stop_first {
         let stop_path = custom_path_probe.clone();
@@ -993,7 +1159,7 @@ pub async fn launch_active_gemini_client(
 
     let app_is_stopped = !install.running || should_stop_first;
     let mut account_injected = false;
-    let (proxy, custom_path, bridge_mode, bridge_dns_enabled) = {
+    let custom_path = {
         let _guard = state_lock().lock().ok();
         let mut state_mut = load_state_unlocked();
         if let Some(ref acc) = active_acc {
@@ -1013,52 +1179,7 @@ pub async fn launch_active_gemini_client(
                     && live_app_has_authenticated_session();
             }
         }
-        let px = effective_proxy_for_gemini_account(active_acc.as_ref(), &state_mut)?;
-        (
-            px,
-            state_mut.custom_app_path.clone(),
-            state_mut.proxy_bridge_mode.clone(),
-            state_mut.proxy_bridge_dns_enabled,
-        )
-    };
-
-    let bundle_for_bridge = install.bundle_path.clone();
-    let proxy_for_bridge = proxy.clone();
-    let bridge_mode_for_task = bridge_mode.clone();
-    let bridge_res = tokio::task::spawn_blocking(move || {
-        ensure_proxy_bridge_for_gemini(
-            &bridge_mode_for_task,
-            proxy_for_bridge.as_deref(),
-            bundle_for_bridge.as_deref(),
-            bridge_dns_enabled,
-            false,
-        )
-    })
-    .await
-    .context("执行 ProxyBridge 透明代理准备任务失败")?;
-
-    let (proxy_bridge_active, proxy_bridge_note) = match bridge_res {
-        Ok(ProxyBridgeStartOutcome::Running {
-            redacted_proxy, ..
-        }) => (
-            true,
-            Some(format!("ProxyBridge 免 TUN 透明代理已接管（{redacted_proxy}）")),
-        ),
-        Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval {
-            redacted_proxy, ..
-        }) => (
-            true,
-            Some(format!(
-                "ProxyBridge 已拉起（{redacted_proxy}），请在「系统设置 → 隐私与安全性」点击一次允许系统扩展"
-            )),
-        ),
-        Ok(_) => (false, None),
-        Err(err) => {
-            if bridge_mode.eq_ignore_ascii_case("enabled") {
-                return Err(err);
-            }
-            (false, Some(format!("ProxyBridge 未接管（{err}）")))
-        }
+        state_mut.custom_app_path.clone()
     };
 
     let mut outcome = tokio::task::spawn_blocking(move || {

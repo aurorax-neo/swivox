@@ -21,14 +21,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::accounts::effective_gemini_accounts_path;
 use crate::process::GEMINI_MACOS_BUNDLE_ID;
 
 pub const PROXY_BRIDGE_RELEASES_URL: &str = "https://github.com/InterceptSuite/ProxyBridge/releases";
+pub const PROXY_BRIDGE_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/InterceptSuite/ProxyBridge/releases?per_page=15";
 pub const PROXY_BRIDGE_MACOS_BUNDLE_ID: &str = "com.interceptsuite.ProxyBridge";
 pub const PROXY_BRIDGE_MACOS_APP_PATH: &str = "/Applications/ProxyBridge.app";
+const MAX_PROXY_BRIDGE_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SWIVOX_PROFILE_NAME: &str = "swivox-gemini";
 const SWIVOX_MACOS_PROXY_ID: &str = "swivox-gemini-proxy";
 
@@ -36,6 +40,7 @@ thread_local! {
     static TEST_BINARY_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_GUI_RUNNING_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+    static TEST_RELEASES_API_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 #[doc(hidden)]
@@ -51,6 +56,17 @@ pub fn set_proxy_bridge_runtime_dir_for_tests(path: Option<PathBuf>) -> Option<P
 #[doc(hidden)]
 pub fn set_proxy_bridge_gui_running_for_tests(val: Option<bool>) -> Option<bool> {
     TEST_GUI_RUNNING_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), val))
+}
+
+#[doc(hidden)]
+pub fn set_proxy_bridge_releases_api_url_for_tests(url: Option<String>) -> Option<String> {
+    TEST_RELEASES_API_URL.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), url))
+}
+
+fn effective_releases_api_url() -> String {
+    TEST_RELEASES_API_URL
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| PROXY_BRIDGE_RELEASES_API_URL.to_string())
 }
 
 fn runtime_lock() -> &'static Mutex<()> {
@@ -283,6 +299,13 @@ pub fn build_macos_pbprofile_json(
     proxy_obj.insert("sendDomain".to_string(), serde_json::json!(true));
 
     let process_names = build_macos_gemini_process_pattern(bundle_path);
+    // HTTP 代理不支持转发 UDP，配置为 TCP 避免 ProxyBridge 输出 `[ERROR] UDP can't go through an HTTP proxy`；
+    // SOCKS5 代理原生支持 TCP + UDP 转发，保留 BOTH。
+    let protocol = if endpoint.kind == "socks5" {
+        "BOTH"
+    } else {
+        "TCP"
+    };
     serde_json::json!({
         "name": SWIVOX_PROFILE_NAME,
         "dnsEnabled": dns_enabled,
@@ -293,7 +316,7 @@ pub fn build_macos_pbprofile_json(
                 "processNames": process_names,
                 "targetHosts": "*",
                 "targetPorts": "*",
-                "protocol": "BOTH",
+                "protocol": protocol,
                 "action": SWIVOX_MACOS_PROXY_ID,
                 "enabled": true,
                 "includeLocalhost": false
@@ -313,6 +336,11 @@ pub fn build_win_linux_pbprofile_json(
         "SOCKS5"
     } else {
         "HTTP"
+    };
+    let protocol = if endpoint.kind == "socks5" {
+        "BOTH"
+    } else {
+        "TCP"
     };
     let process_name = build_win_linux_gemini_process_pattern(custom_exe_path, is_windows);
     serde_json::json!({
@@ -338,7 +366,7 @@ pub fn build_win_linux_pbprofile_json(
                 "TargetHosts": "*",
                 "TargetDomains": "*",
                 "TargetPorts": "*",
-                "Protocol": "BOTH",
+                "Protocol": protocol,
                 "Action": "PROXY",
                 "IsEnabled": true,
                 "LocalhostViaProxy": false,
@@ -370,6 +398,38 @@ pub fn proxy_bridge_profile_path() -> PathBuf {
     effective_runtime_dir().join("swivox-gemini.pbprofile")
 }
 
+pub fn proxy_bridge_downloads_dir() -> PathBuf {
+    effective_runtime_dir().join("downloads")
+}
+
+pub fn proxy_bridge_tools_dir() -> PathBuf {
+    effective_runtime_dir().join("tools")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyBridgeReleaseAsset {
+    pub tag_name: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyBridgeInstallOutcome {
+    pub tag_name: String,
+    pub asset_name: String,
+    pub local_path: String,
+    pub sha256_verified: bool,
+    pub reused_cache: bool,
+    pub installer_launched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_binary_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedProxyBridgeRuntime {
@@ -398,6 +458,8 @@ pub struct ProxyBridgeStatus {
     pub awaiting_approval: bool,
     pub last_log_line: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub cached_installer_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +569,8 @@ pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Opti
     #[cfg(target_os = "linux")]
     {
         let mut candidates = vec![
+            proxy_bridge_tools_dir().join("ProxyBridge"),
+            proxy_bridge_tools_dir().join("proxybridge"),
             PathBuf::from("/usr/local/bin/ProxyBridge"),
             PathBuf::from("/usr/local/bin/proxybridge"),
             PathBuf::from("/usr/bin/ProxyBridge"),
@@ -681,10 +745,10 @@ fn clear_managed_runtime_file() {
     }
 }
 
-fn read_recent_log_summary() -> (Option<String>, Option<String>, bool) {
+fn read_recent_log_summary() -> (Option<String>, Option<String>, bool, bool) {
     let path = proxy_bridge_log_path();
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (None, None, false);
+        return (None, None, false, false);
     };
     let mut last_line: Option<String> = None;
     let mut last_error: Option<String> = None;
@@ -702,14 +766,52 @@ fn read_recent_log_summary() -> (Option<String>, Option<String>, bool) {
         if trimmed.contains("waiting for your approval") {
             awaiting = true;
         }
-        if trimmed.contains("Redirecting traffic") || trimmed.contains("rules applied") {
+        if trimmed.contains("Redirecting traffic")
+            || trimmed.contains("rules applied")
+            || trimmed.contains("ProxyBridge started")
+            || trimmed.contains("Press Ctrl+C")
+        {
             ready = true;
             awaiting = false;
             last_error = None;
         }
     }
-    let _ = ready;
-    (last_line, last_error, awaiting)
+    (last_line, last_error, awaiting, ready)
+}
+
+fn find_cached_installer_path() -> Option<String> {
+    let dir = proxy_bridge_downloads_dir();
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let matches_platform = if cfg!(target_os = "macos") {
+            lower.ends_with(".pkg")
+        } else if cfg!(target_os = "windows") {
+            lower.ends_with(".exe")
+        } else {
+            lower.ends_with(".tar.gz")
+        };
+        if !matches_platform || lower.ends_with(".part") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p.display().to_string())
 }
 
 /// 查询当前本机 ProxyBridge 安装与托管运行状态。
@@ -726,7 +828,17 @@ pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
     }
     let managed_pid = rt.as_ref().map(|r| r.pid);
     let gui_running = detect_proxy_bridge_gui_running(managed_pid);
-    let (last_log_line, last_error, log_awaiting) = read_recent_log_summary();
+    let (last_log_line, last_error, log_awaiting, log_ready) = read_recent_log_summary();
+    let cached_installer_path = (!installed).then(find_cached_installer_path).flatten();
+
+    if managed_running
+        && log_ready
+        && let Some(ref mut rt_mut) = rt
+        && rt_mut.awaiting_approval
+    {
+        rt_mut.awaiting_approval = false;
+        let _ = save_managed_runtime(rt_mut);
+    }
 
     ProxyBridgeStatus {
         installed,
@@ -739,9 +851,11 @@ pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
         active_proxy_display: rt.as_ref().map(|r| r.redacted_proxy.clone()),
         active_process_pattern: rt.as_ref().map(|r| r.process_pattern.clone()),
         awaiting_approval: managed_running
+            && !log_ready
             && (log_awaiting || rt.as_ref().is_some_and(|r| r.awaiting_approval)),
         last_log_line,
         last_error: if managed_running { None } else { last_error },
+        cached_installer_path,
     }
 }
 
@@ -862,6 +976,13 @@ pub fn ensure_proxy_bridge_for_gemini(
         && existing.process_pattern == process_pattern
         && existing.dns_enabled == dns_enabled
     {
+        let (_, _, log_awaiting, log_ready) = read_recent_log_summary();
+        if !log_ready && (log_awaiting || existing.awaiting_approval) {
+            return Ok(ProxyBridgeStartOutcome::AwaitingSystemApproval {
+                pid: existing.pid,
+                redacted_proxy: existing.redacted_proxy,
+            });
+        }
         return Ok(ProxyBridgeStartOutcome::Running {
             pid: existing.pid,
             reused_existing: true,
@@ -870,9 +991,13 @@ pub fn ensure_proxy_bridge_for_gemini(
     }
 
     if detect_proxy_bridge_gui_running(load_managed_runtime().map(|r| r.pid)) {
-        bail!(
-            "检测到 ProxyBridge 桌面窗口正在运行（macOS 同一时间仅允许 GUI 或 Swivox 托管 CLI 之一控制系统扩展）。请先退出 ProxyBridge 窗口，或点击卡片中的「退出 ProxyBridge GUI」后重试。"
-        );
+        // 先尝试优雅关闭独立 ProxyBridge.app GUI 以便无缝交接给 Swivox CLI 托管；若仍未退出则明确提示
+        let _ = quit_proxy_bridge_gui();
+        if detect_proxy_bridge_gui_running(load_managed_runtime().map(|r| r.pid)) {
+            bail!(
+                "检测到 ProxyBridge 桌面窗口正在运行（macOS 同一时间仅允许 GUI 或 Swivox 托管 CLI 之一控制系统扩展）。请先退出 ProxyBridge 窗口，或点击卡片中的「退出 ProxyBridge GUI」后重试。"
+            );
+        }
     }
 
     // 代理节点或目标变化时，先优雅停掉旧实例再以新规则拉起
@@ -912,8 +1037,9 @@ pub fn ensure_proxy_bridge_for_gemini(
 
     let mut cmd = Command::new(&cli_bin);
     if use_macos_layout {
-        // macOS ProxyBridge.app 为沙盒应用，通过 `--profile -` 从 stdin 管道注入 JSON 配置
-        cmd.args(["--profile", "-", "--verbose", "1"])
+        // macOS ProxyBridge.app 为沙盒应用，通过 `--profile -` 从 stdin 管道注入 JSON 配置；
+        // 当直接调用 `.app/Contents/MacOS/ProxyBridge`（而非 `/usr/local/bin/proxybridge` 包装脚本）时需补齐 `--cli` 参数。
+        cmd.args(build_macos_proxy_bridge_cli_args(&cli_bin))
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log_stdout))
             .stderr(Stdio::from(log_stderr));
@@ -1014,6 +1140,427 @@ pub fn ensure_proxy_bridge_for_gemini(
         reused_existing: false,
         redacted_proxy: endpoint.redacted_display,
     })
+}
+
+/// 构造 macOS 调用 ProxyBridge CLI 的参数列表：
+/// `/usr/local/bin/proxybridge` 包装脚本会自动附带 `--cli`，若直接回退到
+/// `/Applications/ProxyBridge.app/Contents/MacOS/ProxyBridge` 则必须显式传入 `--cli`。
+pub fn build_macos_proxy_bridge_cli_args(cli_bin: &Path) -> Vec<String> {
+    let mut args = Vec::with_capacity(5);
+    let path_str = cli_bin.to_string_lossy();
+    if path_str.contains(".app/Contents/MacOS/") {
+        args.push("--cli".to_string());
+    }
+    args.push("--profile".to_string());
+    args.push("-".to_string());
+    args.push("--verbose".to_string());
+    args.push("1".to_string());
+    args
+}
+
+fn parse_sha256_digest_hex(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    let hex_part = text
+        .strip_prefix("sha256:")
+        .or_else(|| text.strip_prefix("SHA256:"))
+        .unwrap_or(text)
+        .trim();
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ProxyBridge-installer");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        "ProxyBridge-installer".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 从 `InterceptSuite/ProxyBridge` 的 GitHub Releases 数组中筛选适配当前平台与架构的最新正式安装包。
+///
+/// 注意：上游按平台分别发布 Release Tag（如 `v4.3.0_Macos`、`v4.4.0_Windows`、`v4.2.0_Linux`），
+/// 因此必须遍历完整 Release 列表而不能直接访问 `/releases/latest`。
+pub fn select_latest_platform_release_asset(
+    releases_json: &serde_json::Value,
+    target_os: &str,
+    target_arch: &str,
+) -> anyhow::Result<ProxyBridgeReleaseAsset> {
+    let releases = releases_json
+        .as_array()
+        .context("GitHub Releases 响应格式无效（预期为数组）")?;
+    let os_norm = target_os.trim().to_ascii_lowercase();
+    let arch_norm = target_arch.trim().to_ascii_lowercase();
+
+    for rel in releases {
+        if rel.get("draft").and_then(serde_json::Value::as_bool) == Some(true)
+            || rel.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let tag_name = rel
+            .get("tag_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let Some(assets) = rel.get("assets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+
+        let mut best_score = 0u8;
+        let mut best_asset: Option<ProxyBridgeReleaseAsset> = None;
+
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let url = asset
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() || url.is_empty() {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".sha256") || lower.ends_with(".sig") || lower.ends_with(".asc") {
+                continue;
+            }
+
+            let score = match os_norm.as_str() {
+                "macos" | "darwin" => {
+                    if lower.ends_with(".pkg") && lower.contains("universal") {
+                        3
+                    } else if lower.ends_with(".pkg") {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                "windows" => {
+                    if lower.ends_with(".exe") && lower.contains("setup") {
+                        3
+                    } else if lower.ends_with(".exe") {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                "linux" => {
+                    if !lower.ends_with(".tar.gz") {
+                        0
+                    } else {
+                        let wants_arm = arch_norm.contains("arm64") || arch_norm.contains("aarch64");
+                        let has_arm = lower.contains("arm64") || lower.contains("aarch64");
+                        let has_x64 = lower.contains("x64")
+                            || lower.contains("amd64")
+                            || lower.contains("x86_64");
+                        if (wants_arm && has_arm) || (!wants_arm && has_x64) {
+                            3
+                        } else if !has_arm && !has_x64 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                }
+                _ => 0,
+            };
+
+            if score > best_score {
+                best_score = score;
+                best_asset = Some(ProxyBridgeReleaseAsset {
+                    tag_name: tag_name.to_string(),
+                    asset_name: name.to_string(),
+                    download_url: url.to_string(),
+                    size_bytes: asset
+                        .get("size")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    sha256_hex: parse_sha256_digest_hex(
+                        asset.get("digest").and_then(serde_json::Value::as_str),
+                    ),
+                });
+            }
+        }
+
+        if let Some(found) = best_asset {
+            return Ok(found);
+        }
+    }
+
+    bail!("未在 ProxyBridge 官方 Releases 中找到适配 {os_norm}/{arch_norm} 的安装包。")
+}
+
+fn build_proxy_bridge_download_client(
+    proxy_spec: Option<&str>,
+    timeout_secs: u64,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(10)))
+        .user_agent(format!("Swivox-Gemini-Plugin/{}", env!("CARGO_PKG_VERSION")));
+    let effective = proxy_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(swivox_core::network_proxies::resolve_app_self_proxy_spec);
+    match effective.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("direct") => {
+            builder = builder.no_proxy();
+        }
+        Some(url) => {
+            if let Ok(px) = reqwest::Proxy::all(url) {
+                builder = builder.proxy(px);
+            }
+        }
+        None => {}
+    }
+    builder.build().context("初始化 ProxyBridge 下载客户端失败")
+}
+
+/// 查询最新官方 ProxyBridge Release，下载至插件数据目录并校验 SHA-256 完整性（支持复用本地已校验缓存）。
+pub async fn download_and_verify_proxy_bridge_asset(
+    proxy_spec: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
+) -> anyhow::Result<ProxyBridgeInstallOutcome> {
+    let api_url = effective_releases_api_url();
+    let is_local_test = api_url.starts_with("http://127.0.0.1") || api_url.starts_with("http://localhost");
+    let client = build_proxy_bridge_download_client(
+        if is_local_test { Some("direct") } else { proxy_spec },
+        90,
+    )?;
+
+    let rel_resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("拉取 ProxyBridge 官方发布列表失败（{api_url}）"))?;
+    if !rel_resp.status().is_success() {
+        bail!(
+            "拉取 ProxyBridge 官方发布列表失败（HTTP {}）",
+            rel_resp.status().as_u16()
+        );
+    }
+    let releases_json: serde_json::Value = rel_resp
+        .json()
+        .await
+        .context("解析 ProxyBridge Release 元数据 JSON 失败")?;
+    let asset = select_latest_platform_release_asset(&releases_json, target_os, target_arch)?;
+
+    let downloads_dir = proxy_bridge_downloads_dir();
+    std::fs::create_dir_all(&downloads_dir)
+        .with_context(|| format!("创建 ProxyBridge 下载目录失败: {}", downloads_dir.display()))?;
+    let safe_name = sanitize_download_filename(&asset.asset_name);
+    let local_path = downloads_dir.join(&safe_name);
+
+    // 若本地已缓存同版本安装包且 SHA-256（或大小）校验通过，直接复用避免重复下载
+    if local_path.is_file()
+        && let Ok(existing_bytes) = std::fs::read(&local_path)
+    {
+        let cache_ok = match asset.sha256_hex.as_deref() {
+            Some(expected) => compute_sha256_hex(&existing_bytes) == expected,
+            None => {
+                !existing_bytes.is_empty()
+                    && (asset.size_bytes == 0 || existing_bytes.len() as u64 == asset.size_bytes)
+            }
+        };
+        if cache_ok {
+            return Ok(ProxyBridgeInstallOutcome {
+                tag_name: asset.tag_name,
+                asset_name: asset.asset_name,
+                local_path: local_path.display().to_string(),
+                sha256_verified: asset.sha256_hex.is_some(),
+                reused_cache: true,
+                installer_launched: false,
+                installed_binary_path: None,
+            });
+        }
+    }
+
+    let dl_resp = client
+        .get(&asset.download_url)
+        .send()
+        .await
+        .with_context(|| format!("下载 ProxyBridge 安装包失败: {}", asset.asset_name))?;
+    if !dl_resp.status().is_success() {
+        bail!(
+            "下载 ProxyBridge 安装包失败（HTTP {}）: {}",
+            dl_resp.status().as_u16(),
+            asset.asset_name
+        );
+    }
+    let bytes = dl_resp
+        .bytes()
+        .await
+        .context("读取 ProxyBridge 安装包响应体失败")?;
+    if bytes.is_empty() {
+        bail!("下载的 ProxyBridge 安装包为空。");
+    }
+    if bytes.len() > MAX_PROXY_BRIDGE_DOWNLOAD_BYTES {
+        bail!("下载的 ProxyBridge 安装包超过安全大小上限（64 MB）。");
+    }
+
+    let sha256_verified = if let Some(expected) = asset.sha256_hex.as_deref() {
+        let actual = compute_sha256_hex(&bytes);
+        if actual != expected {
+            bail!(
+                "ProxyBridge 安装包 SHA-256 校验失败（预期 {}，实际 {}），已拒绝保存。",
+                &expected[..12.min(expected.len())],
+                &actual[..12.min(actual.len())]
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    swivox_core::settings::atomic_write(&local_path, &bytes)
+        .with_context(|| format!("保存 ProxyBridge 安装包失败: {}", local_path.display()))?;
+
+    Ok(ProxyBridgeInstallOutcome {
+        tag_name: asset.tag_name,
+        asset_name: asset.asset_name,
+        local_path: local_path.display().to_string(),
+        sha256_verified,
+        reused_cache: false,
+        installer_launched: false,
+        installed_binary_path: None,
+    })
+}
+
+/// 一键下载最新官方 ProxyBridge 安装包并拉起系统原生安装向导（绝不调用 `sudo` 或脚本提权）：
+/// - **macOS**：校验 SHA-256 后调用 `/usr/bin/open <pkg>` 打开 Apple 官方公证安装器；
+/// - **Windows**：校验后拉起官方 `ProxyBridge-Setup-*.exe` 安装向导；
+/// - **Linux**：安全解压 `ProxyBridge` 单文件至插件 `tools/` 目录并赋予执行权限。
+pub async fn download_and_launch_proxy_bridge_installer(
+    proxy_spec: Option<&str>,
+) -> anyhow::Result<ProxyBridgeInstallOutcome> {
+    let mut outcome = download_and_verify_proxy_bridge_asset(
+        proxy_spec,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .await?;
+
+    let local_path = PathBuf::from(&outcome.local_path);
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg(&local_path)
+            .status()
+            .with_context(|| format!("启动 macOS 安装器打开 {} 失败", local_path.display()))?;
+        if !status.success() {
+            bail!("无法打开 macOS 安装包：{}", local_path.display());
+        }
+        outcome.installer_launched = true;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &outcome.local_path])
+            .spawn()
+            .with_context(|| format!("启动 Windows 安装向导失败: {}", local_path.display()))?;
+        outcome.installer_launched = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let tools_dir = proxy_bridge_tools_dir();
+        std::fs::create_dir_all(&tools_dir)
+            .with_context(|| format!("创建 Linux 工具目录失败: {}", tools_dir.display()))?;
+        let list_out = Command::new("tar")
+            .args(["-tzf", &outcome.local_path])
+            .output()
+            .context("读取 ProxyBridge Linux 压缩包目录失败")?;
+        if !list_out.status.success() {
+            bail!("无法列出 ProxyBridge Linux 压缩包内容");
+        }
+        let entries_text = String::from_utf8_lossy(&list_out.stdout);
+        let target_entry = entries_text
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with('/')
+                    && !line.contains("..")
+                    && Path::new(line)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("ProxyBridge"))
+            })
+            .context("Linux 压缩包中未找到 ProxyBridge 可执行文件")?
+            .to_string();
+
+        let extract_out = Command::new("tar")
+            .args(["-xzOf", &outcome.local_path, &target_entry])
+            .output()
+            .context("解压 ProxyBridge 二进制失败")?;
+        if !extract_out.status.success() || extract_out.stdout.is_empty() {
+            bail!("解压 ProxyBridge 二进制失败");
+        }
+        let bin_path = tools_dir.join("ProxyBridge");
+        swivox_core::settings::atomic_write(&bin_path, &extract_out.stdout)?;
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755));
+        outcome.installed_binary_path = Some(bin_path.display().to_string());
+    }
+
+    Ok(outcome)
+}
+
+/// 在 macOS 上一键打开「系统设置 → 登录项与扩展 / 隐私与安全性」，便于首次点击允许 ProxyBridge 系统扩展。
+pub fn open_macos_system_extension_settings() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let first = Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+            .status();
+        if first.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy")
+            .spawn()
+            .context("打开 macOS 系统设置失败")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("仅 macOS 需要系统扩展授权设置。")
+    }
 }
 
 /// 在系统默认浏览器打开 ProxyBridge 官方 GitHub Release 下载页。
@@ -1127,5 +1674,15 @@ pub fn purge_proxy_bridge_artifacts() {
         if path.is_file() {
             let _ = std::fs::remove_file(path);
         }
+    }
+    for dir in [proxy_bridge_downloads_dir(), proxy_bridge_tools_dir()] {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if entry.path().is_file() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 }

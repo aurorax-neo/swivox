@@ -368,6 +368,7 @@ pub struct AppStore {
     pub std_plugin_snapshot: Option<StandardPluginWorkspaceSnapshot>,
     pub std_accounts_loading: bool,
     pub std_plugin_launch_pending: bool,
+    pub std_gemini_watch_seq: u64,
     pub std_accounts_search_query: String,
     pub std_oauth_session: Option<StandardOAuthStartSession>,
     pub std_oauth_waiting: bool,
@@ -581,6 +582,7 @@ impl AppStore {
             std_plugin_snapshot: None,
             std_accounts_loading: false,
             std_plugin_launch_pending: false,
+            std_gemini_watch_seq: 0,
             std_accounts_search_query: String::new(),
             std_oauth_session: None,
             std_oauth_waiting: false,
@@ -3425,7 +3427,32 @@ impl AppStore {
         self.network_proxy_snapshot = res.payload;
         self.official_snapshot = Some(commands::load_official_accounts().payload);
         if !self.active_tool.is_empty() && self.active_tool != "codex" {
-            self.refresh_standard_plugin_workspace(cx);
+            if slot == "gemini_app" && self.active_tool == "gemini" {
+                let expected_id = "gemini".to_string();
+                self.spawn_tokio(
+                    cx,
+                    async move {
+                        gemini_commands::invoke_standard_plugin_custom_action(
+                            "gemini".to_string(),
+                            "sync_proxy_bridge_slot".to_string(),
+                            None,
+                        )
+                        .await
+                    },
+                    move |store, res, cx| {
+                        if store.active_tool == expected_id {
+                            store.std_plugin_snapshot = Some(res.payload.snapshot);
+                        }
+                        if res.status == "ok" && res.message.contains("ProxyBridge") {
+                            store.set_notice(t("客户端代理隔离"), res.message, &res.status, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                );
+            } else {
+                self.refresh_standard_plugin_workspace(cx);
+            }
         }
         self.reload_lamplighter_local(cx);
         self.set_notice(t("客户端代理隔离"), msg, &status, cx);
@@ -3982,6 +4009,14 @@ impl AppStore {
             move |store, res, cx| {
                 store.std_plugin_launch_pending = false;
                 let is_conflict = res.payload.snapshot.detect.launch_conflict;
+                let gemini_session_bound = res
+                    .payload
+                    .snapshot
+                    .detect
+                    .health_cards
+                    .iter()
+                    .find(|c| c.id == "gemini-accounts")
+                    .is_some_and(|c| c.status == "ok");
                 if store.active_tool == expected_id {
                     store.std_plugin_snapshot = Some(res.payload.snapshot);
                 }
@@ -3993,6 +4028,9 @@ impl AppStore {
                 } else {
                     res.status.as_str()
                 };
+                if expected_id == "gemini" && res.status == "ok" && !gemini_session_bound {
+                    store.start_gemini_readiness_watcher("session_bind", cx);
+                }
                 store.set_notice(t("启动客户端"), res.message, tone, cx);
             },
         );
@@ -4453,6 +4491,14 @@ impl AppStore {
             },
             move |store, res, cx| {
                 store.std_switching_id = None;
+                let gemini_session_bound = res
+                    .payload
+                    .snapshot
+                    .detect
+                    .health_cards
+                    .iter()
+                    .find(|c| c.id == "gemini-accounts")
+                    .is_some_and(|c| c.status == "ok");
                 if store.active_tool == expected_id {
                     store.std_plugin_snapshot = Some(res.payload.snapshot);
                 }
@@ -4460,6 +4506,9 @@ impl AppStore {
                 store.provider_plugins = catalog.plugins;
                 store.tool_entries = catalog.tools_payload.tools;
                 store.reload_lamplighter_local(cx);
+                if expected_id == "gemini" && res.status == "ok" && !gemini_session_bound {
+                    store.start_gemini_readiness_watcher("session_bind", cx);
+                }
                 store.set_notice(t("切换账号"), res.message, &res.status, cx);
             },
         );
@@ -4608,6 +4657,90 @@ impl AppStore {
         );
     }
 
+    pub fn start_gemini_readiness_watcher(
+        &mut self,
+        watch_kind: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.std_gemini_watch_seq = self.std_gemini_watch_seq.wrapping_add(1);
+        let seq = self.std_gemini_watch_seq;
+        let tokio_handle = self.tokio_handle.clone();
+        cx.spawn(async move |weak, cx| {
+            for _ in 0..45 {
+                cx.background_executor()
+                    .timer(Duration::from_secs(4))
+                    .await;
+                let still_valid = weak
+                    .update(cx, |store, _| {
+                        store.std_gemini_watch_seq == seq && store.active_tool == "gemini"
+                    })
+                    .unwrap_or(false);
+                if !still_valid {
+                    return;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio_handle.spawn(async move {
+                    let res =
+                        gemini_commands::load_standard_plugin_snapshot("gemini".to_string()).await;
+                    let _ = tx.send(res);
+                });
+                let Ok(res) = rx.await else {
+                    return;
+                };
+                if res.status != "ok" {
+                    continue;
+                }
+                let snap = res.payload.snapshot;
+                let bridge_card = snap
+                    .detect
+                    .health_cards
+                    .iter()
+                    .find(|c| c.id == "gemini-proxy-bridge");
+                let acc_card = snap
+                    .detect
+                    .health_cards
+                    .iter()
+                    .find(|c| c.id == "gemini-accounts");
+
+                let done_notice: Option<&'static str> = match watch_kind {
+                    "install_bridge" => bridge_card
+                        .is_some_and(|c| {
+                            matches!(c.status.as_str(), "ready" | "running" | "found")
+                                || !c.detail.contains("未安装")
+                        })
+                        .then_some("已自动检测到 ProxyBridge 安装完成，现在可一键启动免 TUN 透明代理。"),
+                    "await_approval" => bridge_card
+                        .is_some_and(|c| c.status == "running")
+                        .then_some("ProxyBridge 系统扩展已授权生效，现在可直接登录 Gemini.app！"),
+                    "session_bind" => acc_card
+                        .is_some_and(|c| c.status == "ok")
+                        .then_some("已自动捕获并绑定 Gemini.app 客户端登录会话，后续启动与多号切换免登录直达！"),
+                    _ => None,
+                };
+
+                let finished = weak
+                    .update(cx, |store, cx| {
+                        if store.std_gemini_watch_seq != seq || store.active_tool != "gemini" {
+                            return true;
+                        }
+                        store.std_plugin_snapshot = Some(snap);
+                        if let Some(msg) = done_notice {
+                            store.set_notice(t("Gemini 接入就绪"), t(msg), "ok", cx);
+                            true
+                        } else {
+                            cx.notify();
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn invoke_standard_plugin_custom_action(
         &mut self,
         action_id: String,
@@ -4618,6 +4751,7 @@ impl AppStore {
             return;
         };
         let expected_id = plugin_id.clone();
+        let action_for_watch = action_id.clone();
         self.std_plugin_launch_pending = true;
         cx.notify();
         self.spawn_tokio(
@@ -4630,12 +4764,51 @@ impl AppStore {
             },
             move |store, res, cx| {
                 store.std_plugin_launch_pending = false;
+                let watch_kind: Option<&'static str> = if expected_id == "gemini"
+                    && res.status == "ok"
+                {
+                    let bridge_status = res
+                        .payload
+                        .snapshot
+                        .detect
+                        .health_cards
+                        .iter()
+                        .find(|c| c.id == "gemini-proxy-bridge")
+                        .map(|c| c.status.as_str());
+                    let acc_status = res
+                        .payload
+                        .snapshot
+                        .detect
+                        .health_cards
+                        .iter()
+                        .find(|c| c.id == "gemini-accounts")
+                        .map(|c| c.status.as_str());
+                    match action_for_watch.as_str() {
+                        "install_proxy_bridge" if bridge_status == Some("warn") => {
+                            Some("install_bridge")
+                        }
+                        "start_proxy_bridge" | "open_macos_extension_settings"
+                            if bridge_status == Some("warn") =>
+                        {
+                            Some("await_approval")
+                        }
+                        "launch_for_session_binding" if acc_status != Some("ok") => {
+                            Some("session_bind")
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if store.active_tool == expected_id {
                     store.std_plugin_snapshot = Some(res.payload.snapshot);
                 }
                 let catalog = plugin_commands::list_provider_plugins().payload;
                 store.provider_plugins = catalog.plugins;
                 store.tool_entries = catalog.tools_payload.tools;
+                if let Some(kind) = watch_kind {
+                    store.start_gemini_readiness_watcher(kind, cx);
+                }
                 store.set_notice(t("扩展操作"), res.message, &res.status, cx);
             },
         );

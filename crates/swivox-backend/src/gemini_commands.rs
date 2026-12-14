@@ -513,7 +513,7 @@ pub async fn invoke_standard_plugin_custom_action(
             "actionId": action_id,
             "accountId": account_id,
         }),
-        Duration::from_secs(45),
+        Duration::from_secs(120),
     )
     .await;
     apply_action_result(&plugin_id, res).await

@@ -1,11 +1,20 @@
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use swivox_plugin_gemini::format_effective_gemini_target_proxy;
 use swivox_plugin_gemini::proxy_bridge::{
-    ProxyBridgeStartOutcome, build_macos_gemini_process_pattern, build_macos_pbprofile_json,
-    build_win_linux_pbprofile_json, ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status,
-    parse_proxy_endpoint, proxy_bridge_profile_path, set_proxy_bridge_binary_for_tests,
-    set_proxy_bridge_gui_running_for_tests, set_proxy_bridge_runtime_dir_for_tests,
+    ProxyBridgeStartOutcome, ProxyBridgeStatus, build_macos_gemini_process_pattern,
+    build_macos_pbprofile_json, build_macos_proxy_bridge_cli_args,
+    build_win_linux_pbprofile_json, download_and_verify_proxy_bridge_asset,
+    ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status, parse_proxy_endpoint,
+    proxy_bridge_profile_path, select_latest_platform_release_asset,
+    set_proxy_bridge_binary_for_tests, set_proxy_bridge_gui_running_for_tests,
+    set_proxy_bridge_releases_api_url_for_tests, set_proxy_bridge_runtime_dir_for_tests,
     stop_managed_proxy_bridge,
 };
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 #[test]
 fn parses_http_and_socks5_proxy_endpoints_with_auth_and_rejects_direct() {
@@ -65,6 +74,13 @@ fn generates_upstream_compliant_macos_and_win_linux_pbprofiles() {
 
     let safe_pattern = build_macos_gemini_process_pattern(Some("/tmp/bad;path*.app"));
     assert_eq!(safe_pattern, "com.google.GeminiMacOS");
+
+    // HTTP 上游代理不支持 UDP，必须下发 TCP 规则消除 ProxyBridge 的 UDP ERROR 告警
+    let http_ep = parse_proxy_endpoint("http://127.0.0.1:7890").unwrap();
+    let mac_http = build_macos_pbprofile_json(&http_ep, Some("/Applications/Gemini.app"), true);
+    assert_eq!(mac_http["proxyRules"][0]["protocol"], "TCP");
+    let win_http = build_win_linux_pbprofile_json(&http_ep, None, true);
+    assert_eq!(win_http["ProxyRules"][0]["Protocol"], "TCP");
 }
 
 #[cfg(unix)]
@@ -212,6 +228,317 @@ done
         ProxyBridgeStartOutcome::Disabled
     );
 
+    set_proxy_bridge_gui_running_for_tests(prev_gui);
+    set_proxy_bridge_runtime_dir_for_tests(prev_dir);
+    set_proxy_bridge_binary_for_tests(prev_bin);
+}
+
+#[test]
+fn selects_latest_platform_release_asset_across_per_platform_tags() {
+    let releases = serde_json::json!([
+        {
+            "tag_name": "v9.9.9_Macos_Beta",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+                {
+                    "name": "ProxyBridge-v9.9.9-Universal-Installer.pkg",
+                    "size": 123,
+                    "browser_download_url": "https://example.invalid/beta.pkg"
+                }
+            ]
+        },
+        {
+            "tag_name": "v4.4.0_Windows",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "ProxyBridge-Setup-4.4.0.exe",
+                    "size": 822000,
+                    "digest": "sha256:9215b580de4e98e8d28c88273137aa642cda05a23eab5ff9fa7c3cf500d24a5a",
+                    "browser_download_url": "https://example.invalid/ProxyBridge-Setup-4.4.0.exe"
+                }
+            ]
+        },
+        {
+            "tag_name": "v4.3.0_Macos",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "ProxyBridge-v4.3.0-Universal-Installer.pkg",
+                    "size": 3001263,
+                    "digest": "sha256:acc5c06c8a06ebe8d7ef99d3472bc0dbc2e15e7651c7a1191de81af668e457d2",
+                    "browser_download_url": "https://example.invalid/ProxyBridge-v4.3.0-Universal-Installer.pkg"
+                }
+            ]
+        },
+        {
+            "tag_name": "v4.2.0_Linux",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "ProxyBridge-Linux-arm64-v4.2.0_Linux.tar.gz",
+                    "size": 968461,
+                    "digest": "sha256:df40fb79790a54d32905ebaa27808134d038d9a5faffcd0d093226b5fec147e5",
+                    "browser_download_url": "https://example.invalid/arm64.tar.gz"
+                },
+                {
+                    "name": "ProxyBridge-Linux-x64-v4.2.0_Linux.tar.gz",
+                    "size": 943060,
+                    "digest": "sha256:9c626e48cbff17f4ba68fa98af4f340ddae48bd2541745d1c9c02acb915e191d",
+                    "browser_download_url": "https://example.invalid/x64.tar.gz"
+                }
+            ]
+        }
+    ]);
+
+    let mac = select_latest_platform_release_asset(&releases, "macos", "aarch64").unwrap();
+    assert_eq!(mac.tag_name, "v4.3.0_Macos");
+    assert_eq!(mac.asset_name, "ProxyBridge-v4.3.0-Universal-Installer.pkg");
+    assert_eq!(
+        mac.sha256_hex.as_deref(),
+        Some("acc5c06c8a06ebe8d7ef99d3472bc0dbc2e15e7651c7a1191de81af668e457d2")
+    );
+
+    let win = select_latest_platform_release_asset(&releases, "windows", "x86_64").unwrap();
+    assert_eq!(win.tag_name, "v4.4.0_Windows");
+    assert_eq!(win.asset_name, "ProxyBridge-Setup-4.4.0.exe");
+
+    let lin_arm = select_latest_platform_release_asset(&releases, "linux", "aarch64").unwrap();
+    assert_eq!(lin_arm.asset_name, "ProxyBridge-Linux-arm64-v4.2.0_Linux.tar.gz");
+
+    let lin_x64 = select_latest_platform_release_asset(&releases, "linux", "x86_64").unwrap();
+    assert_eq!(lin_x64.asset_name, "ProxyBridge-Linux-x64-v4.2.0_Linux.tar.gz");
+}
+
+#[test]
+fn builds_macos_cli_args_and_honest_effective_proxy_labels() {
+    assert_eq!(
+        build_macos_proxy_bridge_cli_args(Path::new("/usr/local/bin/proxybridge")),
+        vec!["--profile", "-", "--verbose", "1"]
+    );
+    assert_eq!(
+        build_macos_proxy_bridge_cli_args(Path::new(
+            "/Applications/ProxyBridge.app/Contents/MacOS/ProxyBridge"
+        )),
+        vec!["--cli", "--profile", "-", "--verbose", "1"]
+    );
+
+    let not_installed = ProxyBridgeStatus::default();
+    let msg_missing =
+        format_effective_gemini_target_proxy("http://127.0.0.1:7890", &not_installed, true);
+    assert!(msg_missing.contains("未装 ProxyBridge"));
+
+    let ready = ProxyBridgeStatus {
+        installed: true,
+        ..Default::default()
+    };
+    let msg_ready = format_effective_gemini_target_proxy("http://127.0.0.1:7890", &ready, true);
+    assert!(msg_ready.contains("ProxyBridge 就绪"));
+
+    let running = ProxyBridgeStatus {
+        installed: true,
+        managed_running: true,
+        active_proxy_display: Some("http://127.0.0.1:7890".to_string()),
+        ..Default::default()
+    };
+    let msg_running = format_effective_gemini_target_proxy("http://127.0.0.1:7890", &running, true);
+    assert!(msg_running.contains("ProxyBridge 免 TUN 接管中"));
+
+    let awaiting = ProxyBridgeStatus {
+        installed: true,
+        managed_running: true,
+        awaiting_approval: true,
+        active_proxy_display: Some("http://127.0.0.1:7890".to_string()),
+        ..Default::default()
+    };
+    let msg_wait = format_effective_gemini_target_proxy("http://127.0.0.1:7890", &awaiting, true);
+    assert!(msg_wait.contains("等待系统设置授权"));
+
+    assert_eq!(
+        format_effective_gemini_target_proxy("direct", &not_installed, true),
+        "直连 (direct)"
+    );
+}
+
+#[tokio::test]
+async fn downloads_verifies_sha256_reuses_cache_and_rejects_corrupted_payload() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let payload = b"FAKE-NOTARIZED-PKG-CONTENT-FOR-TEST".to_vec();
+    let digest = Sha256::digest(&payload);
+    let mut good_sha = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut good_sha, "{b:02x}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload_for_srv = payload.clone();
+    let good_sha_for_srv = good_sha.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&req_buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let (content_type, body): (&str, Vec<u8>) = if path == "/releases-good" {
+                let json = serde_json::json!([{
+                    "tag_name": "v4.3.0_Macos",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "ProxyBridge-v4.3.0-Universal-Installer.pkg",
+                        "size": payload_for_srv.len(),
+                        "digest": format!("sha256:{good_sha_for_srv}"),
+                        "browser_download_url": format!("http://{addr}/pkg-file")
+                    }]
+                }]);
+                ("application/json", serde_json::to_vec(&json).unwrap())
+            } else if path == "/releases-bad" {
+                let json = serde_json::json!([{
+                    "tag_name": "v4.3.1_Macos",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "ProxyBridge-v4.3.1-Universal-Installer.pkg",
+                        "size": payload_for_srv.len(),
+                        "digest": format!("sha256:{}", "0".repeat(64)),
+                        "browser_download_url": format!("http://{addr}/pkg-file")
+                    }]
+                }]);
+                ("application/json", serde_json::to_vec(&json).unwrap())
+            } else {
+                ("application/octet-stream", payload_for_srv.clone())
+            };
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(resp_head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let prev_dir = set_proxy_bridge_runtime_dir_for_tests(Some(runtime_dir.clone()));
+    let prev_api =
+        set_proxy_bridge_releases_api_url_for_tests(Some(format!("http://{addr}/releases-good")));
+
+    // 1. 首次下载并校验 SHA-256 成功
+    let first = download_and_verify_proxy_bridge_asset(Some("direct"), "macos", "aarch64")
+        .await
+        .expect("first download should succeed");
+    assert!(first.sha256_verified);
+    assert!(!first.reused_cache);
+    assert_eq!(std::fs::read(&first.local_path).unwrap(), payload);
+
+    // 2. 二次调用直接复用本地校验缓存
+    let second = download_and_verify_proxy_bridge_asset(Some("direct"), "macos", "aarch64")
+        .await
+        .expect("cached download should reuse local file");
+    assert!(second.sha256_verified);
+    assert!(second.reused_cache);
+    assert_eq!(second.local_path, first.local_path);
+
+    // 3. 篡改 SHA-256 摘要必须拒绝写入
+    set_proxy_bridge_releases_api_url_for_tests(Some(format!("http://{addr}/releases-bad")));
+    let bad = download_and_verify_proxy_bridge_asset(Some("direct"), "macos", "aarch64").await;
+    assert!(bad.is_err());
+    assert!(bad.unwrap_err().to_string().contains("SHA-256 校验失败"));
+    assert!(
+        !runtime_dir
+            .join("downloads/ProxyBridge-v4.3.1-Universal-Installer.pkg")
+            .exists()
+    );
+
+    set_proxy_bridge_releases_api_url_for_tests(prev_api);
+    set_proxy_bridge_runtime_dir_for_tests(prev_dir);
+    server.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn clears_awaiting_approval_once_proxy_bridge_logs_redirecting_traffic() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let stub_bin = tmp.path().join("fake-proxybridge-approval.sh");
+    let script = r#"#!/bin/sh
+trap 'exit 0' TERM INT
+cat > /dev/null
+echo "ProxyBridge CLI 4.3.0"
+echo "Extension: waiting for your approval. Open System Settings > Privacy & Security and click Allow"
+sleep 1
+echo "Extension: active"
+echo "Redirecting traffic. Press Ctrl+C to stop."
+while true; do
+  sleep 1
+done
+"#;
+    std::fs::write(&stub_bin, script).unwrap();
+    std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prev_bin = set_proxy_bridge_binary_for_tests(Some(stub_bin));
+    let prev_dir = set_proxy_bridge_runtime_dir_for_tests(Some(runtime_dir));
+    let prev_gui = set_proxy_bridge_gui_running_for_tests(Some(false));
+
+    let started = ensure_proxy_bridge_for_gemini(
+        "auto",
+        Some("http://127.0.0.1:7890"),
+        Some("/Applications/Gemini.app"),
+        true,
+        false,
+    )
+    .expect("approval start should succeed");
+    assert!(matches!(
+        started,
+        ProxyBridgeStartOutcome::AwaitingSystemApproval { .. }
+    ));
+    assert!(inspect_proxy_bridge_status().awaiting_approval);
+
+    // 模拟用户在系统设置点击允许后日志打印 Redirecting traffic：状态应自动清除 awaiting_approval 并转为就绪
+    std::thread::sleep(std::time::Duration::from_millis(1400));
+    let after = inspect_proxy_bridge_status();
+    assert!(after.managed_running);
+    assert!(
+        !after.awaiting_approval,
+        "awaiting_approval must clear once Redirecting traffic is logged"
+    );
+
+    let reused = ensure_proxy_bridge_for_gemini(
+        "auto",
+        Some("http://127.0.0.1:7890"),
+        Some("/Applications/Gemini.app"),
+        true,
+        false,
+    )
+    .expect("reuse after approval should return Running");
+    assert!(matches!(
+        reused,
+        ProxyBridgeStartOutcome::Running {
+            reused_existing: true,
+            ..
+        }
+    ));
+
+    let _ = stop_managed_proxy_bridge();
     set_proxy_bridge_gui_running_for_tests(prev_gui);
     set_proxy_bridge_runtime_dir_for_tests(prev_dir);
     set_proxy_bridge_binary_for_tests(prev_bin);

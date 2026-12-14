@@ -25,6 +25,7 @@ pub struct GeminiEnhanceView {
     proxy_url_input: Entity<InputState>,
     proxy_mode: String,
     hydrated_plugin_id: String,
+    advanced_expanded: bool,
 }
 
 impl GeminiEnhanceView {
@@ -45,6 +46,7 @@ impl GeminiEnhanceView {
             proxy_url_input,
             proxy_mode: "inherit".to_string(),
             hydrated_plugin_id: String::new(),
+            advanced_expanded: false,
         }
     }
 
@@ -99,9 +101,11 @@ impl GeminiEnhanceView {
             .unwrap_or_default();
 
         self.primary_path_input
-            .update(cx, |st, cx| st.set_value(first_val, window, cx));
+            .update(cx, |st, cx| st.set_value(first_val.clone(), window, cx));
         self.secondary_path_input
-            .update(cx, |st, cx| st.set_value(second_val, window, cx));
+            .update(cx, |st, cx| st.set_value(second_val.clone(), window, cx));
+        self.advanced_expanded =
+            !first_val.trim().is_empty() || !second_val.trim().is_empty() || self.proxy_mode != "inherit";
     }
 
     fn persist_now(&self, cx: &mut Context<Self>) {
@@ -139,23 +143,26 @@ impl GeminiEnhanceView {
         div()
             .h_flex()
             .w_full()
-            .items_center()
+            .items_start()
             .justify_between()
-            .gap_3()
+            .gap_4()
             .py_1p5()
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.5))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(label),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
                     .text_xs()
                     .font_semibold()
-                    .truncate()
                     .text_color(cx.theme().foreground)
                     .child(val),
             )
@@ -347,8 +354,7 @@ impl Render for GeminiEnhanceView {
 
         let target_cards: Vec<AnyElement> = targets
             .iter()
-            .enumerate()
-            .map(|(idx, tgt)| {
+            .map(|tgt| {
                 let lbl = if lang == Language::En && !tgt.label_en.is_empty() {
                     tgt.label_en.clone()
                 } else {
@@ -488,30 +494,39 @@ impl Render for GeminiEnhanceView {
                             t("客户端版本"),
                             tgt.version.clone().unwrap_or_else(|| "-".to_string()),
                         ))
-                        .child(Self::kv_row(cx, t("当前生效免 TUN 代理"), eff_px))
-                        .when(idx < 2, |col| {
-                            let inp = if idx == 0 {
-                                &self.primary_path_input
-                            } else {
-                                &self.secondary_path_input
-                            };
-                            col.child(
-                                div()
-                                    .v_flex()
-                                    .w_full()
-                                    .gap_1p5()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .child(t("自定义客户端路径（留空自动探测）")),
-                                    )
-                                    .child(Input::new(inp)),
-                            )
-                        }),
+                        .child(Self::kv_row(cx, t("当前生效免 TUN 代理"), eff_px)),
                 )
                 .into_any_element()
+            })
+            .collect();
+
+        let advanced_path_rows: Vec<AnyElement> = targets
+            .iter()
+            .take(2)
+            .enumerate()
+            .map(|(idx, tgt)| {
+                let lbl = if lang == Language::En && !tgt.label_en.is_empty() {
+                    tgt.label_en.clone()
+                } else {
+                    tgt.label_zh.clone()
+                };
+                let inp = if idx == 0 {
+                    &self.primary_path_input
+                } else {
+                    &self.secondary_path_input
+                };
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .child(format!("{lbl} · {}", t("自定义客户端路径（留空自动探测）"))),
+                    )
+                    .child(Input::new(inp))
+                    .into_any_element()
             })
             .collect();
 
@@ -603,6 +618,8 @@ impl Render for GeminiEnhanceView {
             .unwrap_or_default();
 
         let cur_mode = self.proxy_mode.clone();
+        let adv_open = self.advanced_expanded;
+        let ent_adv_toggle = cx.entity();
         let ent_inh = cx.entity();
         let ent_dir = cx.entity();
         let ent_cus = cx.entity();
@@ -614,6 +631,7 @@ impl Render for GeminiEnhanceView {
             .w_full()
             .gap_4()
             .children(target_cards)
+            .children(custom_cards)
             .child(panel_card(
                 cx,
                 div()
@@ -630,107 +648,156 @@ impl Render for GeminiEnhanceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(t("免 TUN 进程级隔离代理与路径保存")),
+                                    .v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t("客户端代理分配")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t("点选代理池节点即时生效，无需额外保存")),
+                                    ),
                             )
-                            .child(
-                                AppButton::new("std-enh-goto-proxy-pool")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Settings)
-                                    .label(t("管理代理池"))
-                                    .on_click(move |_, _, cx| {
-                                        st_goto_settings
-                                            .update(cx, |s, cx| s.navigate(Route::Settings, cx));
-                                    }),
-                            ),
-                    )
-                    .children(slot_rows)
-                    .child(
-                        div()
-                            .v_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(div().text_xs().font_medium().child(t("插件级启动代理覆盖模式")))
                             .child(
                                 div()
                                     .h_flex()
-                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        AppButton::new("std-enh-pm-inherit")
+                                        AppButton::new("std-enh-toggle-adv")
+                                            .outline()
                                             .small()
-                                            .label(t("跟随代理池分配"))
-                                            .map(|b| {
-                                                if cur_mode == "inherit" {
-                                                    b.selected(true)
-                                                } else {
-                                                    b.outline()
-                                                }
+                                            .label(if adv_open {
+                                                t("收起高级选项")
+                                            } else {
+                                                t("高级路径与代理覆盖")
                                             })
                                             .on_click(move |_, _, cx| {
-                                                ent_inh.update(cx, |v, cx| {
-                                                    v.proxy_mode = "inherit".to_string();
+                                                ent_adv_toggle.update(cx, |v, cx| {
+                                                    v.advanced_expanded = !v.advanced_expanded;
                                                     cx.notify();
                                                 });
                                             }),
                                     )
                                     .child(
-                                        AppButton::new("std-enh-pm-direct")
+                                        AppButton::new("std-enh-goto-proxy-pool")
+                                            .outline()
                                             .small()
-                                            .label(t("强制直连"))
-                                            .map(|b| {
-                                                if cur_mode == "direct" {
-                                                    b.selected(true)
-                                                } else {
-                                                    b.outline()
-                                                }
-                                            })
+                                            .icon(IconName::Settings)
+                                            .label(t("管理代理池"))
                                             .on_click(move |_, _, cx| {
-                                                ent_dir.update(cx, |v, cx| {
-                                                    v.proxy_mode = "direct".to_string();
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        AppButton::new("std-enh-pm-custom")
-                                            .small()
-                                            .label(t("自定义启动代理"))
-                                            .map(|b| {
-                                                if cur_mode == "custom" {
-                                                    b.selected(true)
-                                                } else {
-                                                    b.outline()
-                                                }
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                ent_cus.update(cx, |v, cx| {
-                                                    v.proxy_mode = "custom".to_string();
-                                                    cx.notify();
-                                                });
+                                                st_goto_settings
+                                                    .update(cx, |s, cx| s.navigate(Route::Settings, cx));
                                             }),
                                     ),
-                            )
-                            .when(cur_mode == "custom", |col| {
-                                col.child(Input::new(&self.proxy_url_input))
-                            }),
+                            ),
                     )
-                    .child(
-                        div().h_flex().w_full().justify_end().child(
-                            AppButton::new("std-enh-save-btn")
-                                .primary()
-                                .small()
-                                .icon(IconName::Check)
-                                .label(t("保存路径与代理设置"))
-                                .on_click(move |_, _, cx| {
-                                    ent_save.update(cx, |v, cx| v.persist_now(cx));
-                                }),
-                        ),
-                    ),
+                    .children(slot_rows)
+                    .when(adv_open, |col| {
+                        col.child(
+                            div()
+                                .v_flex()
+                                .w_full()
+                                .gap_3()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.6))
+                                .children(advanced_path_rows)
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .child(t("插件级启动代理覆盖模式")),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    AppButton::new("std-enh-pm-inherit")
+                                                        .small()
+                                                        .label(t("跟随代理池分配"))
+                                                        .map(|b| {
+                                                            if cur_mode == "inherit" {
+                                                                b.selected(true)
+                                                            } else {
+                                                                b.outline()
+                                                            }
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_inh.update(cx, |v, cx| {
+                                                                v.proxy_mode = "inherit".to_string();
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                )
+                                                .child(
+                                                    AppButton::new("std-enh-pm-direct")
+                                                        .small()
+                                                        .label(t("强制直连"))
+                                                        .map(|b| {
+                                                            if cur_mode == "direct" {
+                                                                b.selected(true)
+                                                            } else {
+                                                                b.outline()
+                                                            }
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_dir.update(cx, |v, cx| {
+                                                                v.proxy_mode = "direct".to_string();
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                )
+                                                .child(
+                                                    AppButton::new("std-enh-pm-custom")
+                                                        .small()
+                                                        .label(t("自定义启动代理"))
+                                                        .map(|b| {
+                                                            if cur_mode == "custom" {
+                                                                b.selected(true)
+                                                            } else {
+                                                                b.outline()
+                                                            }
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_cus.update(cx, |v, cx| {
+                                                                v.proxy_mode = "custom".to_string();
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                        .when(cur_mode == "custom", |inner| {
+                                            inner.child(Input::new(&self.proxy_url_input))
+                                        }),
+                                )
+                                .child(
+                                    div().h_flex().w_full().justify_end().child(
+                                        AppButton::new("std-enh-save-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Check)
+                                            .label(t("保存路径与代理设置"))
+                                            .on_click(move |_, _, cx| {
+                                                ent_save.update(cx, |v, cx| v.persist_now(cx));
+                                            }),
+                                    ),
+                                ),
+                        )
+                    }),
             ))
-            .children(custom_cards)
     }
 }

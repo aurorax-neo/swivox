@@ -1206,11 +1206,11 @@ fn map_gemini_mcp_to_standard(snap: GeminiMcpSnapshot) -> StandardMcpSnapshot {
         supports_schema_sync: true,
         client_running: snap.client_running,
         banner_tip_zh: Some(
-            "生效提示：① Gemini.app 仅在启动时加载已同步的工具元数据，新增/修改 MCP 后请确保服务正在运行并点击「同步并重启客户端」（HTTP 类型主对话仅支持 127.0.0.1 / localhost 本地回环）；② 对话时请切换至「任务（Task）模式」或 Code Mode，普通快速问答模式不挂载本地 MCP，手打 @名称 纯文本不会触发挂载。"
+            "生效提示：① 客户端仅在启动时加载已同步的工具元数据，新增或修改 MCP 后请确认服务已启动，点击右上角「同步并重启生效」并新建对话（旧对话标签页不会热挂载新工具）；② Stdio 与 HTTP / SSE 服务均受支持（插件会自动为 HTTP / SSE 服务配置协议桥接并保持 mcp_config.json 标准格式兼容 Code Mode），重启后在输入框输入 @ 即可唤出工具提及菜单或直接让模型调用。"
                 .to_string(),
         ),
         banner_tip_en: Some(
-            "Notes: (1) Gemini.app loads synced tool metadata at startup — ensure your MCP server is running and click 'Sync & Restart Client' after changes (HTTP servers in main chat must use 127.0.0.1 / localhost); (2) Local MCP tools run only in Task / Agent mode or Code Mode, and typing literal '@name' text does not mount a server."
+            "Notes: (1) The client loads synced tool schemas at startup — ensure your MCP server is running, click 'Sync & Restart Client', and open a new chat tab; (2) Both Stdio and HTTP / SSE servers are supported (HTTP / SSE endpoints are automatically bridged while keeping mcp_config.json compatible with Code Mode), and typing '@' in a new chat opens the tool mention picker."
                 .to_string(),
         ),
         last_sync_note_zh: snap.last_sync_note_zh,
@@ -2688,12 +2688,15 @@ mod tests {
         assert_eq!(serialized["name"], "read_file");
         assert_eq!(serialized["readOnlyHint"], true);
         assert_eq!(serialized["destructiveHint"], false);
-        assert!(
-            serialized["inputSchemaJSON"]
-                .as_str()
-                .unwrap()
-                .contains("\"path\"")
-        );
+        let schema_b64 = serialized["inputSchemaJSON"]
+            .as_str()
+            .expect("inputSchemaJSON must serialize as Base64 for Swift Foundation.Data?");
+        assert!(crate::mcp::is_valid_base64_json_object(schema_b64));
+        let decoded_schema = String::from_utf8(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, schema_b64).unwrap(),
+        )
+        .unwrap();
+        assert!(decoded_schema.contains("\"path\""));
 
         let tmp = TempDir::new().unwrap();
         let mcp_path = tmp.path().join(".gemini/config/mcp_config.json");
@@ -2794,6 +2797,10 @@ mod tests {
                     id: "html1".to_string(),
                     transport: McpTransport::Http,
                     url: format!("http://{addr}/mcp"),
+                    headers: vec![McpKeyValue {
+                        key: "Authorization".to_string(),
+                        value: "Bearer secret-token-123".to_string(),
+                    }],
                     enabled: true,
                     ..Default::default()
                 },
@@ -2808,22 +2815,72 @@ mod tests {
             assert_eq!(html1.synced_tool_count, Some(2));
             assert_eq!(html1.status_tone.as_deref(), Some("good"));
 
-            // 校验 SwiftData 表已写入 Z_PK=9 的 html1 行且 Z_PRIMARYKEY.Z_MAX 已推进到 9，1P git 行完好无损
+            // 校验 SwiftData 表已写入 Z_PK=9 的 html1 行且 ZCOMMAND 指向桥接二进制、ZSANDBOXCONFIGDATA 为 NULL、敏感 Header 仅存于环境变量
             let conn = Connection::open(&store_path).unwrap();
-            let (pk, is_bundled, desc, ops_raw): (i64, i64, String, Vec<u8>) = conn
+            let (pk, is_bundled, zcmd, zargs, zenv, zsbx, desc, ops_raw): (
+                i64,
+                i64,
+                String,
+                Vec<u8>,
+                Vec<u8>,
+                Option<Vec<u8>>,
+                String,
+                Vec<u8>,
+            ) = conn
                 .query_row(
-                    "SELECT Z_PK, ZISBUNDLED, ZSERVERDESCRIPTION, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
+                    "SELECT Z_PK, ZISBUNDLED, ZCOMMAND, ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSERVERDESCRIPTION, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
                 )
                 .unwrap();
             assert_eq!(pk, 9);
             assert_eq!(is_bundled, 0);
+            assert!(
+                zcmd.contains("swivox-plugin-gemini"),
+                "expected bridge binary in ZCOMMAND, got {zcmd}"
+            );
+            assert!(!zcmd.starts_with("http://"));
+            assert!(zsbx.is_none(), "ZSANDBOXCONFIGDATA must be SQL NULL");
+            let expected_args = crate::mcp::encode_nskeyedarchiver_string_array_bplist(&[
+                "--mcp-http-stdio-bridge".to_string(),
+                "--url".to_string(),
+                format!("http://{addr}/mcp"),
+            ]);
+            assert_eq!(zargs, expected_args);
+            let env_str = String::from_utf8(zenv).unwrap();
+            assert!(env_str.contains(crate::mcp::MCP_BRIDGE_HEADERS_ENV_KEY));
+            assert!(env_str.contains("Bearer secret-token-123"));
+            assert!(
+                !String::from_utf8_lossy(&zargs).contains("secret-token-123"),
+                "secret headers must never be placed in CLI ZARGUMENTS"
+            );
             assert_eq!(desc, "Local HTML1 workspace tools");
             let ops_str = String::from_utf8(ops_raw).unwrap();
             assert!(ops_str.contains("\"server_info\""));
             assert!(ops_str.contains("\"exec_command\""));
             assert!(ops_str.contains("\"inputSchemaJSON\""));
+            let ops_parsed: Vec<serde_json::Value> = serde_json::from_str(&ops_str).unwrap();
+            assert_eq!(ops_parsed.len(), 2);
+            for op in &ops_parsed {
+                let b64 = op["inputSchemaJSON"]
+                    .as_str()
+                    .expect("inputSchemaJSON must be Base64 string for Swift Foundation.Data?");
+                assert!(
+                    crate::mcp::is_valid_base64_json_object(b64),
+                    "inputSchemaJSON must decode from Base64 into a valid JSON schema object, got {b64}"
+                );
+            }
 
             let z_max: i64 = conn
                 .query_row(
@@ -2834,9 +2891,55 @@ mod tests {
                 .unwrap();
             assert_eq!(z_max, 9);
 
-            // 尝试删除 1P 保留 ID 必须被拒绝，而删除 html1 应清理 ZISBUNDLED=0 行
+            // 模拟旧版本遗留的损坏行（ZCOMMAND 直接写了 http:// URL、ZSANDBOXCONFIGDATA 为空字节串 b""、且 inputSchemaJSON 为非 Base64 裸 JSON 串），验证离线自愈迁移
+            let legacy_raw_ops = br#"[{"name":"server_info","description":"legacy","readOnlyHint":true,"destructiveHint":false,"inputSchemaJSON":"{\"type\":\"object\"}"}]"#;
+            conn.execute(
+                "UPDATE ZPERSISTENTCUSTOMLOCALMCPSERVER SET ZCOMMAND = ?1, ZARGUMENTS = ?2, ZSANDBOXCONFIGDATA = ?3, ZSUPPORTEDOPERATIONSDATA = ?4 WHERE ZID = 'html1'",
+                params![
+                    format!("http://{addr}/mcp"),
+                    crate::mcp::EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST,
+                    &[] as &[u8],
+                    legacy_raw_ops.as_slice()
+                ],
+            )
+            .unwrap();
+            let stale_snap = load_gemini_mcp_snapshot(None).unwrap();
+            let stale_html1 = stale_snap.servers.iter().find(|s| s.id == "html1").unwrap();
+            assert_eq!(stale_html1.status_tone.as_deref(), Some("warn"));
+
+            let healed_cnt = crate::mcp::ensure_enabled_gemini_mcp_tools_hydrated(None).await;
+            assert_eq!(healed_cnt, 1);
+            let (healed_cmd, healed_sbx, healed_ops_raw): (String, Option<Vec<u8>>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT ZCOMMAND, ZSANDBOXCONFIGDATA, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(healed_cmd.contains("swivox-plugin-gemini"));
+            assert!(healed_sbx.is_none());
+            let healed_ops: Vec<serde_json::Value> =
+                serde_json::from_slice(&healed_ops_raw).unwrap();
+            assert!(
+                crate::mcp::is_valid_base64_json_object(
+                    healed_ops[0]["inputSchemaJSON"].as_str().unwrap()
+                ),
+                "healed row must have Base64 inputSchemaJSON"
+            );
+
+            // 停用 html1 时应同步移除 SwiftData 中的 ZISBUNDLED=0 行，而 1P git 行完好无损
+            let _ = set_gemini_mcp_server_enabled("html1", false, None).unwrap();
+            let html1_after_disable: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(html1_after_disable, 0);
+
+            // 尝试删除 1P 保留 ID 必须被拒绝
             assert!(!delete_swiftdata_mcp_server_at(&store_path, "git").unwrap());
-            assert!(delete_swiftdata_mcp_server_at(&store_path, "html1").unwrap());
             let git_still_there: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'git' AND ZISBUNDLED = 1",
@@ -2849,6 +2952,230 @@ mod tests {
 
         set_gemini_mcp_swiftdata_store_path_for_tests(prev_store);
         set_gemini_mcp_config_path_for_tests(prev_mcp);
+    }
+
+    #[test]
+    fn encodes_nskeyedarchiver_bplist_and_schema_base64_accurately() {
+        use crate::mcp::{
+            EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST, encode_nskeyedarchiver_string_array_bplist,
+            is_valid_base64_json_object, normalize_input_schema_base64,
+        };
+
+        assert_eq!(
+            encode_nskeyedarchiver_string_array_bplist(&[]),
+            EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST
+        );
+        let b64 = normalize_input_schema_base64(r#"{"type":"object","properties":{}}"#)
+            .expect("normalize raw schema");
+        assert!(is_valid_base64_json_object(&b64));
+        assert_eq!(normalize_input_schema_base64(&b64).as_deref(), Some(b64.as_str()));
+        assert!(!is_valid_base64_json_object(r#"{"type":"object"}"#));
+
+        let args = vec![
+            "--mcp-http-stdio-bridge".to_string(),
+            "--url".to_string(),
+            "http://127.0.0.1:28766/mcp".to_string(),
+            "--label=中文参数".to_string(),
+        ];
+        let bplist = encode_nskeyedarchiver_string_array_bplist(&args);
+        assert!(bplist.starts_with(b"bplist00"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = TempDir::new().unwrap();
+            let plist_file = tmp.path().join("args.bplist");
+            std::fs::write(&plist_file, &bplist).unwrap();
+            let status = std::process::Command::new("/usr/bin/plutil")
+                .args(["-lint", "-s"])
+                .arg(&plist_file)
+                .status()
+                .expect("run plutil -lint");
+            assert!(status.success(), "plutil -lint rejected generated bplist00");
+        }
+    }
+
+    #[test]
+    fn bridges_stdio_jsonrpc_and_sse_with_session_recovery() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::Value;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::mcp::run_mcp_http_stdio_bridge_io;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let step = Arc::new(AtomicUsize::new(0));
+            let step_srv = step.clone();
+
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = step_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some((hdrs, body)) = text.split_once("\r\n\r\n") {
+                            let expected_len = hdrs
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= expected_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+                    if req_text.starts_with("DELETE ") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        break;
+                    }
+                    assert!(
+                        req_text.to_ascii_lowercase().contains("x-custom-token: tok-abc"),
+                        "missing custom bridge header in request #{idx}: {req_text}"
+                    );
+
+                    let resp = match idx {
+                        // 0: 初次 initialize -> sid-1
+                        0 => {
+                            let body = r#"{"jsonrpc":"2.0","id":"init-uuid-1","result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        // 1: notifications/initialized -> 202 Accepted 空响应体
+                        1 => {
+                            assert!(req_text.to_ascii_lowercase().contains("mcp-session-id: sid-1"));
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        // 2: tools/call -> SSE 流（含服务端通知 + 最终结果）
+                        2 => {
+                            assert!(req_text.to_ascii_lowercase().contains("mcp-session-id: sid-1"));
+                            let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\"}}\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"call-uuid-2\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"html1-tool-ok\"}]}}\r\n\r\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        // 3: 模拟服务端重启后旧 sid-1 失效返回 404
+                        3 => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nSession expired"
+                                .to_string()
+                        }
+                        // 4: 桥接器自动重放 initialize -> 颁发新 sid-2
+                        4 => {
+                            let body = r#"{"jsonrpc":"2.0","id":"init-uuid-1","result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        // 5: 桥接器自动补发 notifications/initialized (sid-2)
+                        5 => {
+                            assert!(req_text.to_ascii_lowercase().contains("mcp-session-id: sid-2"));
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        // 6: 桥接器带新 sid-2 重试原请求成功
+                        _ => {
+                            assert!(req_text.to_ascii_lowercase().contains("mcp-session-id: sid-2"));
+                            let body = r#"{"jsonrpc":"2.0","id":99,"result":{"tools":[{"name":"read_file"}]}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let (mut client_to_bridge, bridge_stdin) = tokio::io::duplex(65_536);
+            let (bridge_stdout, bridge_to_client) = tokio::io::duplex(65_536);
+            let url = format!("http://{addr}/mcp");
+            let hdrs = vec![McpKeyValue {
+                key: "X-Custom-Token".to_string(),
+                value: "tok-abc".to_string(),
+            }];
+            let bridge_task = tokio::spawn(async move {
+                run_mcp_http_stdio_bridge_io(&url, &hdrs, bridge_stdin, bridge_stdout).await
+            });
+
+            let mut out_reader = BufReader::new(bridge_to_client);
+            let mut line = String::new();
+
+            // 1) initialize + notifications/initialized
+            client_to_bridge
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":\"init-uuid-1\",\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                )
+                .await
+                .unwrap();
+            line.clear();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v1: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v1["id"], "init-uuid-1");
+
+            // 2) Content-Length 帧格式的 tools/call -> 应收到 1 条服务端通知 + 1 条最终 SSE 响应（且之前的 202 空通知未污染输出流）
+            let call_json = r#"{"jsonrpc":"2.0","id":"call-uuid-2","method":"tools/call","params":{"name":"read_file"}}"#;
+            let framed = format!("Content-Length: {}\r\n\r\n{}", call_json.len(), call_json);
+            client_to_bridge.write_all(framed.as_bytes()).await.unwrap();
+
+            line.clear();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v_notif: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v_notif["method"], "notifications/message");
+
+            line.clear();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v_call: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v_call["id"], "call-uuid-2");
+            assert_eq!(v_call["result"]["content"][0]["text"], "html1-tool-ok");
+
+            // 3) 服务端会话过期 404 后自动重握手并透明返回结果
+            client_to_bridge
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}\n")
+                .await
+                .unwrap();
+            line.clear();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v_recovered: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v_recovered["id"], 99);
+            assert_eq!(v_recovered["result"]["tools"][0]["name"], "read_file");
+
+            drop(client_to_bridge);
+            bridge_task.await.unwrap().expect("bridge exited cleanly");
+            server_task.abort();
+        });
     }
 
     #[test]

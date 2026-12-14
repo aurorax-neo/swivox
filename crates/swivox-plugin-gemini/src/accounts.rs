@@ -1243,10 +1243,6 @@ pub async fn launch_active_gemini_client(
     }
 
     let app_is_stopped = !install.running || should_stop_first;
-    // 在 Gemini.app 停止期间顺带自动探测补齐所有已启用 MCP Server 的工具元数据缓存（零 SQLite WAL 锁竞争）
-    if app_is_stopped && !is_test_thread_override_active() {
-        let _ = crate::mcp::ensure_enabled_gemini_mcp_tools_hydrated(Some(&custom_path_probe)).await;
-    }
     // 在进入 state_lock() 临界区前先行预热 macOS 钥匙串主密钥缓存：
     // 若首次弹窗等待用户点击「始终允许」，绝不持有 GEMINI_STATE_LOCK 阻塞后台状态与额度轮询 RPC。
     if app_is_stopped
@@ -1300,6 +1296,11 @@ pub async fn launch_active_gemini_client(
             .await
             .context("准备 Gemini.app 会话凭据任务失败")??
     };
+
+    // 在账号 Data/<userAlias> 会话恢复落盘后、拉起 Gemini.app 前自动补齐/迁移所有已启用 MCP 工具缓存与实验开关（零 SQLite 锁竞争）
+    if app_is_stopped && !is_test_thread_override_active() {
+        let _ = crate::mcp::ensure_enabled_gemini_mcp_tools_hydrated(Some(&custom_path)).await;
+    }
 
     let mut outcome = tokio::task::spawn_blocking(move || {
         launch_gemini_app(Some(&custom_path), proxy.as_deref(), None, false)

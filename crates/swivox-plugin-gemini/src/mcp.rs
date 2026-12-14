@@ -1,19 +1,23 @@
 //! `~/.gemini/config/mcp_config.json` 结构化管理、MCP `tools/list` 工具元数据实时探测、
-//! `Gemini.app` 本地 SwiftData（`custom-local-mcp-servers.store`）工具缓存水合与内置预设挂载。
+//! `Gemini.app` 本地 SwiftData（`custom-local-mcp-servers.store`）工具缓存水合与内置 HTTP-Stdio 协议桥接。
 //!
 //! 背景（基于 `Gemini.app 1.153.4` 实机逆向验证）：
-//! 1. `Gemini.app` 开启 `enableLocalMcpDirectTools` 后不再向模型注入 `client:list_mcp` / `client:execute_mcp`，
-//!    而是在 `ChatQueryHandler` 中直接把各启用 MCP Server 的 `entry.supportedOperations` 展开为独立工具
-//!    （`custom_local_mcp__<serverId>:<toolName>`）；若 `supportedOperations` 为空，该 MCP Server 会被静默跳过！
-//! 2. `McpServerRegistry.loadMcpConfigFile()` 解析 `~/.gemini/config/mcp_config.json` 时默认不会主动连服务拉取 `tools/list`，
-//!    仅从 `~/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store`
-//!    （`ZPERSISTENTCUSTOMLOCALMCPSERVER.ZSUPPORTEDOPERATIONSDATA`）继承同 `id` 已缓存的 `[McpOperationInfo]`。
-//! 3. 此外，`Gemini.app` 主对话要求 `com.google.GeminiMacOS` UserDefaults 中 `<userAlias>_mcpTool_<id>_enabled = true`，
-//!    且 `mcp_config.json` 中的 HTTP 类型仅接受本地回环地址（`127.0.0.1` / `localhost` / `::1`）。
+//! 1. `ChatQueryHandler` 与 `RemoteControlServiceImpl.registerDevice()` 在 `addMcpAndBrowserTools` 中直接把各启用
+//!    自定义 MCP Server 的 `entry.supportedOperations` 展开为独立工具（`custom_local_mcp__<serverId>:<toolName>`）；
+//!    若 `supportedOperations` 为空或反序列化失败，该 MCP Server 会被静默跳过。
+//! 2. `McpOperationInfo`（`0x106329438`）中的 `inputSchemaJSON` 字段类型为 Swift `Foundation.Data?` 而非 `String?`：
+//!    `Foundation.JSONEncoder` / `JSONDecoder` 默认按标准 Base64 编解码 `Data`，若直接写入裸 JSON 字符串会导致
+//!    `DecodingError.dataCorrupted` 并使整组 `supportedOperations` 回退为空数组 `[]`。
+//! 3. `McpServerRegistry.loadMcpConfigFile()` 启动时默认将 `mcp_config.json` 条目的 `supportedOperations` 置空，
+//!    而 `loadPersistedServers()`（`custom-local-mcp-servers.store`）虽会加载 `ZSUPPORTEDOPERATIONSDATA`，但
+//!    `PersistentCustomLocalMcpServer.toEntry()` 仅支持 `.stdio(command: ZCOMMAND, args: ZARGUMENTS, env: ZENVIRONMENTVARIABLES)`。
 //!
-//! 因此本模块在无损维护 `~/.gemini/config/mcp_config.json`（兼容内置 Code Mode `Helpers/agy`）的同时，
-//! 自动对已启用的 Stdio / HTTP MCP Server 执行 `initialize` + `tools/list` 握手探测，将工具名称、描述、
-//! `readOnlyHint`、`destructiveHint` 与 `inputSchemaJSON` 同步写入 `custom-local-mcp-servers.store` 并联动启用开关。
+//! 因此本模块在无损维护标准 `~/.gemini/config/mcp_config.json`（兼容内置 Code Mode `Helpers/agy`）的同时：
+//! - 自动对已启用的 Stdio / HTTP MCP Server 执行 `initialize` + `tools/list` 握手探测；
+//! - 将工具元数据（含 Base64 编码的 `inputSchemaJSON` `Data`）与 `NSKeyedArchiver` 参数同步写入
+//!   `custom-local-mcp-servers.store`（对 HTTP / SSE 类型自动挂载 `swivox-plugin-gemini --mcp-http-stdio-bridge --url <url>`
+//!   零配置桥接入口，请求头通过环境变量安全透传）；
+//! - 同步写入 UserDefaults `<userAlias>_mcpTool_<id>_enabled` 启用状态。
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -22,11 +26,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use swivox_core::mcp_config::{McpKeyValue, McpTransport};
 use swivox_core::rusqlite::{self, OptionalExtension, params};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use url::Url;
 
 use crate::process::{BUNDLED_HELPER_MCP_SPECS, discover_gemini_installation};
@@ -45,7 +50,7 @@ pub const GEMINI_RESERVED_1P_MCP_IDS: &[&str] = &[
 ];
 
 /// Apple `NSKeyedArchiver` 归档空 `NSArray` (`[] as [String]`) 的标准 164 字节 `bplist00` 常量（与 `Gemini.app` 原生存储逐字节一致）。
-const EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST: &[u8] = &[
+pub const EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST: &[u8] = &[
     0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x30, 0x30, 0xD4, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
     0x0A, 0x58, 0x24, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x59, 0x24, 0x61, 0x72, 0x63, 0x68,
     0x69, 0x76, 0x65, 0x72, 0x54, 0x24, 0x74, 0x6F, 0x70, 0x58, 0x24, 0x6F, 0x62, 0x6A, 0x65, 0x63,
@@ -61,6 +66,222 @@ const EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST: &[u8] = &[
     0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA4,
 ];
+
+/// HTTP-Stdio 桥接子进程用于传递自定义 HTTP 请求头的环境变量键名（避免敏感 Token 出现在命令行参数中）。
+pub const MCP_BRIDGE_HEADERS_ENV_KEY: &str = "SWIVOX_MCP_BRIDGE_HEADERS_JSON";
+
+/// 校验字符串是否为合法的 Base64 编码 JSON 对象（对应 Swift `McpOperationInfo.inputSchemaJSON: Foundation.Data?`）。
+pub fn is_valid_base64_json_object(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = BASE64_STANDARD.decode(trimmed) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_object())
+}
+
+/// 将任意合法 JSON 对象字符串或已是 Base64 的 `inputSchemaJSON` 归一化为标准 Base64 `Data` 字符串。
+pub fn normalize_input_schema_base64(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_valid_base64_json_object(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    if !parsed.is_object() {
+        return None;
+    }
+    let canonical = serde_json::to_vec(&parsed).ok()?;
+    Some(BASE64_STANDARD.encode(canonical))
+}
+
+enum BplistObj {
+    Int(u64),
+    Uid(u32),
+    Str(String),
+    Array(Vec<usize>),
+    Dict(Vec<(usize, usize)>),
+}
+
+fn write_bplist_uint(buf: &mut Vec<u8>, val: u64) {
+    if val <= 0xFF {
+        buf.push(0x10);
+        buf.push(val as u8);
+    } else if val <= 0xFFFF {
+        buf.push(0x11);
+        buf.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= 0xFFFF_FFFF {
+        buf.push(0x12);
+        buf.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        buf.push(0x13);
+        buf.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn write_bplist_type_and_count(buf: &mut Vec<u8>, marker_hi: u8, count: usize) {
+    if count < 15 {
+        buf.push((marker_hi << 4) | (count as u8));
+    } else {
+        buf.push((marker_hi << 4) | 0x0F);
+        write_bplist_uint(buf, count as u64);
+    }
+}
+
+fn write_bplist_obj_ref(buf: &mut Vec<u8>, idx: usize, ref_size: u8) {
+    match ref_size {
+        1 => buf.push(idx as u8),
+        2 => buf.extend_from_slice(&(idx as u16).to_be_bytes()),
+        _ => buf.extend_from_slice(&(idx as u32).to_be_bytes()),
+    }
+}
+
+/// 将字符串切片编码为 Apple `NSKeyedArchiver` 二进制 plist（`bplist00`）格式的 `NSArray<NSString *>`，
+/// 供 `Gemini.app` `PersistentCustomLocalMcpServer.ZARGUMENTS` 原生反序列化。
+pub fn encode_nskeyedarchiver_string_array_bplist(args: &[String]) -> Vec<u8> {
+    let n = args.len();
+    let class_uid_idx = 16 + n;
+    let first_str_idx = 17 + n;
+    let class_dict_idx = 17 + 2 * n;
+
+    let mut top_objects_refs = Vec::with_capacity(3 + n);
+    top_objects_refs.push(11);
+    top_objects_refs.push(12);
+    for i in 0..n {
+        top_objects_refs.push(first_str_idx + i);
+    }
+    top_objects_refs.push(class_dict_idx);
+
+    let ns_objects_uid_refs: Vec<usize> = (0..n).map(|i| 16 + i).collect();
+
+    let mut objs = Vec::with_capacity(23 + 2 * n);
+    objs.push(BplistObj::Dict(vec![(1, 5), (2, 6), (3, 7), (4, 10)])); // 0
+    objs.push(BplistObj::Str("$version".to_string())); // 1
+    objs.push(BplistObj::Str("$archiver".to_string())); // 2
+    objs.push(BplistObj::Str("$top".to_string())); // 3
+    objs.push(BplistObj::Str("$objects".to_string())); // 4
+    objs.push(BplistObj::Int(100_000)); // 5
+    objs.push(BplistObj::Str("NSKeyedArchiver".to_string())); // 6
+    objs.push(BplistObj::Dict(vec![(8, 9)])); // 7
+    objs.push(BplistObj::Str("root".to_string())); // 8
+    objs.push(BplistObj::Uid(1)); // 9
+    objs.push(BplistObj::Array(top_objects_refs)); // 10
+    objs.push(BplistObj::Str("$null".to_string())); // 11
+    objs.push(BplistObj::Dict(vec![(13, 15), (14, class_uid_idx)])); // 12
+    objs.push(BplistObj::Str("NS.objects".to_string())); // 13
+    objs.push(BplistObj::Str("$class".to_string())); // 14
+    objs.push(BplistObj::Array(ns_objects_uid_refs)); // 15
+    for i in 0..n {
+        objs.push(BplistObj::Uid((2 + i) as u32)); // 16 + i
+    }
+    objs.push(BplistObj::Uid((2 + n) as u32)); // 16 + n (class_uid_idx)
+    for s in args {
+        objs.push(BplistObj::Str(s.clone())); // 17 + n + i
+    }
+    objs.push(BplistObj::Dict(vec![
+        (class_dict_idx + 1, class_dict_idx + 3),
+        (class_dict_idx + 2, class_dict_idx + 4),
+    ])); // class_dict_idx
+    objs.push(BplistObj::Str("$classname".to_string())); // class_dict_idx + 1
+    objs.push(BplistObj::Str("$classes".to_string())); // class_dict_idx + 2
+    objs.push(BplistObj::Str("NSArray".to_string())); // class_dict_idx + 3
+    objs.push(BplistObj::Array(vec![
+        class_dict_idx + 3,
+        class_dict_idx + 5,
+    ])); // class_dict_idx + 4
+    objs.push(BplistObj::Str("NSObject".to_string())); // class_dict_idx + 5
+
+    let num_objects = objs.len();
+    let ref_size: u8 = if num_objects <= 256 {
+        1
+    } else if num_objects <= 65_536 {
+        2
+    } else {
+        4
+    };
+
+    let mut out = Vec::with_capacity(256 + n * 32);
+    out.extend_from_slice(b"bplist00");
+    let mut offsets = Vec::with_capacity(num_objects);
+
+    for obj in &objs {
+        offsets.push(out.len());
+        match obj {
+            BplistObj::Int(v) => write_bplist_uint(&mut out, *v),
+            BplistObj::Uid(u) => {
+                if *u <= 0xFF {
+                    out.push(0x80);
+                    out.push(*u as u8);
+                } else if *u <= 0xFFFF {
+                    out.push(0x81);
+                    out.extend_from_slice(&(*u as u16).to_be_bytes());
+                } else {
+                    out.push(0x83);
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+            }
+            BplistObj::Str(s) => {
+                if s.is_ascii() {
+                    write_bplist_type_and_count(&mut out, 0x5, s.len());
+                    out.extend_from_slice(s.as_bytes());
+                } else {
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    write_bplist_type_and_count(&mut out, 0x6, units.len());
+                    for u in units {
+                        out.extend_from_slice(&u.to_be_bytes());
+                    }
+                }
+            }
+            BplistObj::Array(items) => {
+                write_bplist_type_and_count(&mut out, 0xA, items.len());
+                for idx in items {
+                    write_bplist_obj_ref(&mut out, *idx, ref_size);
+                }
+            }
+            BplistObj::Dict(pairs) => {
+                write_bplist_type_and_count(&mut out, 0xD, pairs.len());
+                for (k, _) in pairs {
+                    write_bplist_obj_ref(&mut out, *k, ref_size);
+                }
+                for (_, v) in pairs {
+                    write_bplist_obj_ref(&mut out, *v, ref_size);
+                }
+            }
+        }
+    }
+
+    let offset_table_start = out.len();
+    let offset_int_size: u8 = if offset_table_start <= 0xFF {
+        1
+    } else if offset_table_start <= 0xFFFF {
+        2
+    } else if offset_table_start <= 0xFFFF_FFFF {
+        4
+    } else {
+        8
+    };
+
+    for &off in &offsets {
+        match offset_int_size {
+            1 => out.push(off as u8),
+            2 => out.extend_from_slice(&(off as u16).to_be_bytes()),
+            4 => out.extend_from_slice(&(off as u32).to_be_bytes()),
+            _ => out.extend_from_slice(&(off as u64).to_be_bytes()),
+        }
+    }
+
+    out.extend_from_slice(&[0u8; 6]);
+    out.push(offset_int_size);
+    out.push(ref_size);
+    out.extend_from_slice(&(num_objects as u64).to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(&(offset_table_start as u64).to_be_bytes());
+    out
+}
 
 thread_local! {
     static TEST_MCP_CONFIG_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -253,6 +474,229 @@ pub fn is_gemini_loopback_http_url(raw_url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// 校验 HTTP MCP URL 是否为合法的 `http://` 或 `https://` 地址。
+pub fn is_valid_http_mcp_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+}
+
+/// 解析内置 `--mcp-http-stdio-bridge` 桥接可执行文件路径（优先取已安装插件目录 `bin/swivox-plugin-gemini`）。
+pub fn resolve_gemini_plugin_bridge_binary_path() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "swivox-plugin-gemini.exe"
+    } else {
+        "swivox-plugin-gemini"
+    };
+    if let Some(plugin_dir) = crate::accounts::current_runtime_plugin_dir() {
+        let cand = plugin_dir.join("bin").join(exe_name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    if !is_mcp_test_override_active() {
+        let installed = swivox_core::paths::default_plugin_installed_dir("gemini")
+            .join("bin")
+            .join(exe_name);
+        if installed.is_file() {
+            return installed;
+        }
+        if let Ok(cur) = std::env::current_exe()
+            && cur
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("swivox-plugin-gemini"))
+        {
+            return cur;
+        }
+    }
+    swivox_core::paths::default_plugin_installed_dir("gemini")
+        .join("bin")
+        .join(exe_name)
+}
+
+fn build_augmented_search_paths() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(os_path) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&os_path) {
+            push_unique(p);
+        }
+    }
+
+    if let Some(base) = directories::BaseDirs::new() {
+        let home = base.home_dir();
+        for rel in [
+            ".local/bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".deno/bin",
+            ".volta/bin",
+            ".pyenv/shims",
+            ".asdf/shims",
+            "Library/pnpm",
+            ".local/share/pnpm",
+            "Library/Application Support/fnm/aliases/default/bin",
+            ".local/share/fnm/aliases/default/bin",
+        ] {
+            let cand = home.join(rel);
+            if cand.is_dir() {
+                push_unique(cand);
+            }
+        }
+        let nvm_nodes = home.join(".nvm/versions/node");
+        if let Ok(rd) = std::fs::read_dir(nvm_nodes) {
+            let mut versions: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest_bin) = versions.pop() {
+                push_unique(latest_bin);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    for sys in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push_unique(PathBuf::from(sys));
+    }
+
+    dirs
+}
+
+/// 将裸命令名（如 `npx`、`uvx`、`python3`）解析为磁盘绝对路径（若存在），并返回增强后的 `PATH` 字符串，
+/// 避免 Finder / LaunchServices 启动的 GUI 进程因默认 `PATH` 过窄而找不到工具链。
+pub fn resolve_stdio_command_and_default_path(raw_cmd: &str) -> (String, String) {
+    let trimmed = raw_cmd.trim();
+    let search_dirs = build_augmented_search_paths();
+    let joined_path = std::env::join_paths(&search_dirs)
+        .ok()
+        .and_then(|os| os.into_string().ok())
+        .unwrap_or_default();
+
+    if trimmed.is_empty() {
+        return (String::new(), joined_path);
+    }
+
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(base) = directories::BaseDirs::new()
+    {
+        base.home_dir().join(rest).display().to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    if expanded.contains('/') || expanded.contains('\\') {
+        return (expanded, joined_path);
+    }
+
+    #[cfg(windows)]
+    let exts: &[&str] = &["", ".exe", ".cmd", ".bat"];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+
+    for dir in &search_dirs {
+        for ext in exts {
+            let cand = dir.join(format!("{expanded}{ext}"));
+            if cand.is_file() {
+                return (cand.display().to_string(), joined_path);
+            }
+        }
+    }
+
+    (expanded, joined_path)
+}
+
+fn serialize_bridge_headers_json(headers: &[McpKeyValue]) -> Option<String> {
+    let mut hdr_map = Map::new();
+    for kv in headers {
+        let k = kv.key.trim();
+        if !k.is_empty() {
+            hdr_map.insert(k.to_string(), Value::String(kv.value.trim().to_string()));
+        }
+    }
+    if hdr_map.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&Value::Object(hdr_map)).ok()
+    }
+}
+
+/// 计算给定 MCP Server 写入 `custom-local-mcp-servers.store` 时的权威 `(ZCOMMAND, ZARGUMENTS_BPLIST, ZENVIRONMENTVARIABLES_MAP)`。
+fn compute_swiftdata_launch_spec(
+    entry: &GeminiMcpServerEntry,
+) -> (String, Vec<u8>, Map<String, Value>) {
+    let mut env_obj = Map::new();
+    for kv in &entry.env {
+        let k = kv.key.trim();
+        if !k.is_empty() {
+            env_obj.insert(k.to_string(), Value::String(kv.value.clone()));
+        }
+    }
+
+    match entry.transport {
+        McpTransport::Http => {
+            let bridge_bin = resolve_gemini_plugin_bridge_binary_path()
+                .display()
+                .to_string();
+            let bridge_args = vec![
+                "--mcp-http-stdio-bridge".to_string(),
+                "--url".to_string(),
+                entry.url.trim().to_string(),
+            ];
+            if let Some(hdr_json) = serialize_bridge_headers_json(&entry.headers) {
+                env_obj.insert(
+                    MCP_BRIDGE_HEADERS_ENV_KEY.to_string(),
+                    Value::String(hdr_json),
+                );
+            }
+            (
+                bridge_bin,
+                encode_nskeyedarchiver_string_array_bplist(&bridge_args),
+                env_obj,
+            )
+        }
+        McpTransport::Stdio => {
+            let (resolved_cmd, augmented_path) =
+                resolve_stdio_command_and_default_path(entry.command.trim());
+            let clean_args: Vec<String> = entry
+                .args
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect();
+            if !entry.bundled_helper
+                && !env_obj.contains_key("PATH")
+                && !augmented_path.is_empty()
+            {
+                env_obj.insert("PATH".to_string(), Value::String(augmented_path));
+            }
+            (
+                resolved_cmd,
+                encode_nskeyedarchiver_string_array_bplist(&clean_args),
+                env_obj,
+            )
+        }
+    }
+}
+
 fn local_probed_ops_cache_path() -> PathBuf {
     if let Some(cfg_path) = TEST_MCP_CONFIG_PATH.with(|slot| slot.borrow().clone()) {
         return cfg_path.with_file_name("swivox_mcp_probed_ops_cache.json");
@@ -292,7 +736,66 @@ fn update_local_probed_ops_cache(server_id: &str, ops: Option<&[GeminiCachedMcpO
     write_local_probed_ops_cache(&cache);
 }
 
-fn read_swiftdata_cached_rows_at(store_path: &Path) -> BTreeMap<String, usize> {
+#[derive(Debug, Clone, Default)]
+struct SwiftDataCachedMcpRow {
+    tool_count: usize,
+    is_bundled: bool,
+    command: String,
+    arguments_blob: Vec<u8>,
+    env_blob: Vec<u8>,
+    sandbox_is_null: bool,
+    operations: Vec<GeminiCachedMcpOperation>,
+    server_description: String,
+}
+
+fn swiftdata_row_matches_entry_spec(
+    row: &SwiftDataCachedMcpRow,
+    entry: &GeminiMcpServerEntry,
+) -> bool {
+    if row.is_bundled || is_reserved_1p_mcp_id(&entry.id) {
+        return row.tool_count > 0;
+    }
+    if row.tool_count == 0 || row.operations.is_empty() || !row.sandbox_is_null {
+        return false;
+    }
+    if !row.operations.iter().all(|op| {
+        op.input_schema_json
+            .as_deref()
+            .is_none_or(is_valid_base64_json_object)
+    }) {
+        return false;
+    }
+    let (exp_cmd, exp_args, exp_env) = compute_swiftdata_launch_spec(entry);
+    if row.command != exp_cmd || row.arguments_blob != exp_args {
+        return false;
+    }
+    let actual_env: Map<String, Value> =
+        serde_json::from_slice(&row.env_blob).unwrap_or_default();
+    for (k, exp_v) in &exp_env {
+        if k == "PATH" && entry.env.iter().all(|kv| kv.key.trim() != "PATH") {
+            if actual_env
+                .get("PATH")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return false;
+            }
+            continue;
+        }
+        if actual_env.get(k) != Some(exp_v) {
+            return false;
+        }
+    }
+    if entry.transport == McpTransport::Http && entry.headers.is_empty() {
+        if actual_env.contains_key(MCP_BRIDGE_HEADERS_ENV_KEY) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_swiftdata_cached_rows_at(store_path: &Path) -> BTreeMap<String, SwiftDataCachedMcpRow> {
     let mut out = BTreeMap::new();
     if !store_path.is_file() {
         return out;
@@ -304,15 +807,29 @@ fn read_swiftdata_cached_rows_at(store_path: &Path) -> BTreeMap<String, usize> {
         return out;
     };
     let _ = conn.busy_timeout(Duration::from_millis(800));
-    let Ok(mut stmt) =
-        conn.prepare("SELECT ZID, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER")
-    else {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ZID,
+                COALESCE(ZISBUNDLED, 0),
+                COALESCE(ZCOMMAND, ''),
+                ZARGUMENTS,
+                ZENVIRONMENTVARIABLES,
+                ZSANDBOXCONFIGDATA,
+                ZSUPPORTEDOPERATIONSDATA,
+                COALESCE(ZSERVERDESCRIPTION, '')
+         FROM ZPERSISTENTCUSTOMLOCALMCPSERVER",
+    ) else {
         return out;
     };
     let Ok(rows) = stmt.query_map([], |row| {
         let id: Option<String> = row.get(0)?;
-        let ops_blob: Option<Vec<u8>> = row.get(1)?;
-        Ok((id, ops_blob))
+        let is_bundled: i64 = row.get(1)?;
+        let cmd: String = row.get(2)?;
+        let args_blob: Option<Vec<u8>> = row.get(3)?;
+        let env_blob: Option<Vec<u8>> = row.get(4)?;
+        let sbx_blob: Option<Vec<u8>> = row.get(5)?;
+        let ops_blob: Option<Vec<u8>> = row.get(6)?;
+        let desc: String = row.get(7)?;
+        Ok((id, is_bundled, cmd, args_blob, env_blob, sbx_blob, ops_blob, desc))
     }) else {
         return out;
     };
@@ -320,22 +837,42 @@ fn read_swiftdata_cached_rows_at(store_path: &Path) -> BTreeMap<String, usize> {
         let Some(id) = r.0.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let tool_count = r
-            .1
+        let operations = r
+            .6
             .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok())
-            .map(|arr| arr.len())
-            .unwrap_or(0);
-        out.insert(id, tool_count);
+            .and_then(|bytes| serde_json::from_slice::<Vec<GeminiCachedMcpOperation>>(bytes).ok())
+            .unwrap_or_default();
+        let tool_count = if !operations.is_empty() {
+            operations.len()
+        } else {
+            r.6.as_deref()
+                .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok())
+                .map(|arr| arr.len())
+                .unwrap_or(0)
+        };
+        out.insert(
+            id,
+            SwiftDataCachedMcpRow {
+                tool_count,
+                is_bundled: r.1 != 0,
+                command: r.2,
+                arguments_blob: r.3.unwrap_or_default(),
+                env_blob: r.4.unwrap_or_default(),
+                sandbox_is_null: r.5.is_none(),
+                operations,
+                server_description: r.7,
+            },
+        );
     }
     out
 }
 
-/// 将探测到的 MCP 工具元数据写入 `Gemini.app` 本地 SwiftData SQLite 存储（`ZPERSISTENTCUSTOMLOCALMCPSERVER`）。
+/// 将探测到的 MCP 工具元数据与启动参数写入 `Gemini.app` 本地 SwiftData SQLite 存储（`ZPERSISTENTCUSTOMLOCALMCPSERVER`）。
 ///
 /// 安全约束：
 /// - 仅在 `store_path` 已存在且包含 `ZPERSISTENTCUSTOMLOCALMCPSERVER` 表时写入，不伪造空壳 CoreData 库；
 /// - 绝不覆盖 `ZISBUNDLED = 1` 或保留 1P ID（`git`、`obsidian`、`blender`、`autodesk`、`apple_*`）；
+/// - 对 HTTP / SSE MCP 自动挂载 `swivox-plugin-gemini --mcp-http-stdio-bridge --url <url>`，并将 `ZSANDBOXCONFIGDATA` 置为 `NULL`；
 /// - 同步推进 `Z_PRIMARYKEY` 中 `PersistentCustomLocalMcpServer` 的 `Z_MAX`，保证 CoreData 主键分配器一致。
 pub fn upsert_swiftdata_mcp_operations_at(
     store_path: &Path,
@@ -362,19 +899,20 @@ pub fn upsert_swiftdata_mcp_operations_at(
         return Ok(false);
     }
 
-    let ops_json = serde_json::to_vec(operations)?;
-    let mut env_obj = Map::new();
-    for kv in &entry.env {
-        let k = kv.key.trim();
-        if !k.is_empty() {
-            env_obj.insert(k.to_string(), Value::String(kv.value.clone()));
-        }
-    }
+    let normalized_ops: Vec<GeminiCachedMcpOperation> = operations
+        .iter()
+        .map(|op| {
+            let mut cloned = op.clone();
+            cloned.input_schema_json = cloned
+                .input_schema_json
+                .as_deref()
+                .and_then(normalize_input_schema_base64);
+            cloned
+        })
+        .collect();
+    let ops_json = serde_json::to_vec(&normalized_ops)?;
+    let (command_col, args_bplist, env_obj) = compute_swiftdata_launch_spec(entry);
     let env_json = serde_json::to_vec(&Value::Object(env_obj))?;
-    let command_col = match entry.transport {
-        McpTransport::Stdio => entry.command.trim().to_string(),
-        McpTransport::Http => entry.url.trim().to_string(),
-    };
     let desc_col = server_description
         .map(str::trim)
         .unwrap_or("")
@@ -399,14 +937,17 @@ pub fn upsert_swiftdata_mcp_operations_at(
                  ZNAME = ?2,
                  ZCOMMAND = ?3,
                  ZSERVERDESCRIPTION = CASE WHEN ?4 = '' THEN COALESCE(ZSERVERDESCRIPTION, '') ELSE ?4 END,
-                 ZENVIRONMENTVARIABLES = ?5,
-                 ZSUPPORTEDOPERATIONSDATA = ?6
-             WHERE Z_PK = ?7 AND COALESCE(ZISBUNDLED, 0) = 0",
+                 ZARGUMENTS = ?5,
+                 ZENVIRONMENTVARIABLES = ?6,
+                 ZSANDBOXCONFIGDATA = NULL,
+                 ZSUPPORTEDOPERATIONSDATA = ?7
+             WHERE Z_PK = ?8 AND COALESCE(ZISBUNDLED, 0) = 0",
             params![
                 z_opt.saturating_add(1),
                 id,
                 command_col,
                 desc_col,
+                args_bplist,
                 env_json,
                 ops_json,
                 pk
@@ -442,9 +983,9 @@ pub fn upsert_swiftdata_mcp_operations_at(
                 id,
                 id,
                 desc_col,
-                EMPTY_NSKEYEDARCHIVER_NSARRAY_BPLIST,
+                args_bplist,
                 env_json,
-                &[] as &[u8],
+                Option::<&[u8]>::None,
                 ops_json
             ],
         )?;
@@ -474,6 +1015,41 @@ pub fn delete_swiftdata_mcp_server_at(store_path: &Path, server_id: &str) -> any
     Ok(affected > 0)
 }
 
+#[cfg(target_os = "macos")]
+fn discover_macos_gemini_user_aliases() -> Vec<String> {
+    let mut aliases = vec!["user1".to_string()];
+    let mut collect_from_data_dir = |data_dir: &Path| {
+        if let Ok(rd) = std::fs::read_dir(data_dir) {
+            for entry in rd.flatten() {
+                if entry.path().is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("user")
+                    && !name[4..].is_empty()
+                    && name[4..].chars().all(|c| c.is_ascii_digit())
+                {
+                    aliases.push(name.to_string());
+                }
+            }
+        }
+    };
+
+    if let Some(app_support) = crate::session_vault::effective_gemini_app_support_dir() {
+        collect_from_data_dir(&app_support.join("Data"));
+    }
+    let vaults_root = crate::session_vault::effective_app_sessions_root();
+    if let Ok(rd) = std::fs::read_dir(vaults_root) {
+        for v in rd.flatten() {
+            if v.path().is_dir() {
+                collect_from_data_dir(&v.path().join("data"));
+            }
+        }
+    }
+
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
 /// 同步 macOS `com.google.GeminiMacOS` UserDefaults 中的 `<userAlias>_mcpTool_<id>_enabled` 偏好开关，
 /// 确保用户在 Swivox 中新建/开启/关闭 MCP Server 时无需再去 `Gemini.app` 设置面板二次勾选。
 fn sync_macos_gemini_user_defaults_mcp_enabled(server_id: &str, enabled: Option<bool>) {
@@ -486,25 +1062,7 @@ fn sync_macos_gemini_user_defaults_mcp_enabled(server_id: &str, enabled: Option<
         if clean_id.is_empty() {
             return;
         }
-        let mut aliases = Vec::new();
-        if let Some(app_support) = crate::session_vault::effective_gemini_app_support_dir()
-            && let Ok(rd) = std::fs::read_dir(app_support.join("Data"))
-        {
-            for entry in rd.flatten() {
-                if entry.path().is_dir()
-                    && let Some(name) = entry.file_name().to_str()
-                    && name.starts_with("user")
-                    && name[4..].chars().all(|c| c.is_ascii_digit())
-                {
-                    aliases.push(name.to_string());
-                }
-            }
-        }
-        if aliases.is_empty() {
-            aliases.push("user1".to_string());
-        }
-        aliases.sort();
-        aliases.dedup();
+        let aliases = discover_macos_gemini_user_aliases();
 
         // 若是 `apple-apps` 二进制，同时联动 4 个 1P Apple 工具组；常规 ID 写入 `<alias>_mcpTool_<id>_enabled`
         let target_ids: Vec<&str> = if clean_id == "apple-apps" {
@@ -589,7 +1147,8 @@ pub fn convert_mcp_tools_json_to_operations(tools: &[Value]) -> Vec<GeminiCached
             .get("inputSchema")
             .or_else(|| obj.get("input_schema"))
             .filter(|v| v.is_object())
-            .and_then(|schema| serde_json::to_string(schema).ok());
+            .and_then(|schema| serde_json::to_vec(schema).ok())
+            .map(|bytes| BASE64_STANDARD.encode(bytes));
 
         ops.push(GeminiCachedMcpOperation {
             name: name.to_string(),
@@ -602,8 +1161,11 @@ pub fn convert_mcp_tools_json_to_operations(tools: &[Value]) -> Vec<GeminiCached
     ops
 }
 
-/// 从 HTTP JSON 或 `text/event-stream` (`data: {...}`) 响应体中提取指定 `expected_id`（或首条）JSON-RPC 响应对象。
-pub fn parse_mcp_http_rpc_body(raw_body: &str, expected_id: u64) -> anyhow::Result<Value> {
+/// 从 HTTP JSON 或 `text/event-stream` (`data: {...}`) 响应体中提取匹配 `expected_id`（支持数字或字符串 ID）的 JSON-RPC 对象。
+pub fn parse_mcp_http_rpc_body_for_id(
+    raw_body: &str,
+    expected_id: Option<&Value>,
+) -> anyhow::Result<Value> {
     let trimmed = raw_body.trim();
     if trimmed.is_empty() {
         bail!("MCP 服务端返回空响应体");
@@ -625,10 +1187,15 @@ pub fn parse_mcp_http_rpc_body(raw_body: &str, expected_id: u64) -> anyhow::Resu
             data_buf.push_str(rest.trim_start());
         } else if l.trim().is_empty() && !data_buf.is_empty() {
             if let Ok(val) = serde_json::from_str::<Value>(&data_buf) {
-                if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                if let Some(exp) = expected_id
+                    && val.get("id") == Some(exp)
+                {
                     return Ok(val);
                 }
-                if val.get("result").is_some() || val.get("error").is_some() {
+                if val.get("result").is_some()
+                    || val.get("error").is_some()
+                    || (expected_id.is_none() && val.get("method").is_some())
+                {
                     fallback = Some(val);
                 }
             }
@@ -639,6 +1206,475 @@ pub fn parse_mcp_http_rpc_body(raw_body: &str, expected_id: u64) -> anyhow::Resu
         return Ok(val);
     }
     serde_json::from_str::<Value>(trimmed).context("解析 MCP JSON-RPC 响应失败")
+}
+
+/// 从 HTTP JSON 或 `text/event-stream` (`data: {...}`) 响应体中提取指定 `expected_id`（或首条）JSON-RPC 响应对象。
+pub fn parse_mcp_http_rpc_body(raw_body: &str, expected_id: u64) -> anyhow::Result<Value> {
+    let id_val = Value::from(expected_id);
+    parse_mcp_http_rpc_body_for_id(raw_body, Some(&id_val))
+}
+
+async fn write_single_line_jsonrpc<W: tokio::io::AsyncWrite + Unpin>(
+    output: &mut W,
+    val: &Value,
+) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(val)?;
+    line.push(b'\n');
+    output.write_all(&line).await?;
+    output.flush().await?;
+    Ok(())
+}
+
+/// 从 Stdio 输入流读取下一条 JSON-RPC 消息（同时兼容标准换行分隔 JSON 与 `Content-Length:` 帧头格式）。
+async fn read_next_stdio_jsonrpc_message<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> anyhow::Result<Option<Value>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((hdr_k, hdr_v)) = trimmed.split_once(':')
+            && hdr_k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(content_len) = hdr_v.trim().parse::<usize>()
+        {
+            if content_len > 32 * 1024 * 1024 {
+                bail!("MCP stdio Content-Length 超过 32 MiB 安全上限");
+            }
+            loop {
+                line.clear();
+                let hn = reader.read_line(&mut line).await?;
+                if hn == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).await?;
+            let val: Value =
+                serde_json::from_slice(&body).context("解析 Content-Length JSON-RPC 失败")?;
+            return Ok(Some(val));
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(Some(val));
+        }
+    }
+}
+
+/// 内置 MCP Stdio ↔ Streamable HTTP / SSE 协议桥接核心（支持任意异步读写流，便于单元测试全链路验证）。
+///
+/// 协议特性：
+/// - 自动维护 `Mcp-Session-Id` 会话头，并在退出时尽力发送 `DELETE` 释放远端会话；
+/// - 正确处理通知帧（如 `notifications/initialized` 返回 `202 Accepted` 空体时不向 stdout 输出伪响应）；
+/// - 同时兼容 `application/json` 单次响应与 `text/event-stream` 流式事件（含中间服务端通知实时透传）；
+/// - 当本地 HTTP MCP 服务重启导致旧 `Mcp-Session-Id` 返回 `404` 时，自动重放 `initialize` 自愈会话；
+/// - 网络故障或非 2xx 错误时返回标准 JSON-RPC `error` 对象，绝不挂死 `Gemini.app` 调用协程。
+pub async fn run_mcp_http_stdio_bridge_io<R, W>(
+    target_url: &str,
+    headers: &[McpKeyValue],
+    input: R,
+    mut output: W,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let clean_url = target_url.trim();
+    if clean_url.is_empty() {
+        bail!("MCP bridge URL 不能为空");
+    }
+    let parsed = Url::parse(clean_url).with_context(|| format!("非法 MCP URL: {clean_url}"))?;
+    let is_loopback = parsed
+        .host_str()
+        .map(|h| {
+            let clean = h.trim_start_matches('[').trim_end_matches(']');
+            clean.eq_ignore_ascii_case("localhost")
+                || clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        })
+        .unwrap_or(false);
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(300));
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().context("构建 MCP HTTP 桥接客户端失败")?;
+
+    let build_post = |sid: Option<&str>| -> reqwest::RequestBuilder {
+        let mut req = client
+            .post(clean_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(s) = sid {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        for kv in headers {
+            let k = kv.key.trim();
+            if !k.is_empty() {
+                req = req.header(k, kv.value.trim());
+            }
+        }
+        req
+    };
+
+    let mut reader = BufReader::new(input);
+    let mut session_id: Option<String> = None;
+    let mut last_init_request: Option<Value> = None;
+
+    while let Some(msg) = read_next_stdio_jsonrpc_message(&mut reader).await? {
+        let req_id = msg.get("id").filter(|v| !v.is_null()).cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let is_init = method == "initialize";
+        if is_init {
+            last_init_request = Some(msg.clone());
+        }
+
+        let payload_bytes = match serde_json::to_vec(&msg) {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(id) = req_id {
+                    let err_obj = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32700,
+                            "message": format!("Serialize MCP request failed: {err}")
+                        }
+                    });
+                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                }
+                continue;
+            }
+        };
+
+        let mut resp_res = build_post(if is_init {
+            None
+        } else {
+            session_id.as_deref()
+        })
+        .body(payload_bytes.clone())
+        .send()
+        .await;
+
+        // 若本地 HTTP MCP 服务曾重启导致旧 Mcp-Session-Id 失效返回 404，自动重放握手恢复一次会话
+        if let Ok(ref resp) = resp_res
+            && resp.status().as_u16() == 404
+            && !is_init
+            && session_id.is_some()
+            && let Some(ref init_req) = last_init_request
+        {
+            session_id = None;
+            if let Ok(init_bytes) = serde_json::to_vec(init_req)
+                && let Ok(reinit_resp) = build_post(None).body(init_bytes).send().await
+                && reinit_resp.status().is_success()
+            {
+                if let Some(new_sid) = reinit_resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    session_id = Some(new_sid);
+                }
+                let _ = reinit_resp.bytes().await;
+                let notif_bytes = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                }))
+                .unwrap_or_default();
+                let _ = build_post(session_id.as_deref())
+                    .body(notif_bytes)
+                    .send()
+                    .await;
+                resp_res = build_post(session_id.as_deref())
+                    .body(payload_bytes)
+                    .send()
+                    .await;
+            }
+        }
+
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(id) = req_id {
+                    let err_obj = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": format!("MCP HTTP connection failed ({clean_url}): {err}")
+                        }
+                    });
+                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                }
+                continue;
+            }
+        };
+
+        if let Some(new_sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            session_id = Some(new_sid);
+        }
+
+        let status = resp.status();
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            if let Some(id) = req_id {
+                if let Ok(mut rpc_err) = parse_mcp_http_rpc_body_for_id(&err_body, Some(&id))
+                    && rpc_err.get("error").is_some()
+                {
+                    if let Some(obj) = rpc_err.as_object_mut() {
+                        obj.insert("id".to_string(), id);
+                    }
+                    write_single_line_jsonrpc(&mut output, &rpc_err).await?;
+                } else {
+                    let snippet: String = err_body.trim().chars().take(280).collect();
+                    let err_obj = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": if snippet.is_empty() {
+                                format!("MCP HTTP server returned {status}")
+                            } else {
+                                format!("MCP HTTP server returned {status}: {snippet}")
+                            }
+                        }
+                    });
+                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                }
+            }
+            continue;
+        }
+
+        if is_sse {
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut data_lines: Vec<String> = Vec::new();
+            let mut matched = false;
+            let mut fallback_val: Option<Value> = None;
+
+            let flush_event = |data_lines: &mut Vec<String>,
+                               fallback_val: &mut Option<Value>|
+             -> Option<Value> {
+                if data_lines.is_empty() {
+                    return None;
+                }
+                let joined = data_lines.join("\n");
+                data_lines.clear();
+                let Ok(val) = serde_json::from_str::<Value>(&joined) else {
+                    return None;
+                };
+                if let Some(ref exp_id) = req_id
+                    && val.get("id") == Some(exp_id)
+                {
+                    return Some(val);
+                }
+                if val.get("method").is_some() && val.get("id").is_none() {
+                    return Some(val);
+                }
+                if val.get("result").is_some() || val.get("error").is_some() {
+                    *fallback_val = Some(val);
+                }
+                None
+            };
+
+            'sse_chunks: while let Ok(Some(chunk)) = resp.chunk().await {
+                for &b in chunk.as_ref() {
+                    if b == b'\n' {
+                        let line_str = String::from_utf8_lossy(&line_buf)
+                            .trim_end_matches('\r')
+                            .to_string();
+                        line_buf.clear();
+                        if let Some(rest) = line_str.strip_prefix("data:") {
+                            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                        } else if line_str.trim().is_empty()
+                            && let Some(ev_val) = flush_event(&mut data_lines, &mut fallback_val)
+                        {
+                            let is_final = req_id
+                                .as_ref()
+                                .is_some_and(|exp| ev_val.get("id") == Some(exp));
+                            write_single_line_jsonrpc(&mut output, &ev_val).await?;
+                            if is_final {
+                                matched = true;
+                                break 'sse_chunks;
+                            }
+                        }
+                    } else {
+                        line_buf.push(b);
+                    }
+                }
+            }
+
+            if !matched {
+                if !line_buf.is_empty() {
+                    let tail_str = String::from_utf8_lossy(&line_buf)
+                        .trim_end_matches('\r')
+                        .to_string();
+                    if let Some(rest) = tail_str.strip_prefix("data:") {
+                        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                    }
+                }
+                if let Some(ev_val) = flush_event(&mut data_lines, &mut fallback_val) {
+                    let is_final = req_id
+                        .as_ref()
+                        .is_some_and(|exp| ev_val.get("id") == Some(exp));
+                    write_single_line_jsonrpc(&mut output, &ev_val).await?;
+                    if is_final {
+                        matched = true;
+                    }
+                }
+            }
+
+            if !matched {
+                if let Some(fb) = fallback_val {
+                    write_single_line_jsonrpc(&mut output, &fb).await?;
+                } else if let Some(id) = req_id {
+                    let err_obj = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "MCP SSE stream closed without returning a response"
+                        }
+                    });
+                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                }
+            }
+        } else {
+            let body = resp.text().await.unwrap_or_default();
+            if body.trim().is_empty() {
+                if let Some(id) = req_id {
+                    let err_obj = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "MCP HTTP server returned an empty response body"
+                        }
+                    });
+                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                }
+                continue;
+            }
+            match parse_mcp_http_rpc_body_for_id(&body, req_id.as_ref()) {
+                Ok(val) => {
+                    if req_id.is_some() || val.get("method").is_some() {
+                        write_single_line_jsonrpc(&mut output, &val).await?;
+                    }
+                }
+                Err(err) => {
+                    if let Some(id) = req_id {
+                        let err_obj = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32700,
+                                "message": format!("Invalid MCP JSON-RPC response: {err}")
+                            }
+                        });
+                        write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(sid) = session_id {
+        let mut del_req = client
+            .delete(clean_url)
+            .header("Mcp-Session-Id", sid)
+            .timeout(Duration::from_millis(1200));
+        for kv in headers {
+            let k = kv.key.trim();
+            if !k.is_empty() {
+                del_req = del_req.header(k, kv.value.trim());
+            }
+        }
+        let _ = del_req.send().await;
+    }
+
+    Ok(())
+}
+
+/// 启动基于标准输入/输出（`stdin` / `stdout`）的 MCP HTTP 桥接守护循环。
+pub async fn run_mcp_http_stdio_bridge(
+    target_url: &str,
+    headers: &[McpKeyValue],
+) -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    let (mut stdin_tx_stream, bridge_stdin) = tokio::io::duplex(256 * 1024);
+    let (bridge_stdout, mut stdout_rx_stream) = tokio::io::duplex(256 * 1024);
+
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match handle.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if chunk_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stdin_pump = tokio::spawn(async move {
+        while let Some(chunk) = chunk_rx.recv().await {
+            if stdin_tx_stream.write_all(&chunk).await.is_err() {
+                break;
+            }
+            let _ = stdin_tx_stream.flush().await;
+        }
+        drop(stdin_tx_stream);
+    });
+
+    let stdout_pump = tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = stdout_rx_stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let data = buf[..n].to_vec();
+            let write_ok = tokio::task::spawn_blocking(move || {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                out.write_all(&data).and_then(|_| out.flush())
+            })
+            .await;
+            if !matches!(write_ok, Ok(Ok(()))) {
+                break;
+            }
+        }
+    });
+
+    let bridge_res =
+        run_mcp_http_stdio_bridge_io(target_url, headers, bridge_stdin, bridge_stdout).await;
+    let _ = stdout_pump.await;
+    stdin_pump.abort();
+    bridge_res
 }
 
 async fn probe_http_mcp_operations(
@@ -804,11 +1840,12 @@ async fn read_stdio_rpc_response<R: tokio::io::AsyncRead + Unpin>(
 async fn probe_stdio_mcp_operations(
     entry: &GeminiMcpServerEntry,
 ) -> anyhow::Result<(Vec<GeminiCachedMcpOperation>, Option<String>)> {
-    let cmd_str = entry.command.trim();
-    if cmd_str.is_empty() {
+    let cmd_raw = entry.command.trim();
+    if cmd_raw.is_empty() {
         bail!("Stdio MCP command 为空");
     }
-    let mut cmd = tokio::process::Command::new(cmd_str);
+    let (resolved_cmd, augmented_path) = resolve_stdio_command_and_default_path(cmd_raw);
+    let mut cmd = tokio::process::Command::new(&resolved_cmd);
     cmd.args(&entry.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -821,6 +1858,9 @@ async fn probe_stdio_mcp_operations(
     if !entry.cwd.trim().is_empty() {
         cmd.current_dir(entry.cwd.trim());
     }
+    if !augmented_path.is_empty() && entry.env.iter().all(|kv| kv.key.trim() != "PATH") {
+        cmd.env("PATH", &augmented_path);
+    }
     for kv in &entry.env {
         let k = kv.key.trim();
         if !k.is_empty() {
@@ -830,7 +1870,7 @@ async fn probe_stdio_mcp_operations(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("启动 MCP 子进程 `{cmd_str}` 失败"))?;
+        .with_context(|| format!("启动 MCP 子进程 `{resolved_cmd}` 失败"))?;
     let mut stdin = child
         .stdin
         .take()
@@ -928,8 +1968,8 @@ pub async fn probe_and_persist_single_server(
     if is_reserved_1p_mcp_id(&entry.id) {
         if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
             let rows = read_swiftdata_cached_rows_at(&store_path);
-            if let Some(&cnt) = rows.get(&entry.id) {
-                return Ok(cnt);
+            if let Some(row) = rows.get(&entry.id) {
+                return Ok(row.tool_count);
             }
         }
     }
@@ -1074,32 +2114,31 @@ fn parse_server_entry(id: &str, obj: &Map<String, Value>) -> GeminiMcpServerEntr
 
 fn decorate_entry_sync_metadata(
     entry: &mut GeminiMcpServerEntry,
-    swiftdata_rows: &BTreeMap<String, usize>,
+    swiftdata_rows: &BTreeMap<String, SwiftDataCachedMcpRow>,
     local_cache: &BTreeMap<String, Vec<GeminiCachedMcpOperation>>,
     has_swiftdata_store: bool,
 ) {
     let is_http = entry.transport == McpTransport::Http;
-    let non_loopback_http = is_http && !is_gemini_loopback_http_url(&entry.url);
+    let invalid_http = is_http && !is_valid_http_mcp_url(&entry.url);
     let reserved_1p = is_reserved_1p_mcp_id(&entry.id);
 
+    let swiftdata_row = swiftdata_rows.get(&entry.id);
     let count = if has_swiftdata_store {
-        swiftdata_rows.get(&entry.id).copied()
+        swiftdata_row.map(|r| r.tool_count)
     } else {
         local_cache.get(&entry.id).map(Vec::len)
     };
     entry.synced_tool_count = count;
 
-    if non_loopback_http {
-        entry.status_badge_zh = Some("仅 Code Mode 可用".to_string());
-        entry.status_badge_en = Some("Code Mode Only".to_string());
+    if invalid_http {
+        entry.status_badge_zh = Some("URL 格式无效".to_string());
+        entry.status_badge_en = Some("Invalid URL".to_string());
         entry.status_tone = Some("warn".to_string());
         entry.warning_zh = Some(
-            "Gemini.app 主对话仅加载本地回环（127.0.0.1 / localhost / ::1）HTTP MCP；远端 URL 仅内置 Code Mode 可读取。"
-                .to_string(),
+            "HTTP MCP 地址必须是以 http:// 或 https:// 开头的有效 URL。".to_string(),
         );
         entry.warning_en = Some(
-            "Gemini.app main chat only loads loopback (127.0.0.1 / localhost / ::1) HTTP MCP URLs; remote URLs only apply to Code Mode."
-                .to_string(),
+            "HTTP MCP URL must be a valid http:// or https:// endpoint.".to_string(),
         );
         return;
     }
@@ -1120,6 +2159,25 @@ fn decorate_entry_sync_metadata(
     }
 
     if !entry.enabled {
+        return;
+    }
+
+    if has_swiftdata_store
+        && let Some(row) = swiftdata_row
+        && row.tool_count > 0
+        && !swiftdata_row_matches_entry_spec(row, entry)
+    {
+        entry.status_badge_zh = Some("待更新桥接参数".to_string());
+        entry.status_badge_en = Some("Bridge Sync Pending".to_string());
+        entry.status_tone = Some("warn".to_string());
+        entry.warning_zh = Some(
+            "检测到客户端缓存的启动参数或协议桥接尚未对齐最新配置：请点击「同步并重启生效」完成刷新。"
+                .to_string(),
+        );
+        entry.warning_en = Some(
+            "Cached launch arguments or bridge settings differ from current config: click 'Sync & Restart Client'."
+                .to_string(),
+        );
         return;
     }
 
@@ -1343,6 +2401,9 @@ pub fn set_gemini_mcp_server_enabled(
         entry_obj.remove("disabled");
     } else {
         entry_obj.insert("disabled".to_string(), Value::Bool(true));
+        if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
+            let _ = delete_swiftdata_mcp_server_at(&store_path, target);
+        }
     }
     write_root_document(&root)?;
     sync_macos_gemini_user_defaults_mcp_enabled(target, Some(enabled));
@@ -1473,37 +2534,83 @@ fn entry_eligible_for_schema_probe(entry: &GeminiMcpServerEntry) -> bool {
     if is_reserved_1p_mcp_id(&entry.id) && !entry.bundled_helper {
         return false;
     }
-    if entry.transport == McpTransport::Http && !is_gemini_loopback_http_url(&entry.url) {
+    if entry.transport == McpTransport::Http && !is_valid_http_mcp_url(&entry.url) {
         return false;
     }
     true
 }
 
-/// 在后台自动补齐所有「已启用但客户端尚未缓存工具清单」的 MCP Server（用于 `mcp.snapshot` 自愈与启动前水合）。
+/// 在后台自动补齐或迁移所有「已启用但客户端尚未缓存工具清单（或旧版桥接参数过期）」的 MCP Server，
+/// 并确保 UserDefaults 中的实验开关 `overriddenValue` 与启用状态同步就绪。
 pub async fn ensure_enabled_gemini_mcp_tools_hydrated(custom_app_path: Option<&str>) -> usize {
     let Ok(snap) = load_gemini_mcp_snapshot(custom_app_path) else {
         return 0;
     };
+    let store_path = effective_gemini_mcp_swiftdata_store_path();
+    let swiftdata_rows = store_path
+        .as_deref()
+        .map(read_swiftdata_cached_rows_at)
+        .unwrap_or_default();
+    let local_cache = read_local_probed_ops_cache();
+
     let mut hydrated = 0usize;
     for srv in &snap.servers {
+        if !srv.enabled {
+            sync_macos_gemini_user_defaults_mcp_enabled(&srv.id, Some(false));
+            if let Some(ref sp) = store_path {
+                let _ = delete_swiftdata_mcp_server_at(sp, &srv.id);
+            }
+            continue;
+        }
         if !entry_eligible_for_schema_probe(srv) {
             continue;
         }
-        if srv.synced_tool_count.unwrap_or(0) > 0 {
-            // 即便已有工具缓存，也确保 UserDefaults 中启用开关一致
+
+        let row_healthy = match (&store_path, swiftdata_rows.get(&srv.id)) {
+            (Some(sp), Some(row)) if sp.is_file() => swiftdata_row_matches_entry_spec(row, srv),
+            (Some(sp), None) if sp.is_file() => false,
+            _ => srv.synced_tool_count.unwrap_or(0) > 0,
+        };
+
+        if row_healthy {
             sync_macos_gemini_user_defaults_mcp_enabled(&srv.id, Some(true));
             continue;
         }
-        if let Ok(cnt) = probe_and_persist_single_server(srv).await
-            && cnt > 0
-        {
-            hydrated += 1;
+
+        match probe_and_persist_single_server(srv).await {
+            Ok(cnt) if cnt > 0 => {
+                hydrated += 1;
+            }
+            _ => {
+                // 若目标 MCP 服务暂未启动，但旧 SwiftData 行或本地缓存已有历史工具定义，依然原地修复启动命令与桥接参数
+                if let Some(ref sp) = store_path
+                    && sp.is_file()
+                {
+                    let fallback_ops = swiftdata_rows
+                        .get(&srv.id)
+                        .filter(|r| !r.operations.is_empty())
+                        .map(|r| (r.operations.clone(), r.server_description.clone()))
+                        .or_else(|| {
+                            local_cache
+                                .get(&srv.id)
+                                .filter(|ops| !ops.is_empty())
+                                .map(|ops| (ops.clone(), String::new()))
+                        });
+                    if let Some((ops, desc)) = fallback_ops
+                        && upsert_swiftdata_mcp_operations_at(sp, srv, &ops, Some(&desc))
+                            .unwrap_or(false)
+                    {
+                        hydrated += 1;
+                    }
+                }
+            }
         }
     }
+
     hydrated
 }
 
-/// 加载快照并对尚未水合工具清单的已启用 MCP 自动探测补齐一次。
+/// 加载快照并对尚未水合工具清单（或旧桥接参数待迁移）的已启用 MCP 自动补齐一次。
 pub async fn load_and_heal_gemini_mcp_snapshot(
     custom_app_path: Option<&str>,
 ) -> anyhow::Result<GeminiMcpSnapshot> {
@@ -1511,20 +2618,20 @@ pub async fn load_and_heal_gemini_mcp_snapshot(
     let mut snap = load_gemini_mcp_snapshot(custom_app_path)?;
     if hydrated > 0 {
         let restart_tail_zh = if snap.client_running {
-            "；检测到 Gemini.app 正在运行，请点击「同步并重启客户端」使其加载新工具"
+            "；检测到 Gemini.app 正在运行，请点击「同步并重启生效」使其加载新配置"
         } else {
             ""
         };
         let restart_tail_en = if snap.client_running {
-            "; restart Gemini.app to load the newly synced tools"
+            "; restart Gemini.app to load the updated MCP configuration"
         } else {
             ""
         };
         snap.last_sync_note_zh = Some(format!(
-            "已自动为 {hydrated} 个 MCP 服务补齐工具元数据缓存{restart_tail_zh}。"
+            "已自动为 {hydrated} 个 MCP 服务同步工具清单与客户端桥接配置{restart_tail_zh}。"
         ));
         snap.last_sync_note_en = Some(format!(
-            "Auto-synced tool metadata for {hydrated} MCP server(s){restart_tail_en}."
+            "Auto-synced tool metadata and bridge config for {hydrated} MCP server(s){restart_tail_en}."
         ));
     }
     Ok(snap)
@@ -1549,15 +2656,15 @@ pub async fn upsert_and_sync_gemini_mcp_server(
     match probe_res {
         Ok(cnt) => {
             let restart_zh = if snap.client_running {
-                "，请重启 Gemini.app 后在「任务（Task）模式」或 Code Mode 中使用"
+                "，请点击「同步并重启生效」（或重启 Gemini.app）后新建对话使用"
             } else {
-                "，启动 Gemini.app 后可在「任务（Task）模式」或 Code Mode 中直接使用"
+                "，启动 Gemini.app 后新建对话即可直接使用"
             };
             snap.last_sync_note_zh = Some(format!(
                 "已保存「{id}」并同步 {cnt} 个 MCP 工具至客户端{restart_zh}。"
             ));
             snap.last_sync_note_en = Some(format!(
-                "Saved '{id}' and synced {cnt} MCP tools (restart Gemini.app and use Task mode or Code Mode)."
+                "Saved '{id}' and synced {cnt} MCP tools (restart Gemini.app and open a new chat to use)."
             ));
         }
         Err(err) => {
@@ -1676,11 +2783,14 @@ pub async fn sync_gemini_mcp_tools(
             }
         } else if !srv.enabled {
             sync_macos_gemini_user_defaults_mcp_enabled(&srv.id, Some(false));
+            if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
+                let _ = delete_swiftdata_mcp_server_at(&store_path, &srv.id);
+            }
             continue;
         }
 
-        if srv.transport == McpTransport::Http && !is_gemini_loopback_http_url(&srv.url) {
-            failed_servers.push(format!("{}（非本地回环 HTTP URL）", srv.id));
+        if srv.transport == McpTransport::Http && !is_valid_http_mcp_url(&srv.url) {
+            failed_servers.push(format!("{}（HTTP URL 格式无效）", srv.id));
             continue;
         }
 
@@ -1707,7 +2817,7 @@ pub async fn sync_gemini_mcp_tools(
     let (note_zh, note_en) = if ok_servers.is_empty() && !failed_servers.is_empty() {
         (
             format!(
-                "MCP 工具探测失败：{}。请确认对应本地 MCP 服务已启动且端口可访问。",
+                "MCP 工具探测失败：{}。请确认对应 MCP 服务已启动且地址可访问。",
                 failed_servers.join("；")
             ),
             format!("MCP tool sync failed: {}.", failed_servers.join("; ")),
@@ -1719,11 +2829,11 @@ pub async fn sync_gemini_mcp_tools(
         )
     } else {
         let tail_zh = if restarted_now {
-            "；已重启 Gemini.app，现在可在新会话切至「任务（Task）模式」直接使用"
+            "；已重启 Gemini.app，现在新建对话即可直接调用或通过 @名称 提及"
         } else if snap.client_running {
-            "；请点击「同步并重启客户端」或重启 Gemini.app 后在「任务（Task）模式」使用"
+            "；请点击「同步并重启生效」（或重启 Gemini.app）后新建对话即可生效"
         } else {
-            "；启动 Gemini.app 后在「任务（Task）模式」或 Code Mode 中即可直接调用"
+            "；启动 Gemini.app 后新建对话即可直接调用"
         };
         let fail_tail_zh = if failed_servers.is_empty() {
             String::new()

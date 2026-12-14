@@ -8,12 +8,12 @@
   - 主体应用解耦为轻量宿主壳层，所有具体服务商能力抽离为基于行分隔 JSON-RPC 2.0（`--stdio-rpc`，Plugin API v1）的独立跨进程插件（`swivox-plugin-codex`、`swivox-plugin-antigravity`、`swivox-plugin-gemini`），主体与各插件拥有各自独立的 SemVer 版本号与独立发版流水线；
   - 新增「插件中心」：支持从官方滚动仓库目录（`plugins-catalog`）按需下载安装、启停、卸载、批量检查更新，支持第三方 `.zip` / URL / 自定义插件源导入及风险确认；
   - 内置升级备份与 `--stdio-rpc` 冒烟探活（`plugin.ping`）校验：升级异常自动回滚至上一可用版本，并支持在界面一键手动回退旧版及校验 `minHostVersion` / `maxHostVersion` 兼容区间。
-- **全新 Google `Gemini.app` 官方服务商插件（`swivox-plugin-gemini`）**：
-  - 支持 `/Applications/Gemini.app`（`com.google.GeminiMacOS`）原生 Google OAuth PKCE `S256` 多账号登录、二次确认重新授权、弹窗编辑、多选导出（`0600` 权限落盘 / 剪贴板）与 `~/.gemini/` Code Mode (`Helpers/agy`) 凭据同步；
-  - 支持原生 HTTP/2 gRPC（`RobinService/GetUsageInfo`）独立 5 小时 / 7 天额度与 AI Credits 实时监控（与 Antigravity `cloudcode-pa` 物理隔离），原生接入点灯人（Lamplighter）`gemini` 实时监控并具备独立额度监控代理槽位；
-  - 支持 `Gemini.app` 原生 `ArgoLib` AES-256-GCM 加密凭据直写热切号（通过 macOS 官方钥匙串读取 `Gemini Safe Storage` 主密钥且仅驻留内存，配合实时 GAIA ID 身份校验与加密会话保险箱自愈，实现一键「切换并重启」免浏览器重登直达）；
-  - 集成跨平台 `ProxyBridge` 免 TUN 按进程透明代理联动（攻克 `Gemini.app` 内部 `CURLOPT_NOPROXY="*"` 忽略系统/环境变量代理的问题）：macOS 零冲突联动上游已公证 `ProxyBridge.app`（`NETransparentProxyProvider` + DNS 防污染，不改 `/etc/hosts`、不与 Clash/Surge 冲突），Windows / Linux 插件包直接内嵌 MIT 开源 `ProxyBridge` 免外挂运行时，停用插件或退出应用时自动优雅回收隧道进程；
-  - 支持 `~/.gemini/config/mcp_config.json` 可视化管理、`Gemini.app` 内置 5 个官方 `Contents/Helpers/*_mcp_server` 一键挂载及 `~/.gemini/config/skills/` 技能仓库管理。
+- **全新 Google `Gemini` 官方服务商插件（`swivox-plugin-gemini`）**：
+  - 支持原生客户端与内置 Code Mode 多账号 OAuth PKCE `S256` 登录、二次确认重新授权、弹窗编辑、多选安全导出（`0600` 权限 / 剪贴板）与 `~/.gemini/` 凭据同步；
+  - 支持原生 HTTP/2 gRPC（`RobinService/GetUsageInfo`）独立 5 小时 / 7 天额度与 AI Credits 实时监控（与 Antigravity 配额物理隔离），原生接入点灯人（Lamplighter）实时监控并具备独立额度监控代理槽位；
+  - 支持原生 `ArgoLib` AES-256-GCM 加密凭据直写热切号（主密钥仅驻留内存不落盘，配合实时 GAIA ID 身份校验与加密会话保险箱自愈，实现一键「切换并重启」免浏览器重登直达）；
+  - 集成开源 `ProxyBridge` 免 TUN 按进程透明代理引擎（解决客户端内部 `CURLOPT_NOPROXY="*"` 忽略系统/环境变量代理的问题）：无需开启全局 TUN 虚拟网卡、不改动系统 hosts、不与其他代理工具冲突，支持按进程精准路由与防 DNS 污染，并在停用插件或退出应用时自动优雅回收隧道进程；
+  - 支持 `~/.gemini/config/mcp_config.json` 可视化管理、5 个内置官方辅助 MCP 服务一键挂载及 `~/.gemini/config/skills/` 技能仓库管理。
 - **Lamplighter（点灯人）配额误报治理与全局体验打磨**：
   - 修复配额告警状态机：新增套餐降级连续采样与时间跨度防抖、上游副本回退（`hit_ended_reset` / `backward_reset_jump`）抑制、空闲滚动窗口识别与阈值容差，消除额度误报通知；
   - 点灯人提升为宿主一级全局导航入口，动态聚合所有已启用服务商插件的额度快照；

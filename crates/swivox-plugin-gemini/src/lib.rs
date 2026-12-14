@@ -89,13 +89,13 @@ impl ProviderPlugin for GeminiProviderPlugin {
             name: "Gemini",
             vendor: "Google",
             version: env!("CARGO_PKG_VERSION"),
-            summary_zh: "Google Gemini 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、全平台 ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
-            summary_en: "Google Gemini desktop client & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota, encrypted session hot-switching, cross-platform ProxyBridge no-TUN transparent proxy, MCP & Skills.",
+            summary_zh: "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
+            summary_en: "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, MCP & Skills.",
             capabilities_zh: &[
                 "Gemini 原生 OAuth PKCE 多账号",
                 "Gemini 独立 5h / 7d 额度监控",
-                "客户端加密会话热切与 ~/.gemini 同步",
-                "全平台 ProxyBridge 免 TUN 按进程代理",
+                "原生加密凭据热切与 ~/.gemini 同步",
+                "ProxyBridge 免 TUN 按进程代理",
                 "5 个内置官方 MCP 一键挂载",
                 "~/.gemini/config/skills 管理",
             ],
@@ -103,7 +103,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
                 "Native Gemini OAuth PKCE Accounts",
                 "Independent 5h / 7d Gemini Quota",
                 "Encrypted Session Hot-Switch & ~/.gemini Sync",
-                "Cross-Platform ProxyBridge No-TUN Proxy",
+                "ProxyBridge No-TUN Process Proxy",
                 "5 Bundled Official MCP Servers",
                 "~/.gemini/config/skills Manager",
             ],
@@ -1293,7 +1293,7 @@ fn gemini_lifecycle_op_lock() -> &'static tokio::sync::Mutex<()> {
 fn is_mutating_lifecycle_rpc(method: &str, params: &Value) -> bool {
     match method {
         "host.launch" | "host.stop" | "lifecycle.purge_data" | "accounts.switch" => true,
-        "host.custom_action" => matches!(
+        "custom.invoke" => matches!(
             params.get("actionId").and_then(Value::as_str).unwrap_or(""),
             "launch_for_session_binding"
                 | "reset_gemini_session_vault"

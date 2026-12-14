@@ -4,30 +4,41 @@
 
 ## 项目概述
 
-本仓库是用户自己的 [Swivox](https://github.com/aurorax-neo/swivox) 仓库，支持 Codex 多官方账号管理与配额查询、官方账号绑定第三方 API、纯 API 供应商切换、Codex 多开、按模型粒度配置上下文窗口与自动压缩阈值（对应 issue #1171 / #931），以及原生 **Antigravity** 一等公民支持（OAuth、三端点配额、`state.vscdb` + Keyring 热切号、设备指纹隔离、免 TUN 代理启动、可逆 CDP 汉化与上下文圆环）与原生 **Lamplighter（点灯人）** 多服务额度监控、5 小时窗口重置自动点火、Bark/Webhook 推送及本地 `/mcp` 服务。
+本仓库是用户自己的 [Swivox](https://github.com/aurorax-neo/swivox) 仓库。自 `v0.3.0` 起采用**轻量原生宿主 + 独立服务商插件中心（`--stdio-rpc` Plugin API v1）**架构：
 
-采用 codex 原生 `model_catalog_json` 机制：通过 `model_list` 后缀语法（如 `deepseek-v4-pro[1M]`）声明每模型窗口，由 Swivox 生成 catalog 文件并注入 config.toml 指针，codex 客户端运行时按模型识别各自窗口。
+- **Swivox 主体宿主**：提供插件中心（按需安装、启停、独立发版升级、冒烟自检与历史回退，开放支持任意语言编写的第三方服务商插件）、**Lamplighter（点灯人）**多服务额度监控与 5 小时窗口重置自动点火（动态选用低延迟可用模型、Bark / Webhook 推送及本地 `/mcp` 服务）、全局网络代理节点池以及 AI Agent 缓存清理。
+- **官方独立服务商插件**：
+  - `swivox-plugin-codex`（[文档](docs/plugins/codex.md)）：Codex 多官方账号管理与配额查询、官方账号绑定第三方 API、纯 API / 聚合供应商切换、独立多开、按模型粒度配置上下文窗口与自动压缩阈值（`model_catalog_json`，如 `deepseek-v4-pro[1M]`）、MCP / Skills / 会话管理与客户端增强；
+  - `swivox-plugin-antigravity`（[文档](docs/plugins/antigravity.md)）：Antigravity 双通道 OAuth 多账号、三端点 5h / 7d 实时配额、桌面版无感热切号与 IDE 切换、设备指纹隔离、免 TUN 代理启动与 5h 分组自动点火；
+  - `swivox-plugin-gemini`（[文档](docs/plugins/gemini.md)）：Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h / 7d 额度与积分监控、原生加密凭据直写免登录热切号与 `~/.gemini/` 同步、ProxyBridge 免 TUN 按进程透明代理托管及内置官方 MCP / Skills 管理。
+- **第三方插件开发规范**：见 [docs/plugins/plugin-development.md](docs/plugins/plugin-development.md)。
 
 ## 仓库结构
 
-- `crates/swivox-core/` — 核心 Rust 库（配置生成、catalog 解析、协议代理、Antigravity 引擎、Lamplighter 引擎、数据模型）
+- `crates/swivox-plugin-api/` — 跨进程插件清单契约、SemVer 兼容矩阵、通用 DTO 与 `--stdio-rpc` JSON-RPC 2.0 服务端
+- `crates/swivox-core/` — 核心 Rust 库（插件安装器与工作进程池、Lamplighter 引擎、代理节点池、配置生成、catalog 解析、协议代理、数据模型）
+- `crates/swivox-plugin-codex/` — Codex 独立服务商插件（产生物理二进制 `swivox-plugin-codex`）
+- `crates/swivox-plugin-antigravity/` — Antigravity 独立服务商插件（产生物理二进制 `swivox-plugin-antigravity`）
+- `crates/swivox-plugin-gemini/` — Gemini 独立服务商插件（产生物理二进制 `swivox-plugin-gemini`）
 - `crates/swivox-backend/` — 纯 Rust 业务服务、命令集、中英 i18n 与 UI 规则层
 - `apps/swivox-gpui/` — GPUI 原生桌面管理应用（产生物理二进制 `swivox` 与 `swivox-legacy-shim`）
 - `apps/swivox-launcher/` — Codex 进程启动、单实例唤醒与协议代理守护
 - `crates/swivox-data/` — 数据持久化与会话 SQLite 管理
-- `assets/` — 编译期嵌入的注入脚本、模型元数据与 Antigravity 汉化词典
-- `scripts/` — 安装包打包、模型元数据同步与渲染脚本组装工具
+- `assets/` — 编译期嵌入的注入脚本与模型元数据
+- `scripts/` — 插件版本治理（`plugin-version.mjs`）、插件归档打包（`package-plugins.mjs`）、安装包打包与渲染脚本组装工具
+- `plugins/` — 官方插件仓库索引目录（`plugins/index.json`）
 - `site/` — 项目静态官网（由 `pages.yml` 部署）
-- `docs/` — 项目的设计文档、调研、计划与 README 图示
+- `docs/` — 项目文档、各插件独立文档（`docs/plugins/`）、调研与设计方案
 
 ## 关键代码位置
 
-- 数据模型：`crates/swivox-core/src/settings.rs` 的 `RelayProfile` 结构体
-- 配置生成：`crates/swivox-core/src/relay_config.rs` 的 `apply_context_limits_to_config`
-- catalog 解析：`crates/swivox-core/src/model_catalog.rs` 的 `parse_model_catalog_json_models`
-- apply 流程入口：`crates/swivox-core/src/relay_config.rs` 的 `apply_relay_profile_to_home_with_switch_rules`
+- 插件协议与契约：`crates/swivox-plugin-api/src/{lib.rs, rpc_server.rs, semver.rs}`
+- 插件安装器、注册中心与进程池：`crates/swivox-core/src/{plugin_installer.rs, plugin_registry.rs, plugin_runner.rs}`
+- 插件中心与通用插件界面：`crates/swivox-backend/src/plugin_commands.rs`、`apps/swivox-gpui/src/views/{plugin_center.rs, gemini_accounts.rs, gemini_enhance.rs, gemini_mcp.rs, gemini_skills.rs}`
+- 数据模型与配置生成：`crates/swivox-core/src/settings.rs`（`RelayProfile`）、`crates/swivox-core/src/relay_config.rs`（`apply_context_limits_to_config` / `apply_relay_profile_to_home_with_switch_rules`）、`crates/swivox-core/src/model_catalog.rs`
 - 前端模型窗口表：`apps/swivox-gpui/src/views/relay.rs` 与 `crates/swivox-backend/src/phase3_rules.rs`
-- Antigravity 核心与界面：`crates/swivox-core/src/antigravity/`、`crates/swivox-backend/src/antigravity_commands.rs`、`apps/swivox-gpui/src/views/{antigravity_accounts.rs, antigravity_enhance.rs}`
+- Antigravity 核心与插件：`crates/swivox-core/src/antigravity/`、`crates/swivox-plugin-antigravity/src/lib.rs`、`apps/swivox-gpui/src/views/{antigravity_accounts.rs, antigravity_enhance.rs}`
+- Gemini 插件核心：`crates/swivox-plugin-gemini/src/{lib.rs, accounts.rs, argo_crypt.rs, session_vault.rs, proxy_bridge.rs, quota.rs, oauth.rs}`
 - Lamplighter 核心与界面：`crates/swivox-core/src/lamplighter/`、`crates/swivox-backend/src/lamplighter_commands.rs`、`apps/swivox-gpui/src/views/lamplighter.rs`
 
 ## 安全规则

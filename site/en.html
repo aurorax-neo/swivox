@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Swivox — Make Codex nicer to use</title>
-<meta name="description" content="Swivox is a unified manager for the Codex desktop app: providers and models, per-model context windows, session management, interface enhancements, extensions and desktop pets.">
+<title>Swivox — Modular Native AI Client &amp; Quota Hub</title>
+<meta name="description" content="Swivox is a native Rust + GPUI modular AI client control center: independent Plugin Center (Codex, Antigravity, Gemini & third-party plugins), Lamplighter quota monitoring & 5h auto-ignition, per-model context windows, and global proxy pool.">
 <link rel="icon" type="image/png" href="assets/logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,17 +17,17 @@
   <div class="nav-inner">
     <a class="brand" href="#top" data-nav>
       <img src="assets/logo.png" alt="Swivox logo" class="brand-logo">
-      <span class="brand-name">ChatGPT<b>X</b></span>
+      <span class="brand-name">Swi<b>vox</b></span>
     </a>
     <nav class="nav-links">
       <a href="#features" data-nav>Features</a>
       <a href="#modes" data-nav>Modes</a>
       <a href="#steps" data-nav>Get started</a>
-      <a href="#community" data-nav>Community</a>
+      <a href="#community" data-nav>Plugins</a>
       <a href="#download" data-nav>Download</a>
     </nav>
     <div class="nav-actions">
-      <span class="nav-version mono" data-site-version>v0.1.0</span>
+      <span class="nav-version mono" data-site-version>v0.3.0</span>
       <a class="btn btn-ghost btn-sm" href="https://github.com/aurorax-neo/swivox" target="_blank" rel="noopener">
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
         GitHub
@@ -50,20 +50,19 @@
   </div>
 
   <div class="hero-inner">
-    <p class="eyebrow reveal"><span class="pulse-dot"></span>YOUR CODEX, UPGRADED — OPEN SOURCE · LOCAL · RUST + GPUI</p>
+    <p class="eyebrow reveal"><span class="pulse-dot"></span>MODULAR AI CLIENT HUB — OPEN SOURCE · PLUGGABLE · RUST + GPUI</p>
     <h1 class="hero-title">
-      <span class="line"><span class="w">Make</span> <span class="w">Codex</span></span>
-      <span class="line"><span class="w grad">nicer</span><span class="w plus">X</span></span>
+      <span class="line"><span class="w">Lean</span> <span class="w">Host</span></span>
+      <span class="line"><span class="w grad">Rich Plugins</span><span class="w plus">+</span></span>
     </h1>
-    <p class="hero-sub reveal">Manage multiple official accounts, API providers, and models in one place.<br>No <span class="mono">app.asar</span> patches, nothing written into install dirs.</p>
+    <p class="hero-sub reveal">Install Codex, Antigravity, Gemini, or community third-party plugins on demand.<br>Built-in Lamplighter quota monitoring &amp; 5h auto-ignition with zero client file patching.</p>
     <div class="hero-cta reveal">
       <a class="btn btn-primary btn-lg magnetic" href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        Download <span data-site-version>v0.1.0</span>
+        Download <span data-site-version>v0.3.0</span>
       </a>
-      <a class="btn btn-ghost btn-lg magnetic" href="https://github.com/aurorax-neo/swivox" target="_blank" rel="noopener">
-        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-        GitHub
+      <a class="btn btn-ghost btn-lg magnetic" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/plugin-development.md" target="_blank" rel="noopener">
+        Build a Plugin ↗
       </a>
     </div>
     <dl class="hero-stats reveal">
@@ -141,18 +140,18 @@
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">07</span>
-      <h3>Usage status line</h3>
-      <p>Live generation speed, cache hit rate and context usage below the composer, read from local Codex session records with matching definitions. On by default.</p>
+      <h3>Modular Plugin Center</h3>
+      <p>Independent SemVer releases for host and plugins. Install, toggle, update, or roll back Codex, Antigravity, Gemini, or third-party <span class="mono">--stdio-rpc</span> plugins written in any language.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">08</span>
-      <h3>Usage, with company</h3>
-      <p>Usage widgets and desktop pets: token stats, task status and budget alerts. Drag, resize, or bring your own character art.</p>
+      <h3>Lamplighter Quota &amp; Auto-Ignition</h3>
+      <p>Aggregates live 5h / 7d quotas and depletion forecasts across enabled plugins, automatically igniting reset 5-hour windows with available low-latency models.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">09</span>
-      <h3>Official accounts &amp; Global proxy</h3>
-      <p>Manage multiple official accounts with real-time quota inspection, auto token refresh, third-party API binding, and unified network proxy settings.</p>
+      <h3>Global Proxy Pool &amp; No-TUN Routing</h3>
+      <p>Concurrent proxy node latency testing, isolated proxy slots per client/OAuth/ignition, per-account overrides, and no-TUN per-process transparent routing.</p>
     </article>
   </div>
 </section>
@@ -236,28 +235,28 @@ your-model<span class="t-hl">[128000]</span>
   <div class="section-head">
     <p class="eyebrow">GETTING STARTED</p>
     <h2>Three steps, <em>done</em></h2>
-    <p class="section-sub">Swivox works alongside the official Codex / ChatGPT desktop app — install that first.</p>
+    <p class="section-sub">A lean native host paired with on-demand isolated provider plugins — your credentials stay on your own machine.</p>
   </div>
   <div class="steps-track">
     <article class="step tilt">
       <span class="step-no mono">01</span>
-      <h3>Grab the installer</h3>
-      <p>From GitHub Releases: Windows picks <span class="mono">*-windows-x64-setup.exe</span>, Apple Silicon picks <span class="mono">*-macos-arm64.dmg</span>, and Intel Mac picks <span class="mono">*-macos-x64.dmg</span> — drag it into Applications.</p>
+      <h3>Install &amp; open Swivox</h3>
+      <p>Grab the latest Swivox release from GitHub Releases and launch the native manager.</p>
     </article>
     <span class="step-arrow" aria-hidden="true">→</span>
     <article class="step tilt">
       <span class="step-no mono">02</span>
-      <h3>Open Swivox and configure</h3>
-      <p>Double-click always opens the manager: confirm the official app path, pick a provider mode, toggle enhancements, save. API keys stay on your machine.</p>
+      <h3>Pick plugins on demand</h3>
+      <p>Open Plugin Center to install Codex, Antigravity, Gemini, or import third-party plugins and custom plugin feeds.</p>
     </article>
     <span class="step-arrow" aria-hidden="true">→</span>
     <article class="step tilt">
       <span class="step-no mono">03</span>
-      <h3>Launch Codex from the manager</h3>
-      <p>Hit "Launch" to load your saved provider and enhancement config into the official app. Injection-based settings apply after a Codex restart.</p>
+      <h3>Manage accounts &amp; quotas</h3>
+      <p>Sign in or import accounts, assign isolated proxy slots, switch accounts in one click, and let Lamplighter guard your 5h windows.</p>
     </article>
   </div>
-  <p class="steps-note">Every enhancement can be toggled individually; with the master switch off, provider and launch management keep working.</p>
+  <p class="steps-note">Disabling or uninstalling any plugin immediately releases its background worker while keeping your account data safe for future re-installs.</p>
 </section>
 
 <section class="whatsnew" id="whatsnew">
@@ -298,16 +297,22 @@ your-model<span class="t-hl">[128000]</span>
 
 <section class="community" id="community">
   <div class="section-head">
-    <p class="eyebrow">COMMUNITY &amp; SUPPORT</p>
-    <h2>Built <em>together</em></h2>
-    <p class="section-sub">Open an issue with your OS, Swivox version, repro steps and redacted logs. Extensions and tips are always welcome.</p>
+    <p class="eyebrow">PLUGIN ECOSYSTEM &amp; DOCS</p>
+    <h2>Open protocol, <em>build together</em></h2>
+    <p class="section-sub">Every official plugin has standalone documentation, and our language-agnostic <span class="mono">--stdio-rpc</span> (JSON-RPC 2.0) Plugin API v1 welcomes community third-party plugins!</p>
   </div>
   <div class="comm-grid">
-    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/issues" target="_blank" rel="noopener">
-      <b>GitHub Issues</b><span>Bugs &amp; feature requests</span><i>↗</i>
+    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/codex.md" target="_blank" rel="noopener">
+      <b>Codex Plugin Docs</b><span>Official accounts, 25+ API relays, per-model context &amp; multi-launch</span><i>↗</i>
     </a>
-    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">
-      <b>GitHub Releases</b><span>Latest installers &amp; builds</span><i>↗</i>
+    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/antigravity.md" target="_blank" rel="noopener">
+      <b>Antigravity Plugin Docs</b><span>Dual OAuth, 5h/7d quotas, hot-switch &amp; fingerprint isolation</span><i>↗</i>
+    </a>
+    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/gemini.md" target="_blank" rel="noopener">
+      <b>Gemini Plugin Docs</b><span>Native OAuth, independent quota, encrypted switch &amp; no-TUN proxy</span><i>↗</i>
+    </a>
+    <a class="comm-card tilt" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/plugin-development.md" target="_blank" rel="noopener">
+      <b>Third-Party Plugin Guide</b><span>Write plugins in any language with native GPUI workspace views</span><i>↗</i>
     </a>
   </div>
 </section>
@@ -319,29 +324,26 @@ your-model<span class="t-hl">[128000]</span>
     <div class="cta-shade" aria-hidden="true"></div>
   </div>
   <div class="cta-inner">
-    <h2>Your Codex, <em>managed in one place</em></h2>
-    <p class="cta-sub">Free &amp; open source · AGPL-3.0 · Windows and macOS<br>Your config and sessions never leave your machine.</p>
+    <h2>One lean host, <em>every AI client in sync</em></h2>
+    <p class="cta-sub">Free &amp; open source · AGPL-3.0 · Native Rust + GPUI<br>Your credentials, plugin sandboxes, and session data never leave your device.</p>
     <div class="dl-cards">
       <a class="dl-card tilt" href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <b>Windows · x64</b>
-        <span class="mono">*-windows-x64-setup.exe</span>
-        <i>Download →</i>
+        <b>Download Swivox</b>
+        <span class="mono" data-site-version>v0.3.0</span>
+        <i>GitHub Releases →</i>
       </a>
-      <a class="dl-card tilt" href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M17.05 12.54c-.03-2.89 2.36-4.27 2.47-4.34-1.35-1.97-3.44-2.24-4.18-2.27-1.78-.18-3.47 1.05-4.37 1.05-.9 0-2.29-1.02-3.77-1-1.94.03-3.72 1.13-4.72 2.86-2.01 3.49-.51 8.66 1.45 11.5.96 1.39 2.1 2.95 3.6 2.89 1.45-.06 2-.93 3.75-.93s2.25.93 3.78.9c1.56-.03 2.55-1.41 3.5-2.81 1.1-1.61 1.55-3.17 1.58-3.25-.04-.02-3.03-1.16-3.09-4.6ZM14.22 4.02c.8-.97 1.34-2.31 1.19-3.65-1.15.05-2.55.77-3.38 1.74-.74.86-1.39 2.23-1.22 3.55 1.29.1 2.6-.65 3.41-1.64Z"/></svg>
-        <b>macOS · Apple Silicon</b>
-        <span class="mono">*-macos-arm64.dmg</span>
-        <i>Download →</i>
+      <a class="dl-card tilt" href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/plugin-development.md" target="_blank" rel="noopener">
+        <b>Build a 3rd-Party Plugin</b>
+        <span class="mono">Plugin API v1 · stdio-rpc</span>
+        <i>Developer Guide →</i>
       </a>
-      <a class="dl-card tilt" href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M17.05 12.54c-.03-2.89 2.36-4.27 2.47-4.34-1.35-1.97-3.44-2.24-4.18-2.27-1.78-.18-3.47 1.05-4.37 1.05-.9 0-2.29-1.02-3.77-1-1.94.03-3.72 1.13-4.72 2.86-2.01 3.49-.51 8.66 1.45 11.5.96 1.39 2.1 2.95 3.6 2.89 1.45-.06 2-.93 3.75-.93s2.25.93 3.78.9c1.56-.03 2.55-1.41 3.5-2.81 1.1-1.61 1.55-3.17 1.58-3.25-.04-.02-3.03-1.16-3.09-4.6ZM14.22 4.02c.8-.97 1.34-2.31 1.19-3.65-1.15.05-2.55.77-3.38 1.74-.74.86-1.39 2.23-1.22 3.55 1.29.1 2.6-.65 3.41-1.64Z"/></svg>
-        <b>macOS · Intel (x64)</b>
-        <span class="mono">*-macos-x64.dmg</span>
-        <i>Download →</i>
+      <a class="dl-card tilt" href="https://github.com/aurorax-neo/swivox/issues" target="_blank" rel="noopener">
+        <b>Community &amp; Feedback</b>
+        <span class="mono">GitHub Issues</span>
+        <i>Share &amp; Discuss →</i>
       </a>
     </div>
-    <p class="cta-note">Works with the official Codex / ChatGPT desktop app. Open Swivox, configure a provider, and hit "Launch" in the manager.</p>
+    <p class="cta-note">Install Swivox, open Plugin Center to enable official plugins, or load community third-party plugins written in any language.</p>
   </div>
 </section>
 
@@ -351,18 +353,19 @@ your-model<span class="t-hl">[128000]</span>
       <img src="assets/logo.png" alt="" class="brand-logo">
       <div>
         <b>Swivox</b>
-        <p>Unified manager for the Codex desktop app.<br>AGPL-3.0-only · Rust + GPUI</p>
+        <p>Modular native AI client &amp; quota hub.<br>AGPL-3.0-only · Rust + GPUI</p>
       </div>
     </div>
     <nav class="footer-links">
       <a href="https://github.com/aurorax-neo/swivox" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/aurorax-neo/swivox/releases" target="_blank" rel="noopener">Releases</a>
+      <a href="https://github.com/aurorax-neo/swivox/blob/main/docs/plugins/plugin-development.md" target="_blank" rel="noopener">Plugin API</a>
       <a href="https://github.com/aurorax-neo/swivox/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
       <a href="https://github.com/aurorax-neo/swivox/issues" target="_blank" rel="noopener">Issues</a>
       <a href="index.html" hreflang="zh-CN" lang="zh-CN">中文</a>
     </nav>
   </div>
-  <p class="footer-fine">Swivox is a community open-source project, not affiliated with OpenAI. Screenshots are of the real interface; desktop-pet character credits live in the repository.</p>
+  <p class="footer-fine">Swivox is an independent open-source project and is not affiliated with official client vendors.</p>
 </footer>
 
 <canvas id="fx" aria-hidden="true"></canvas>

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/readme-preview/hero.svg" alt="Swivox — Native Rust + GPUI hub for the Codex desktop app" width="100%">
+  <img src="docs/images/readme-preview/hero.svg" alt="Swivox — Modular Native Rust + GPUI AI Client & Quota Hub" width="100%">
 </p>
 
 <p align="center">
@@ -10,80 +10,98 @@
   <a href="https://github.com/aurorax-neo/swivox/releases"><img alt="Release" src="https://img.shields.io/github/v/release/aurorax-neo/swivox?style=flat-square&amp;color=6366f1&amp;label=release"></a>
   <a href="https://github.com/aurorax-neo/swivox/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/aurorax-neo/swivox?style=flat-square&amp;color=e8b86d"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-838da8?style=flat-square"></a>
-  <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-838da8?style=flat-square">
+  <img alt="Plugin API" src="https://img.shields.io/badge/plugin%20api-v1%20stdio--rpc-10b981?style=flat-square">
   <img alt="Stack" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-4cc9f0?style=flat-square">
 </p>
 
-**Swivox** is a GPU-accelerated native desktop control center for OpenAI Codex / ChatGPT and Google Antigravity, built end-to-end with **Rust + GPUI** (~50 MB resident memory, zero WebView overhead). Through CDP, a local protocol conversion proxy, and background scheduling engines, Swivox provides multi-account Codex OAuth management, first-class **Antigravity** seamless hot-switching & proxy-free launch, **Lamplighter** multi-provider quota monitoring & 5-hour window auto-ignition, 25+ API provider presets & aggregate routing, per-model context window catalogs, isolated multi-instance launching, MCP / Skills / session management, and runtime UI enhancements—without modifying `app.asar` or breaking `.app` code signatures. All Swivox state (`~/.swivox`) and local ports (`58318–58321`) are cleanly namespaced and isolated.
+**Swivox** is a GPU-accelerated native AI client control center built end-to-end with **Rust + GPUI** (~50 MB resident memory, zero WebView overhead). Starting in `v0.3.0`, Swivox runs as a clean, lightweight host shell providing the **Plugin Center**, **Lamplighter** multi-service quota monitoring & 5-hour window reset auto-ignition, a unified **Network Proxy Pool**, and an **AI Agent Cache Cleaner**—while provider integrations (**Codex**, **Antigravity**, **Gemini**, and community third-party plugins) install, update, and roll back independently on demand without modifying official client installation files. All Swivox state (`~/.swivox`) and loopback ports (`58318–58321`) are cleanly isolated.
 
-## Key Features
+---
+
+## Core Highlights
 
 | Area | Capabilities |
 | --- | --- |
-| **Codex Official Accounts** | Multi-account OAuth PKCE browser sign-in, manual callback parsing, import from local `auth.json` / macOS Keychain / JSON, automatic token refresh, live 5h / weekly / monthly quota checks, one-click switching, and per-account third-party API provider binding |
-| **Native Antigravity Support** | Personal & Enterprise GCP OAuth login, Cloud Code Private 3-endpoint quota inspection (`Gemini` / `Claude & GPT` / `Gemini 4 Argon` 5h + weekly windows & authoritative tier detection), **Desktop Hot-Switch** (reloads `language_server` without closing windows), per-account Machine ID isolation & baseline restore, **Proxy-Free Launch** without TUN, reversible 3,376-entry CDP Chinese localization, and live Context Usage Ring |
-| **Lamplighter (Quota & Auto-Ignition)** | Zero-config aggregation of Swivox's own Codex & Antigravity accounts plus Claude / Kimi / Grok & optional CLIProxyAPI (CPA); **5-hour window reset auto-ignition** (`07:00–22:30` window, rolling-reset detection, 7d exhaustion guard, backoff circuit breaker & manual Ignite Now), weighted trend curves & depletion forecast, Bark / Feishu / DingTalk / Telegram / ntfy alerts, and local redacted `127.0.0.1:58318/mcp` server |
-| **API & Aggregate Providers** | 25 built-in provider presets, custom Responses / Chat Completions providers, Failover pools, Model aggregation, cross-provider encrypted reasoning sanitization, connectivity testing, and Provider Doctor diagnostics |
-| **Codex Multi-Launch & Model Catalogs** | Launch isolated Codex instances for official accounts or API providers; configure per-model context windows (`deepseek-v4-pro[1M]`), auto-compact percentages, and image policies with automatic native `model_catalog_json` generation |
-| **Enhancements, MCP & Cache Cleaner** | Zero-layout-shift floating toast notifications, `config.toml` MCP & GitHub Skills sync, session backup & repair, cloud Whisper & offline SenseVoiceSmall dictation, Stepwise follow-up suggestions, custom image overlays, `window.swivox` user scripts, and whitelisted AI Agent cache cleanup |
+| **Modular Plugin Center** | Independent SemVer lifecycle for the host and every provider plugin; install, enable/disable, check updates, and roll back to previous versions in one click with automatic pre-upgrade backup and `--stdio-rpc` smoke-ping verification |
+| **Lamplighter (Quota & Auto-Ignition)** | Dynamically aggregates live 5h / 7d quotas across all enabled plugins and external providers; **5-hour window reset auto-ignition** with dynamic low-latency model discovery, active hours, 7d exhaustion guard, backoff circuit breaker, weighted depletion forecasting, Bark / Webhook alerts, and an opt-in redacted `127.0.0.1:58318/mcp` server |
+| **Global Proxy Pool & No-TUN Routing** | Unified proxy node pool with concurrent latency testing; isolated proxy slots for the host, each client target, OAuth flows, and background quota/ignition polling, plus per-account proxy overrides and no-TUN per-process transparent routing |
+| **Open Plugin API v1 (`--stdio-rpc`)** | Language-agnostic newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`; third-party plugins automatically inherit native GPUI workspace views, proxy slots, cache cleaning, and Lamplighter monitoring |
+
+---
+
+## Official Provider Plugins & Standalone Docs
+
+Each official provider plugin is versioned and installed independently from the **Plugin Center**:
+
+| Plugin | ID | Capabilities Summary | Documentation |
+| --- | --- | --- | --- |
+| **Codex** | `codex` | Multi-account OAuth & live quota, per-account API binding, 25+ API / Failover / Model Aggregation presets & protocol conversion proxy, per-model context windows (`deepseek-v4-pro[1M]`), isolated multi-instance launch, sessions / MCP / Skills management, client enhancements & `window.swivox` user scripts, 5h auto-ignition | **[Codex Plugin Docs →](docs/plugins/codex.md)** |
+| **Antigravity** | `antigravity` | Personal & Workspace dual-channel OAuth accounts, 3-endpoint 5h / 7d grouped quota & tier detection, seamless Desktop hot-switch & IDE switch, per-account Machine ID isolation & baseline restore, no-TUN isolated proxy launch, 5h grouped auto-ignition | **[Antigravity Plugin Docs →](docs/plugins/antigravity.md)** |
+| **Gemini** | `gemini` | Native Gemini client & built-in Code Mode multi-account OAuth, independent 5h / 7d quota & AI Credits monitoring, direct encrypted credential hot-switching & `~/.gemini/` sync, ProxyBridge no-TUN per-process transparent proxy with DNS anti-pollution, bundled official MCP presets & Skills manager | **[Gemini Plugin Docs →](docs/plugins/gemini.md)** |
+
+---
+
+## Open Plugin Ecosystem — Third-Party Plugins Welcome
+
+We warmly welcome community developers to build and share third-party provider plugins for Swivox!
+
+- **Write in Any Language**: Any executable or script that speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (Rust, Go, Node.js / TypeScript, Python, etc.) works out of the box.
+- **Zero Frontend Boilerplate**: Declare your capabilities in `plugin.json` (`"uiMode": "standard"`) and Swivox automatically renders native GPUI account cards, quota progress bars, custom interactive wizard cards, MCP / Skills editors, and Lamplighter integration.
+- **Flexible Distribution**: Test locally from an unpacked directory or `.zip`, distribute via HTTPS `.zip` URLs with SHA-256 verification, or host your own `index.json` plugin feed for in-app discovery, updates, and compatibility fallback.
+
+👉 **Read the full specification, 50-line runnable starter, and custom repository guide: [Third-Party Plugin Development Guide (Plugin API v1)](docs/plugins/plugin-development.md)**. Feel free to share your plugins or feedback via [GitHub Issues](https://github.com/aurorax-neo/swivox/issues)!
+
+---
 
 ## Quick Start
 
-Download the latest installer from [GitHub Releases](https://github.com/aurorax-neo/swivox/releases):
+1. Download and launch the latest **Swivox** release from [GitHub Releases](https://github.com/aurorax-neo/swivox/releases).
+2. Open **Plugin Center** (top-left navigation) to install **Codex**, **Antigravity**, **Gemini**, or import a third-party plugin / custom plugin feed. *(Upgrading from `v0.2.5` or earlier preserves 100% of your existing local accounts, proxy pool, relay profiles, and Lamplighter history automatically.)*
+3. Add or import accounts, assign proxy nodes if needed, and launch or switch your client in one click.
 
-- **macOS (Apple Silicon / arm64)**: `Swivox-*-macos-arm64.dmg`
-- **macOS (Intel / x64)**: `Swivox-*-macos-x64.dmg`
-- **Windows (x64)**: `Swivox-*-windows-x64-setup.exe` / `Swivox-*-windows-x64.zip`
-
-1. Ensure the official Codex / ChatGPT desktop app is installed on your machine.
-2. Open **Swivox**, sign in or import official accounts under **Official accounts**, or configure API providers under **Provider configuration**.
-3. Click **Use** on any account or provider to apply immediately or apply & restart Codex.
-4. Use the topbar **Launch Codex**, **Stop Codex**, or **Restart Codex** buttons for the main instance, or open **Codex multi-launch** to run multiple isolated instances side by side.
+---
 
 ## Data Locations & Isolation
 
-- Codex config & auth: `~/.codex/config.toml`, `~/.codex/auth.json` (overridable via `CODEX_HOME`)
-- Codex local databases: `~/.codex/sqlite/*.db` (falls back to `~/.codex/state_5.sqlite`)
-- **Swivox state & logs**: `~/.swivox/` (overridable via `SWIVOX_STATE_DIR`; stores `settings.json`, `official-accounts.json`, `antigravity-accounts.json`, `ui-preferences.json`, `swivox.log`)
-- **Lamplighter state & history**: `~/.swivox/lamplighter/` (`config.json`, `state.json`, `accounts.json`, `history/YYYY-MM-DD.jsonl`)
-- **Swivox user scripts**: `~/.swivox/user_scripts/` and `~/.swivox/user_scripts.json`
-- **Swivox multi-launch instances**: `~/.swivox/codex-multi/<instance-id>/`
-- **Swivox default loopback ports**: Lamplighter MCP `58318` (opt-in), Manager guard `58319`, Launcher guard `58320`, Protocol proxy `58321` (overridable via `SWIVOX_PROTOCOL_PROXY_PORT`)
+- **Swivox state root**: `~/.swivox/` (overridable via `SWIVOX_STATE_DIR`; stores `settings.json`, `network-proxies.json`, `ui-preferences.json`, `swivox.log`)
+- **Plugins & isolated plugin data**: `~/.swivox/plugins/installed/<id>/`, `~/.swivox/plugins/rollback/<id>/`, `~/.swivox/plugins/data/<id>/`, `~/.swivox/plugins/registry.json`
+- **Lamplighter state & history**: `~/.swivox/lamplighter/` (`config.json`, `clients/<id>/state.json`, `clients/<id>/history/YYYY-MM-DD.jsonl`)
+- **Default loopback ports**: Lamplighter MCP `58318` (opt-in), Manager guard `58319`, Launcher guard `58320`, Protocol proxy `58321` (overridable via `SWIVOX_PROTOCOL_PROXY_PORT`)
+
+---
 
 ## Development
 
 ```bash
-# Run Rust test suites
-cargo test -p swivox-backend --lib
-cargo test -p swivox-gpui
-cargo test -p swivox-launcher
-cargo test -p swivox-data --lib
+# Verify decoupled host & plugin versions and run packaging tests
+node scripts/plugin-version.mjs list
+node scripts/plugin-version.mjs verify
+node --test scripts/tests/plugin-tooling.test.mjs
 
-# Build release native desktop binaries
-cargo build --release -p swivox-gpui --bins
+# Run workspace lints and test suites
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
-# Package a single-arch macOS DMG (optional: arm64 / x64)
-BINARY_DIR=target/release bash scripts/installer/macos/package-dmg.sh 0.2.0 arm64
+# Build release host & standalone official plugin binaries
+cargo build --release --locked \
+  -p swivox-gpui --bin swivox \
+  -p swivox-plugin-codex \
+  -p swivox-plugin-antigravity \
+  -p swivox-plugin-gemini
+
+# Package standalone plugin archives into dist/plugins/
+node scripts/package-plugins.mjs --plugin all --bin-dir target/release
 ```
 
 If you edit shards under `assets/inject/renderer-inject/`, run `node scripts/assemble-renderer-inject.mjs` to reassemble `assets/inject/renderer-inject.js`.
 
-## Credits & License Compliance
+---
 
-### 1. Credits
-- **[BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus)** (`AGPL-3.0-only`): Upstream base repository from which the core launcher, protocol proxy, model catalog generator, and Codex renderer injection architecture originated.
-- **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[zed-industries/zed](https://github.com/zed-industries/zed)** (`Apache-2.0`): GPU-accelerated GPUI desktop framework and UI components.
-- **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)** (`CC-BY-NC-SA-4.0`): Reference for multi-account official OAuth PKCE sign-in, token refresh, live quota inspection, and global network proxy workflows.
-- **[lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)** & **[DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity)** (`MIT`): Reference for Antigravity OAuth & `state.vscdb` UnifiedState Protobuf credential sync, per-account Machine ID isolation, proxy-free launch, reversible CDP UI localization dictionaries, and live context ring inspection.
-- **[PosvdM/cpa-plugin-lamplighter](https://github.com/PosvdM/cpa-plugin-lamplighter)** (`MIT`): Reference for Lamplighter multi-provider quota monitoring, 5-hour window reset auto-ignition, weighted trend forecasting, Bark / Webhook notifications, and redacted local `/mcp` server.
-- **[MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)** (Code `MIT`) & **[Yang-huai406/Codex-Whale-Public](https://github.com/Yang-huai406/Codex-Whale-Public)**: Optional usage widget and character assets. See [Upstream LICENSE](assets/inject/upstream/whale-widget/LICENSE) and [PROVENANCE.md](assets/inject/upstream/whale-widget/PROVENANCE.md).
+## Credits & License
 
-### 2. License & Disclaimer
-- **Open-Source License**: Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete third-party notices.
-- **Copyright**:
-  - `Copyright (C) 2026 BigPizzaV3 and contributors` (Upstream code)
-  - `Copyright (C) 2026 aurorax-neo` (Swivox GPUI native rewrite, multi-account architecture, and derivative additions)
-- **Disclaimer**: OpenAI, ChatGPT, and Codex are trademarks of OpenAI, L.L.C. Swivox is not affiliated with or endorsed by OpenAI.
+- **[BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus)** (`AGPL-3.0-only`), **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[zed-industries/zed](https://github.com/zed-industries/zed)** (`Apache-2.0`), **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)** (`CC-BY-NC-SA-4.0`), **[lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)** & **[DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity)** (`MIT`), **[InterceptSuite/ProxyBridge](https://github.com/InterceptSuite/ProxyBridge)** (`MIT`), **[PosvdM/cpa-plugin-lamplighter](https://github.com/PosvdM/cpa-plugin-lamplighter)** (`MIT`), and **[MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)** (`MIT`).
+- **License**: [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete third-party notices.
+- **Disclaimer**: OpenAI, ChatGPT, Codex, Google, Gemini, and Antigravity are trademarks of their respective owners. Swivox is an independent open-source project and is not affiliated with or endorsed by them.
 
 ---
 

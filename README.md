@@ -1,167 +1,161 @@
 <p align="center">
-  <img src="docs/images/readme-preview/hero.svg" alt="Swivox — 原生 GPUI 驱动的 Codex 统一管理与增强中心" width="100%">
+  <img src="docs/images/readme-preview/hero.svg" alt="Swivox — 原生 Rust + GPUI 模块化 AI 客户端管理与额度监控中心" width="100%">
 </p>
 
 <p align="center">
-  <strong>让 Codex 与 Antigravity 桌面应用更自由、更顺手。</strong><br>
-  基于原生 Rust + GPUI 构建的多官方账号、Antigravity 一等公民接管、Lamplighter 多服务额度监控与 5h 自动点火、第三方 API 供应商路由、每模型上下文目录与工作流增强中心。
+  <strong>轻量原生宿主 · 模块化服务商插件中心 · 多服务额度监控与 5h 自动点火</strong><br>
+  基于原生 Rust + GPUI 构建的 AI 客户端统一控制中心：按需安装 Codex、Antigravity、Gemini 官方插件或接入任意语言编写的第三方服务商插件。
 </p>
 
 <p align="center">
   <a href="https://github.com/aurorax-neo/swivox/releases"><img src="https://img.shields.io/github/v/release/aurorax-neo/swivox?style=flat-square&amp;color=6366f1&amp;label=release" alt="最新版本"></a>
   <a href="https://github.com/aurorax-neo/swivox/stargazers"><img src="https://img.shields.io/github/stars/aurorax-neo/swivox?style=flat-square&amp;color=e8b86d" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-838da8?style=flat-square" alt="许可证 AGPL-3.0-only"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-838da8?style=flat-square" alt="支持平台">
+  <img src="https://img.shields.io/badge/plugin%20api-v1%20stdio--rpc-10b981?style=flat-square" alt="Plugin API v1">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-4cc9f0?style=flat-square" alt="使用原生 Rust + GPUI 构建">
 </p>
 
 <p align="center">
   <a href="https://github.com/aurorax-neo/swivox/releases"><strong>下载最新版 ↗</strong></a> &nbsp; · &nbsp;
-  <a href="#功能一览">功能一览</a> &nbsp; · &nbsp;
+  <a href="#核心特性">核心特性</a> &nbsp; · &nbsp;
+  <a href="#官方服务商插件与独立文档">各插件文档</a> &nbsp; · &nbsp;
+  <a href="#开放插件生态欢迎编写第三方插件">编写第三方插件</a> &nbsp; · &nbsp;
   <a href="#快速上手">快速上手</a> &nbsp; · &nbsp;
-  <a href="#官方账号与供应商模式">账号与供应商模式</a> &nbsp; · &nbsp;
-  <a href="https://github.com/aurorax-neo/swivox/issues">反馈问题</a> &nbsp; · &nbsp;
+  <a href="https://github.com/aurorax-neo/swivox/issues">反馈与交流</a> &nbsp; · &nbsp;
   <a href="README_EN.md">English</a>
 </p>
 
-**Swivox** 是面向 OpenAI Codex / ChatGPT 与 Google Antigravity 桌面应用的原生 GPU 加速管理与增强工具，全栈采用 **Rust + GPUI** 构建（无 WebView 内存开销，常驻内存约 50MB）。通过 CDP、本地协议转换代理与后台调度引擎，一站式提供多官方账号切换、Antigravity 无感热切号与免 TUN 代理启动、Lamplighter（点灯人）多服务额度监控与 5 小时窗口重置自动点火、25+ 预设 API 供应商与聚合路由、每模型上下文窗口声明、独立实例多开、MCP / Skills / 会话管理及渲染层增强，无需篡改官方应用的 `app.asar` 或 `.app` 签名，且状态目录（`~/.swivox`）与本地服务端口（`58318–58321`）完全独立隔离。
+**Swivox** 是全栈采用 **Rust + GPUI** 构建的原生 GPU 加速 AI 客户端管理与增强中心（无 WebView 内存开销，常驻内存约 50 MB）。主体解耦为纯净轻量宿主，统一提供**插件中心**、**Lamplighter（点灯人）**多服务额度监控与 5 小时窗口重置自动点火、**全局网络代理节点池**及 **AI Agent 缓存清理**；各服务商能力以独立版本插件形式按需下载、启停、升级与回退，无需篡改官方客户端安装包文件，且状态目录（`~/.swivox`）与本地端口（`58318–58321`）完全独立隔离。
 
-## 功能一览
+---
+
+## 核心特性
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>👤 Codex 多官方账号与实时配额</h3>
-      支持 OAuth PKCE 浏览器登录、手动回调解析、从本机 <code>auth.json</code> / macOS Keychain 导入及 JSON 批量导入导出；支持查询 5 小时 / 周 / 月实时配额、Token 自动续期与免重登切换，并可按账号独立绑定任意第三方 API 供应商。
+      <h3>🧩 模块化插件中心与独立发版</h3>
+      主体与各服务商插件各自拥有独立 SemVer 版本体系；支持从官方滚动仓库按需一键安装、启停、检查更新与手动回退历史版本，内置升级前备份与 <code>--stdio-rpc</code> 冒烟探活（异常自动回滚），关闭或卸载后立即释放后台进程。
     </td>
     <td width="50%" valign="top">
-      <h3>🪐 Antigravity 一等公民接管</h3>
-      支持个人与企业 GCP 双客户端 OAuth 登录、Cloud Code Private 三端点配额查询（<code>Gemini</code> / <code>Claude &amp; GPT</code> / <code>Gemini 4 Argon</code> 双窗口进度与等级识别）、<strong>Desktop 无感热切号</strong>（仅重载 <code>language_server</code> 保留窗口）、单账号设备指纹隔离、<strong>免 TUN 代理启动</strong>、3,376 词条可逆 CDP 汉化与实时上下文圆环。
+      <h3>🏮 Lamplighter（点灯人）额度监控与自动点火</h3>
+      动态聚合所有已启用服务商插件及外部通道的实时配额，提供 <strong>5 小时窗口重置自动点火</strong>（动态选用低延迟可用模型、活跃时段控制、7d 耗尽保护、退避熔断与手动立即点火）、加权耗尽预测曲线、Bark / 飞书 / 钉钉 / Telegram / ntfy 告警推送及本地脱敏 <code>127.0.0.1:58318/mcp</code> 服务。
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <h3>🏮 Lamplighter（点灯人）自动点火与监控</h3>
-      零配置自动汇聚 Swivox 自有 Codex 官方账号与 Antigravity 账号，同时支持 Claude / Kimi / Grok 及外部 CLIProxyAPI (CPA)；提供 <strong>5 小时窗口重置自动点火</strong>（<code>07:00–22:30</code> 时段、7d 耗尽保护、退避熔断与手动立即点火）、加权趋势曲线与耗尽预测、Bark / 飞书 / 钉钉 / Telegram / ntfy 推送及本地脱敏 <code>127.0.0.1:58318/mcp</code> 服务。
+      <h3>🌐 全局代理节点池与免 TUN 隔离路由</h3>
+      内置统一网络代理资源池与节点并发测速；宿主自身、各客户端实例、OAuth 登录及后台点火监控拥有各自物理隔离的代理槽位，支持单账号覆盖专属出口代理及免全局虚拟网卡（免 TUN）按进程定向代理。
     </td>
     <td valign="top">
-      <h3>🔌 纯 API、协议转换与聚合路由</h3>
-      内置 DeepSeek、GLM、Kimi、Qwen、OpenRouter 等 25 个供应商预设，支持纯 API 供应商、故障转移池与模型聚合；内置 Chat Completions ⇄ Responses 协议代理、跨供应商加密推理项自动清洗与 Provider Doctor 诊断。
-    </td>
-  </tr>
-  <tr>
-    <td valign="top">
-      <h3>🧵 Codex 独立实例多开 &amp; 每模型目录</h3>
-      支持以任意「官方账号」或「API 供应商」身份一键拉起完全隔离的 Codex 实例；支持通过 <code>deepseek-v4-pro[1M]</code> 语法或可视化表格为每个模型独立配置上下文窗口（128k–2M）、自动压缩阈值与图片策略。
-    </td>
-    <td valign="top">
-      <h3>✨ 客户端增强、MCP / Skills 与缓存清理</h3>
-      全局零偏移浮动 Toast 通知、托管同步 <code>config.toml</code> MCP 与 GitHub Skills、会话安全归档删除、云端 Whisper 与离线 SenseVoiceSmall 语音听写、下一步追问建议（Stepwise）、自定义壁纸图层与 AI Agent 缓存白名单清理。
+      <h3>🛠️ 开放第三方插件协议（Plugin API v1）</h3>
+      基于跨语言行分隔 JSON-RPC 2.0（<code>--stdio-rpc</code>），支持使用任意编程语言编写第三方服务商插件，直接复用宿主原生 GPUI 工作区面板、代理池、缓存清理与点灯人监控能力，支持本地包、HTTPS 直链及自定义插件源安装。
     </td>
   </tr>
 </table>
 
+---
+
+## 官方服务商插件与独立文档
+
+各官方插件均在「插件中心」按需独立安装，详细配置、接入模式与数据隔离路径请参阅对应插件的独立文档：
+
+| 插件名称 | 插件 ID | 核心能力概览 | 独立文档 |
+| --- | --- | --- | --- |
+| **Codex** | `codex` | 多官方账号 OAuth 与实时配额、官方账号绑定 API、25+ 预设纯 API / 故障转移 / 模型聚合与协议转换代理、每模型上下文窗口（`deepseek-v4-pro[1M]`）、独立实例多开、会话 / MCP / Skills 管理、客户端增强与 `window.swivox` 用户脚本、5h 自动点火 | **[阅读 Codex 插件文档 →](docs/plugins/codex.md)** |
+| **Antigravity** | `antigravity` | 个人与 Workspace 双通道 OAuth 多账号、三端点 5h / 7d 分组实时配额与等级识别、桌面版无感热切号与 IDE 切换、每账号独立设备指纹隔离与基线恢复、免 TUN 隔离代理启动、5h 分组自动点火 | **[阅读 Antigravity 插件文档 →](docs/plugins/antigravity.md)** |
+| **Gemini** | `gemini` | Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h / 7d 额度与积分实时监控、原生加密凭据直写免登录热切号与 `~/.gemini/` 同步、ProxyBridge 免 TUN 按进程透明代理与防 DNS 污染、内置官方 MCP 一键挂载与 Skills 仓库管理 | **[阅读 Gemini 插件文档 →](docs/plugins/gemini.md)** |
+
+---
+
+## 开放插件生态：欢迎编写第三方插件
+
+我们非常欢迎社区开发者基于 **Swivox Plugin API v1** 为更多 AI 客户端、Agent 工具或自有服务编写并分享第三方插件！
+
+- **不限编程语言**：只要可执行程序或脚本能够通过标准输入输出（`stdin` / `stdout`）收发行分隔 JSON-RPC 2.0 消息（Rust、Go、Node.js / TypeScript、Python 等皆可），即可接入；
+- **开箱即用原生 UI**：无需编写前端界面，通过 `plugin.json` 声明功能开关即可直接使用 Swivox 原生 GPUI 账号卡片、配额进度条、自定义向导动作卡片、MCP / Skills 管理器与点灯人监控；
+- **灵活分发与自动更新**：支持本地目录或 `.zip` 离线调试导入、HTTPS `.zip` 直链（带 SHA-256 校验）安装，或托管自定义 `index.json` 插件仓库源实现应用内一键检查更新与兼容版本回退。
+
+👉 **完整协议规范、50 行最小可运行示例与仓库源配置请参阅：[第三方插件开发指南（Plugin API v1）](docs/plugins/plugin-development.md)**。欢迎在 [GitHub Issues](https://github.com/aurorax-neo/swivox/issues) 分享你的插件或交流接入方案！
+
+---
+
 ## 快速上手
 
-### 1. 下载安装
+1. **安装并打开 Swivox**
+   前往 [GitHub Releases](https://github.com/aurorax-neo/swivox/releases) 下载最新版安装包并启动 **Swivox**。
+2. **按需安装服务商插件**
+   进入左侧顶部的 **「插件中心」**，按需一键下载开启 **Codex**、**Antigravity**、**Gemini** 官方插件，或通过右上角 **「+ 安装第三方插件 / 插件源」** 导入社区插件。
+   > 从早期单体版本升级的用户无需重新配置：原有的本地账号凭据、供应商配置、代理池与点灯人历史记录均完好保留，安装对应插件后即自动无损恢复。
+3. **管理账号、代理与自动点火**
+   在对应插件工作区添加或导入账号、分配代理节点并一键启动或切换客户端；前往左侧 **「点灯人」** 即可统一查看所有已启用服务的实时额度曲线与 5 小时自动点火计划。
 
-前往 [GitHub Releases](https://github.com/aurorax-neo/swivox/releases) 下载对应平台安装包：
-
-| 平台与架构 | 安装包 |
-| --- | --- |
-| macOS · Apple Silicon (M 系列) | `Swivox-*-macos-arm64.dmg` |
-| macOS · Intel (x64) | `Swivox-*-macos-x64.dmg` |
-| Windows · x64 | `Swivox-*-windows-x64-setup.exe` / `Swivox-*-windows-x64.zip` |
-
-首次启动前请确认本机已安装官方 Codex / ChatGPT 桌面应用。
-
-### 2. 配置账号或供应商
-
-打开 **Swivox**：
-- **官方账号模式**：在「官方账号」页通过 OAuth 登录或读取本机登录；可直接使用纯官方配额，也可在卡片右下角绑定第三方 API 供应商。
-- **纯 API / 聚合供应商模式**：在「供应商配置」页从 25 个内置预设一键创建或新建自定义/故障转移/模型聚合配置，点击「使用」即可选择「仅使用（重启生效）」或「使用并重启 Codex」。
-
-### 3. 启动、接管与多开
-
-- **主实例控制**：通过顶栏「启动 Codex」、「停止 Codex」、「重启 Codex」管理主实例；也可在「安装维护」页开启官方 Codex App 自动接管。
-- **多实例隔离**：进入「Codex多开」页，按官方账号或供应商身份并行启动多个互不干扰的 Codex 窗口。
-
-## 官方账号与供应商模式
-
-| 入口与模式 | 适用场景 | 凭证与配置隔离边界 |
-| --- | --- | --- |
-| **官方账号（纯官方登录）** | 直接使用 ChatGPT / Codex 官方订阅配额 | 写入官方 OAuth Token 至 `auth.json` 与 macOS Keychain，清理自定义模型覆盖 |
-| **官方账号 + 绑定供应商** | 保留官方账号状态与插件生态，模型推理走绑定的兼容 API | 同时写入该官方账号 OAuth 凭证与绑定供应商配置 |
-| **纯 API 供应商** | 仅使用自定义 Base URL 与 API Key，无需官方账号 | 自动隔离官方 OAuth 状态，独立维护 `config.toml` 与 API Key |
-| **故障转移 / 模型聚合** | 多上游顺序容灾、权重轮询，或将多供应商模型合并为统一目录 | 通过本地协议代理（默认 `127.0.0.1:58321`）透明分发请求 |
-
-### 按模型配置上下文窗口
-
-在供应商编辑器表格或模型列表中声明每模型窗口后缀：
-
-```text
-deepseek-v4-pro[1M]
-qwen3-coder-plus[256k]
-custom-model[200000]
-```
-
-Swivox 会自动生成 `model_catalog_json` 并写入 `config.toml`，让 Codex 客户端按当前选中模型精准识别上下文窗口与自动压缩阈值。
+---
 
 ## 数据目录与隔离设计
 
-Swivox 所有自有配置、日志、拓展脚本与本地守护端口均采用独立命名空间，可与上游或其他增强工具安全共存：
+Swivox 所有自有配置、插件沙箱、日志与本地服务端口均采用独立命名空间，可与其他工具安全共存：
 
 | 数据项 | 默认位置 / 端口 |
 | --- | --- |
-| Codex 主配置与认证 | `~/.codex/config.toml`、`~/.codex/auth.json`（可通过 `CODEX_HOME` 覆盖） |
-| Codex 本地会话库 | `~/.codex/sqlite/*.db`（兼容回退 `~/.codex/state_5.sqlite`） |
-| **Swivox 状态根目录** | `~/.swivox/`（可通过 `SWIVOX_STATE_DIR` 覆盖，含 `settings.json`、`official-accounts.json`、`antigravity-accounts.json`、`ui-preferences.json`、`swivox.log`） |
-| **Lamplighter 状态与历史** | `~/.swivox/lamplighter/`（含 `config.json`、`state.json`、`accounts.json`、`history/YYYY-MM-DD.jsonl`） |
-| **Swivox 用户拓展脚本** | `~/.swivox/user_scripts/` 与 `~/.swivox/user_scripts.json` |
-| **Swivox 多开实例目录** | `~/.swivox/codex-multi/<instance-id>/` |
-| **Swivox 默认本地端口** | Lamplighter MCP `58318`（可选开启）、管理端单实例锁 `58319`、启动器锁 `58320`、本地协议代理 `58321`（可通过 `SWIVOX_PROTOCOL_PROXY_PORT` 等环境变量覆盖） |
+| **Swivox 状态根目录** | `~/.swivox/`（可通过 `SWIVOX_STATE_DIR` 覆盖，含 `settings.json`、`network-proxies.json`、`ui-preferences.json`、`swivox.log`） |
+| **插件安装、回退与专属数据** | `~/.swivox/plugins/installed/<id>/`、`~/.swivox/plugins/rollback/<id>/`、`~/.swivox/plugins/data/<id>/`、`~/.swivox/plugins/registry.json` |
+| **Lamplighter 状态与历史** | `~/.swivox/lamplighter/`（含 `config.json`、`clients/<id>/state.json`、`clients/<id>/history/YYYY-MM-DD.jsonl`） |
+| **Swivox 默认本地端口** | Lamplighter MCP `58318`（可选开启）、管理端单实例锁 `58319`、启动器锁 `58320`、本地协议转换代理 `58321`（可通过 `SWIVOX_PROTOCOL_PROXY_PORT` 覆盖） |
+
+---
 
 ## 开发与构建
 
-Swivox 桌面端为纯 Rust + GPUI 工作区，无需 Node 前端构建即可直接编译原生二进制：
+Swivox 工作区采用纯 Rust + GPUI 构建，配套零外部依赖的 Node 插件版本与打包治理脚本：
 
 ```bash
-# 1. 运行工作区测试
-cargo test -p swivox-backend --lib
-cargo test -p swivox-gpui
-cargo test -p swivox-launcher
-cargo test -p swivox-data --lib
+# 1. 查看主体与各官方插件独立版本矩阵并执行一致性校验
+node scripts/plugin-version.mjs list
+node scripts/plugin-version.mjs verify
+node --test scripts/tests/plugin-tooling.test.mjs
 
-# 2. 构建 Release 原生桌面二进制
-cargo build --release -p swivox-gpui --bins
+# 2. 运行全工作区静态检查与自动化测试
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
-# 3. 按架构打包 macOS DMG（可选：arm64 / x64）
-BINARY_DIR=target/release bash scripts/installer/macos/package-dmg.sh 0.2.0 arm64
+# 3. 编译 Release 主体与官方独立插件二进制
+cargo build --release --locked \
+  -p swivox-gpui --bin swivox \
+  -p swivox-plugin-codex \
+  -p swivox-plugin-antigravity \
+  -p swivox-plugin-gemini
+
+# 4. 打包独立服务商插件归档（输出至 dist/plugins/）
+node scripts/package-plugins.mjs --plugin all --bin-dir target/release
 ```
 
 > 若修改了 `assets/inject/renderer-inject/` 下的注入脚本分片，请运行 `node scripts/assemble-renderer-inject.mjs` 重新组装 `assets/inject/renderer-inject.js`。
 
+---
+
 ## 鸣谢与开源许可合规
 
 ### 1. 致谢（Credits）
-- **[BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus)**（`AGPL-3.0-only`）：本项目早期核心启动器、协议转换、模型目录生成与 Codex 渲染层增强机制衍生自该仓库。
-- **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[zed-industries/zed](https://github.com/zed-industries/zed)**（`Apache-2.0`）：提供原生 GPU 加速桌面界面框架 GPUI 与基础组件能力。
-- **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)**（`CC-BY-NC-SA-4.0`）：多官方账号 OAuth PKCE 登录管理、Token 自动刷新、实时配额查询与全局代理交互参考自该项目。
-- **[lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)** & **[DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity)**（`MIT`）：Antigravity 多账号 OAuth 与 `state.vscdb` UnifiedState Protobuf 同步、设备指纹隔离、免 TUN 代理启动、可逆 CDP 界面汉化词典与本地上下文圆环参考自上述两个项目。
-- **[PosvdM/cpa-plugin-lamplighter](https://github.com/PosvdM/cpa-plugin-lamplighter)**（`MIT`）：内置 Lamplighter（点灯人）多服务额度监控、5 小时窗口重置自动点火引擎、加权趋势预测、Bark / Webhook 推送与本地脱敏 `/mcp` 服务设计参考自该项目。
+- **[BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus)**（`AGPL-3.0-only`）：早期启动器、协议转换、模型目录生成与 Codex 渲染层增强机制衍生基础。
+- **[longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)** & **[zed-industries/zed](https://github.com/zed-industries/zed)**（`Apache-2.0`）：提供原生 GPU 加速界面框架 GPUI 与基础组件能力。
+- **[jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)**（`CC-BY-NC-SA-4.0`）：多官方账号 OAuth PKCE 登录管理、Token 自动续期、实时配额查询与网络代理工作流设计参考。
+- **[lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)** & **[DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity)**（`MIT`）：Antigravity 多账号 OAuth、配额查询、状态库凭据热同步、设备指纹隔离与免 TUN 代理启动参考。
+- **[InterceptSuite/ProxyBridge](https://github.com/InterceptSuite/ProxyBridge)**（`MIT`）：Gemini 插件免 TUN 按进程透明代理与远程 DNS 防污染联动引擎。
+- **[PosvdM/cpa-plugin-lamplighter](https://github.com/PosvdM/cpa-plugin-lamplighter)**（`MIT`）：Lamplighter（点灯人）多服务额度监控、5 小时窗口重置自动点火、加权趋势预测、告警推送与本地脱敏 `/mcp` 服务设计参考。
 - **[MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)**（代码 `MIT`）与 **[Yang-huai406/Codex-Whale-Public](https://github.com/Yang-huai406/Codex-Whale-Public)**：可选用量挂件相关代码与素材来源，详见 [上游 LICENSE](assets/inject/upstream/whale-widget/LICENSE) 与 [PROVENANCE.md](assets/inject/upstream/whale-widget/PROVENANCE.md)。
 
 ### 2. 许可证与声明（License & Disclaimer）
-- **开源许可证**：本项目基于 [GNU Affero General Public License v3.0](LICENSE)（SPDX: `AGPL-3.0-only`）开源，完整第三方来源声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **开源许可证**：本项目基于 [GNU Affero General Public License v3.0](LICENSE)（SPDX: `AGPL-3.0-only`）开源，完整第三方来源与许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **版权声明**：
   - `Copyright (C) 2026 BigPizzaV3 and contributors`（上游基础代码）
-  - `Copyright (C) 2026 aurorax-neo`（Swivox 原生 GPUI 重构、多账号架构与新增实现）
-- **免责声明**：OpenAI、ChatGPT、Codex 相关商标与官方客户端归各自权利人所有，Swivox 与 OpenAI 无任何隶属或官方背书关系。
+  - `Copyright (C) 2026 aurorax-neo`（Swivox 原生 GPUI 重构、模块化插件架构与新增实现）
+- **免责声明**：OpenAI、ChatGPT、Codex、Google、Gemini、Antigravity 等相关商标与官方客户端归各自权利人所有，Swivox 为独立开源项目，与上述厂商无任何隶属或官方背书关系。
 
 ---
 
 <p align="center">
   <img src="docs/images/swivox.png" alt="Swivox" width="52"><br>
-  <strong>Swivox</strong> · Native Rust + GPUI Hub for Codex.<br>
+  <strong>Swivox</strong> · Modular Native Rust + GPUI AI Client Hub.<br>
   <sub><a href="https://github.com/aurorax-neo/swivox">github.com/aurorax-neo/swivox</a> · <a href="LICENSE">AGPL-3.0-only</a> · <a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a></sub>
 </p>

@@ -27,11 +27,11 @@
 
   /* ---------------- 极光叠层 ---------------- */
 
-  if (window.CodexNebula) {
+  if (window.SwivoxNebula) {
     var heroCanvas = document.getElementById("nebula");
     var ctaCanvas = document.getElementById("nebula2");
-    if (heroCanvas) window.CodexNebula.attach(heroCanvas, { intensity: 0.82, seed: 7.3 });
-    if (ctaCanvas) window.CodexNebula.attach(ctaCanvas, { intensity: 0.55, seed: 21.7 });
+    if (heroCanvas) window.SwivoxNebula.attach(heroCanvas, { intensity: 0.82, seed: 7.3 });
+    if (ctaCanvas) window.SwivoxNebula.attach(ctaCanvas, { intensity: 0.55, seed: 21.7 });
   }
 
   /* ---------------- Hero 入场 ---------------- */
@@ -270,53 +270,85 @@
     var EN = document.documentElement.lang === "en";
     var MODES = EN ? {
       official: {
-        title: "Official sign-in",
-        desc: "Use your ChatGPT / Codex account. Requests go through the official channel with the full official experience and plugin entry.",
-        points: ["Sign in with your ChatGPT / Codex account", "Official quota and plugin marketplace", "Zero config, works out of the box"],
-        nodes: ["You", "Codex", "OpenAI"]
+        title: "Multi-service accounts & hot-switch",
+        desc: "Enable official provider plugins on demand to manage multiple OAuth accounts, live 5h / 7d quotas, and instant sign-in-free switching backed by Lamplighter auto-ignition.",
+        points: [
+          "OAuth PKCE multi-account sign-in, import & encrypted multi-export",
+          "Live 5h / 7d quota tracking with Lamplighter 5h auto-ignition",
+          "Seamless hot-switching & per-account device fingerprint isolation"
+        ],
+        nodes: ["You", "Swivox", "Plugin", "AI Client"]
       },
       hybrid: {
-        title: "Official sign-in + API",
-        desc: "Keep the official sign-in state and plugin entry while model requests always go through your configured compatible API — official quota is never consumed (there is no 'official first, API when exhausted' behavior).",
-        points: ["Official UI on a custom API channel", "Model requests never touch official quota", "Chat and plugins unchanged"],
-        nodes: ["You", "Codex", "Swivox", "Your API"]
+        title: "API aggregation, failover & protocol relay",
+        desc: "Bind compatible APIs to accounts or run standalone relay, failover, and cross-provider model aggregation profiles with local protocol conversion and per-model context windows.",
+        points: [
+          "Account-bound API, pure API, failover & model aggregation",
+          "Local protocol conversion proxy & Provider Doctor diagnostics",
+          "Per-model context limits (128K–2M) & auto-compaction thresholds"
+        ],
+        nodes: ["AI Client", "Swivox Proxy", "Failover / Aggregate", "Upstreams"]
       },
       api: {
-        title: "API only",
-        desc: "Bring your own Base URL / key, no official account needed. Chat Completions providers are converted locally to the Responses protocol Codex speaks.",
-        points: ["Custom Base URL / key", "No official account required", "Chat Completions → Responses conversion"],
-        nodes: ["You", "Codex", "Swivox", "Any relay"]
+        title: "Isolated proxy slots & no-TUN process routing",
+        desc: "Assign separate proxy pool nodes to the host, each client, OAuth flows, background ignition, or individual accounts — routing per-process traffic without a global TUN adapter.",
+        points: [
+          "Unified proxy node pool with concurrent latency testing",
+          "Per-service, per-purpose & per-account isolated proxy overrides",
+          "No-TUN per-process transparent proxy with remote DNS anti-pollution"
+        ],
+        nodes: ["Client Process", "No-TUN Router", "Proxy Pool", "Target Endpoint"]
       },
       agg: {
-        title: "Aggregate providers",
-        desc: "Two flavors: failover switches members on errors with per-session / per-request / weighted rotation; model aggregation pins each model to a fixed member — members can even be signed-in official accounts.",
-        points: ["Failover: auto-switch + rotation/weights", "Model aggregation: pin models to members", "Official accounts can be members too", "Model picker folds groups per provider"],
-        nodes: ["You", "Codex", "Swivox", "Provider A / B / C"]
+        title: "Open Plugin API v1 (any language)",
+        desc: "Write third-party provider plugins in Rust, Go, Node.js, Python, or any language over newline-delimited JSON-RPC 2.0 (--stdio-rpc) and inherit native GPUI panels automatically.",
+        points: [
+          "Language-agnostic --stdio-rpc JSON-RPC 2.0 protocol",
+          "Zero frontend code: reuse native GPUI accounts, quotas, MCP & Skills views",
+          "Distribute via .zip URL or custom index.json feed with auto-rollback"
+        ],
+        nodes: ["Swivox Host", "stdio-rpc v1", "3rd-Party Plugin", "Your Service"]
       }
     } : {
       official: {
-        title: "官方登录",
-        desc: "使用 ChatGPT / Codex 官方账号登录，模型请求走官方通道，保持官方应用的完整体验与插件入口。",
-        points: ["ChatGPT / Codex 官方账号登录", "官方额度与官方插件市场", "零配置，开箱即用"],
-        nodes: ["You", "Codex", "OpenAI"]
+        title: "多服务账号与无感热切",
+        desc: "按需启用对应服务商插件，统一管理多个官方 OAuth 账号、实时 5h / 7d 配额与订阅等级，一键免重登切换并由点灯人自动守护重置窗口。",
+        points: [
+          "OAuth PKCE 多账号登录、导入与多选加密导出",
+          "实时 5h / 7d 配额查询与点灯人自动点火联动",
+          "免浏览器重登热切号与单账号独立设备指纹隔离"
+        ],
+        nodes: ["You", "Swivox", "Plugin", "AI Client"]
       },
       hybrid: {
-        title: "官方登录 + API",
-        desc: "保留官方登录状态与插件入口，模型请求始终走配置的兼容 API，不消耗官方额度（没有「先官方、耗尽再切 API」的行为）。",
-        points: ["官方界面 + 自定义 API 通道", "模型请求不消耗官方额度", "聊天与插件体验不变"],
-        nodes: ["You", "Codex", "Swivox", "你的 API"]
+        title: "API 聚合、故障转移与协议路由",
+        desc: "支持官方账号绑定第三方 API、纯 API、多上游故障转移与跨供应商模型聚合，内置本地协议转换代理与每模型独立上下文窗口目录。",
+        points: [
+          "官方绑定 API、纯 API、故障转移与跨供应商模型聚合",
+          "本地协议转换代理与 Provider Doctor 连通性诊断",
+          "按模型粒度声明 128K–2M 上下文窗口与自动压缩阈值"
+        ],
+        nodes: ["AI Client", "Swivox 代理", "故障转移 / 聚合", "多上游服务"]
       },
       api: {
-        title: "纯 API",
-        desc: "使用自定义 Base URL / Key，无需官方账号。Chat Completions 供应商可通过本地代理转换为 Codex 使用的 Responses 协议。",
-        points: ["自定义 Base URL / Key", "无需官方账号", "Chat Completions → Responses 协议转换"],
-        nodes: ["You", "Codex", "Swivox", "任意中转"]
+        title: "独立代理槽位与免 TUN 按进程路由",
+        desc: "为宿主、各客户端实例、OAuth 授权、后台点火乃至单个账号分配物理隔离的代理池节点，支持免全局虚拟网卡（免 TUN）按进程透明代理。",
+        points: [
+          "统一代理节点池与并发延迟测速",
+          "按服务、按用途、按单账号三级物理隔离代理覆盖",
+          "免 TUN 按进程透明代理与远程域名解析防 DNS 污染"
+        ],
+        nodes: ["客户端进程", "免 TUN 路由", "全局代理池", "目标服务端点"]
       },
       agg: {
-        title: "聚合供应商",
-        desc: "分「故障转移」与「模型聚合」两类：故障转移在多供应商间失败切换、按会话/请求/权重轮转；模型聚合按模型把请求固定到指定成员，成员也可以是已登录的官方账号。",
-        points: ["故障转移：失败自动切换 + 轮转/权重", "模型聚合：按模型固定成员", "官方账号也可作为成员", "模型选择器按供应商分组折叠"],
-        nodes: ["You", "Codex", "Swivox", "供应商 A / B / C"]
+        title: "开放第三方插件协议（任意语言）",
+        desc: "基于行分隔 JSON-RPC 2.0（--stdio-rpc）Plugin API v1，使用 Rust、Go、Node.js、Python 等任意语言即可编写插件并自动获得原生 GPUI 界面。",
+        points: [
+          "跨语言 --stdio-rpc（JSON-RPC 2.0）标准进程间协议",
+          "零前端代码复用原生 GPUI 账号、配额、向导卡片与 MCP / Skills 面板",
+          "支持本地目录、.zip 直链或自定义 index.json 仓库源分发与冒烟回滚"
+        ],
+        nodes: ["Swivox 宿主", "stdio-rpc v1", "第三方插件", "自有/社区服务"]
       }
     };
 

@@ -1,6 +1,8 @@
-# 鲸鱼挂件完整功能验收
+# 鲸鱼挂件完整功能验收（Codex 插件）
 
-参考版本：MeteorNOX/DeepSeek-Balance-Whale-Widget `fce34e3abd1fe8b616e287b9864305c7f0be81a0`。目标宿主是 Swivox；DSH 的会话、凭据和账单数据接到 Swivox 对应服务。
+> 所属插件：[Codex 插件（`swivox-plugin-codex`）](plugins/codex.md) · 返回 [Swivox 主文档](../README.md)
+
+参考版本：MeteorNOX/DeepSeek-Balance-Whale-Widget `fce34e3abd1fe8b616e287b9864305c7f0be81a0`。目标宿主是 Swivox 的 Codex 插件工作区；DSH 的会话、凭据和账单数据接到对应服务。
 
 原版界面引擎保留独立原始文件，Codex 适配从生成脚本产出；关闭和重复注入的清理由宿主运行时负责。以下功能已接入。自动化覆盖生命周期、保存后读回、真实媒体资源、事件去重、定价、用量和账本；浏览器验证覆盖菜单、音效试听、波形裁剪、角色/GIF导入、泡泡编辑、吸附和历史翻页搜索。
 

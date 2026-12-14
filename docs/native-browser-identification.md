@@ -1,6 +1,8 @@
 # Native Edge / Chrome Request Identification Compatibility
 
-This experimental Windows option adapts a verified native browser service so a
+> Plugin scope: [Codex Plugin (`swivox-plugin-codex`)](plugins/codex.md) · Back to [Swivox Overview](../README_EN.md)
+
+This experimental browser compatibility option in the Codex plugin adapts a verified native browser service so a
 local user can require request identification without using the service's
 cloud rollout decision for that requirement. Browser execution still uses the
 original Edge or Chrome extension and bundled native runtime. It does not install another

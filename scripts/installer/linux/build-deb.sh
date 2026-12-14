@@ -99,7 +99,7 @@ package_deb() {
     cat > "$stage/share/applications/${PACKAGE_NAME}.desktop" <<'EOF'
 [Desktop Entry]
 Name=Swivox
-Comment=Configure and launch the official Codex desktop app
+Comment=Modular native AI client and quota control center
 Exec=swivox %u
 Icon=swivox
 Type=Application
@@ -127,14 +127,10 @@ Maintainer: aurorax-neo <https://github.com/aurorax-neo/swivox>
 Installed-Size: ${installed_size}
 Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libayatana-appindicator3-1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libxcb1, libfontconfig1, libfreetype6, libssl3t64 (>= 3.0.0), libz3-4, libasound2t64
 
-Recommends: codex
-Description: Swivox configures and launches OpenAI Codex / ChatGPT desktop apps.
- It provides provider switching, protocol conversion, session management and UI enhancements
- via Chromium DevTools Protocol and a local helper service, without modifying the official
- app.asar or writing patches to the installation directory.
- .
- Includes one application, swivox, for provider and model configuration,
- sessions, enhancements and launching the official desktop app from its window.
+Description: Modular native AI client and quota control center built with Rust + GPUI.
+ Swivox provides an independent stdio-rpc Plugin Center, Lamplighter multi-service
+ quota monitoring and 5h auto-ignition, a global proxy node pool, and AI Agent
+ cache cleaning without patching official client installation directories.
 EOF
 
     # ── postinst 脚本 ──

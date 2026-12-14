@@ -21,10 +21,10 @@
     </a>
     <nav class="nav-links">
       <a href="#features" data-nav>Features</a>
-      <a href="#modes" data-nav>Modes</a>
+      <a href="#modes" data-nav>Workflows</a>
       <a href="#steps" data-nav>Get started</a>
       <a href="#community" data-nav>Plugins</a>
-      <a href="#download" data-nav>Download</a>
+      <a href="#download" data-nav>Get Swivox</a>
     </nav>
     <div class="nav-actions">
       <span class="nav-version mono" data-site-version>v0.3.0</span>
@@ -66,10 +66,10 @@
       </a>
     </div>
     <dl class="hero-stats reveal">
-      <div class="stat"><dt class="mono">Multi</dt><dd>Official accounts &amp; quotas</dd></div>
-      <div class="stat"><dt class="mono" data-count="150" data-suffix="+">0</dt><dd>Mainstream models</dd></div>
-      <div class="stat"><dt class="mono" data-count="1" data-format="m">0</dt><dd>Max per-model context</dd></div>
-      <div class="stat"><dt class="mono">0</dt><dd>Files patched in the official app</dd></div>
+      <div class="stat"><dt class="mono">Plugin</dt><dd>On-demand provider plugins</dd></div>
+      <div class="stat"><dt class="mono">5h / 7d</dt><dd>Lamplighter quota &amp; auto-ignition</dd></div>
+      <div class="stat"><dt class="mono">RPC v1</dt><dd>Any-language 3rd-party plugins</dd></div>
+      <div class="stat"><dt class="mono">0</dt><dd>Files patched in official clients</dd></div>
     </dl>
   </div>
 
@@ -88,14 +88,14 @@
   <div class="composer tilt" id="composer">
     <div class="composer-bar">
       <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-      <span class="composer-title mono">Codex composer · swivox</span>
+      <span class="composer-title mono">swivox · live particle engine</span>
     </div>
-    <div class="composer-input" id="composerInput" contenteditable="true" spellcheck="false" data-placeholder="Work with Codex, say something…"></div>
+    <div class="composer-input" id="composerInput" contenteditable="true" spellcheck="false" data-placeholder="Type anything here to try the live particle feedback…"></div>
     <div class="composer-foot">
       <span class="chip">＋ Attach</span>
-      <span class="chip chip-warn">⛨ Full access</span>
+      <span class="chip chip-warn">⛨ Isolated sandbox</span>
       <span class="spacer"></span>
-      <span class="chip chip-model">DeepSeek Flash · Max ▾</span>
+      <span class="chip chip-model">Modular AI Hub ▾</span>
       <span class="chip send">↑</span>
     </div>
   </div>
@@ -103,112 +103,114 @@
 
 <section class="features" id="features">
   <div class="section-head">
-    <p class="eyebrow">FEATURES · THE MATRIX</p>
-    <h2>One manager, <em>top to bottom</em></h2>
-    <p class="section-sub">Every enhancement has its own switch; with the master switch off, provider and launch management keep working.</p>
+    <p class="eyebrow">FEATURES · CAPABILITY MATRIX</p>
+    <h2>One lean host, <em>every service on demand</em></h2>
+    <p class="section-sub">From decoupled provider plugins and 5-hour quota auto-ignition to no-TUN process routing and community plugins — every module runs independently on demand.</p>
   </div>
   <div class="feature-grid">
     <article class="fcard tilt">
       <span class="fcard-no mono">01</span>
-      <h3>Switch providers freely</h3>
-      <p>Official sign-in, official + API, API-only, and aggregates. Failover switches members on errors; model aggregation pins models to members. Responses / Chat Completions conversion, model tests and Provider Doctor included.</p>
+      <h3>Modular Plugin Center</h3>
+      <p>Independent SemVer releases for host and plugins. Install, toggle, update, or roll back official provider plugins with automatic pre-upgrade backup and smoke-ping recovery.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">02</span>
-      <h3>Every model, its own space</h3>
-      <p>Set context windows and compaction thresholds per model. Swivox generates a dedicated <span class="mono">model_catalog_json</span> so Codex reads each model's window. Import model metadata; pick MCP, skills and plugins per provider.</p>
+      <h3>Open Plugin API v1</h3>
+      <p>Newline-delimited JSON-RPC 2.0 over <span class="mono">--stdio-rpc</span> lets you build third-party provider plugins in any language while inheriting native GPUI views and proxy slots.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">03</span>
-      <h3>Simpler session management</h3>
-      <p>Local session scanning, delete with undo, batch management, Markdown export, token history, project moves and thread IDs.</p>
+      <h3>Lamplighter Quota &amp; Auto-Ignition</h3>
+      <p>Aggregates live 5h / 7d quotas and depletion forecasts across enabled plugins, automatically igniting reset 5-hour windows with available low-latency models and webhook alerts.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">04</span>
-      <h3>Extend your workspace</h3>
-      <p>Browse community user scripts for model selectors, usage stats and more. Manage MCP servers, skills and Codex plugins, or hot-reload your own scripts.</p>
+      <h3>Multi-Service Accounts &amp; Hot-Switch</h3>
+      <p>Manage multiple OAuth accounts, subscription tiers, and independent quotas per service with sign-in-free credential hot-switching, per-account fingerprint isolation, and encrypted multi-export.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">05</span>
-      <h3>Smoother writing and reading</h3>
-      <p>Voice input, paste fixes, conversation width, scroll restoration, next-step suggestions, answer outlines — and the typing effects you just tried.</p>
+      <h3>Global Proxy Pool &amp; No-TUN Routing</h3>
+      <p>Concurrent proxy latency testing, isolated proxy slots per host/client/OAuth/ignition, per-account overrides, and no-TUN per-process transparent routing with DNS anti-pollution.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">06</span>
-      <h3>Many Codex, one machine</h3>
-      <p>Launch isolated Codex instances per provider identity: separate config, sessions and data directories, running side by side, each restartable on its own.</p>
+      <h3>API Aggregation &amp; Per-Model Windows</h3>
+      <p>Account-bound APIs, pure API profiles, multi-upstream failover, cross-provider model aggregation, protocol conversion proxy, and per-model context windows up to 1M+ tokens.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">07</span>
-      <h3>Modular Plugin Center</h3>
-      <p>Independent SemVer releases for host and plugins. Install, toggle, update, or roll back Codex, Antigravity, Gemini, or third-party <span class="mono">--stdio-rpc</span> plugins written in any language.</p>
+      <h3>MCP, Skills &amp; Session Governance</h3>
+      <p>Visual management for MCP server configs, bundled official MCP presets, GitHub Skills repositories, local conversation export/repair, and AI Agent cache cleaning.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">08</span>
-      <h3>Lamplighter Quota &amp; Auto-Ignition</h3>
-      <p>Aggregates live 5h / 7d quotas and depletion forecasts across enabled plugins, automatically igniting reset 5-hour windows with available low-latency models.</p>
+      <h3>Isolated Multi-Instance Workspaces</h3>
+      <p>Launch parallel isolated client instances per account or provider identity with separate configs, session databases, and data directories — individually controllable from one hub.</p>
     </article>
     <article class="fcard tilt">
       <span class="fcard-no mono">09</span>
-      <h3>Global Proxy Pool &amp; No-TUN Routing</h3>
-      <p>Concurrent proxy node latency testing, isolated proxy slots per client/OAuth/ignition, per-account overrides, and no-TUN per-process transparent routing.</p>
+      <h3>Optional Enhancements &amp; User Scripts</h3>
+      <p>Streaming status telemetry, local/cloud voice dictation, follow-up suggestions, usage widgets, and hot-reloadable user scripts — each individually toggleable with zero client file patching.</p>
     </article>
   </div>
 </section>
 
 <section class="modes" id="modes">
   <div class="section-head">
-    <p class="eyebrow">PROVIDER MODES</p>
-    <h2>Four ways in, <em>your call</em></h2>
-    <p class="section-sub">Each mode is configured independently and switches in one click — the current profile is saved before the target one is written.</p>
+    <p class="eyebrow">MODULAR WORKFLOWS</p>
+    <h2>One architecture, <em>four workflows</em></h2>
+    <p class="section-sub">Whether managing multi-service subscriptions, aggregating API upstreams, isolating per-process proxies without TUN, or shipping your own plugin — everything works together seamlessly.</p>
   </div>
-  <div class="seg" role="tablist" aria-label="Provider modes">
+  <div class="seg" role="tablist" aria-label="Modular workflows">
     <span class="seg-pill" aria-hidden="true"></span>
-    <button class="seg-btn active" role="tab" aria-selected="true" data-mode="official">Official</button>
-    <button class="seg-btn" role="tab" aria-selected="false" data-mode="hybrid">Official + API</button>
-    <button class="seg-btn" role="tab" aria-selected="false" data-mode="api">API only</button>
-    <button class="seg-btn" role="tab" aria-selected="false" data-mode="agg">Aggregate</button>
+    <button class="seg-btn active" role="tab" aria-selected="true" data-mode="official">Multi-Account</button>
+    <button class="seg-btn" role="tab" aria-selected="false" data-mode="hybrid">API &amp; Relay</button>
+    <button class="seg-btn" role="tab" aria-selected="false" data-mode="api">No-TUN Proxy</button>
+    <button class="seg-btn" role="tab" aria-selected="false" data-mode="agg">3rd-Party Plugins</button>
   </div>
   <div class="mode-panel tilt" id="modePanel">
     <div class="mode-copy">
-      <h3 id="modeTitle">Official sign-in</h3>
-      <p id="modeDesc">Use your ChatGPT / Codex account. Requests go through the official channel with the full official experience and plugin entry.</p>
+      <h3 id="modeTitle">Multi-service accounts &amp; hot-switch</h3>
+      <p id="modeDesc">Enable official provider plugins on demand to manage multiple OAuth accounts, live 5h / 7d quotas, and instant sign-in-free switching backed by Lamplighter auto-ignition.</p>
       <ul class="mode-points" id="modePoints">
-        <li>Sign in with your ChatGPT / Codex account</li>
-        <li>Official quota and plugin marketplace</li>
-        <li>Zero config, works out of the box</li>
+        <li>OAuth PKCE multi-account sign-in, import &amp; encrypted multi-export</li>
+        <li>Live 5h / 7d quota tracking with Lamplighter 5h auto-ignition</li>
+        <li>Seamless hot-switching &amp; per-account device fingerprint isolation</li>
       </ul>
     </div>
     <div class="mode-route mono" id="modeRoute" aria-label="Request flow">
       <span class="route-node route-you">You</span>
       <span class="route-link"></span>
-      <span class="route-node">Codex</span>
+      <span class="route-node">Swivox</span>
       <span class="route-link"></span>
-      <span class="route-node route-hot">OpenAI</span>
+      <span class="route-node">Plugin</span>
+      <span class="route-link"></span>
+      <span class="route-node route-hot">AI Client</span>
     </div>
   </div>
 </section>
 
 <section class="context" id="context">
   <div class="section-head">
-    <p class="eyebrow">PER-MODEL CONTEXT</p>
+    <p class="eyebrow">DECLARATIVE CATALOG</p>
     <h2>One suffix, <em>a million tokens</em></h2>
-    <p class="section-sub">Write a window suffix in the model list and Swivox generates a dedicated <span class="mono">model_catalog_json</span> so Codex uses the right window per model. Models without a suffix keep provider-level settings.</p>
+    <p class="section-sub">Declare window suffixes right in the model list to generate a dedicated <span class="mono">model_catalog_json</span> so the client applies exact context limits and compaction thresholds per model.</p>
   </div>
   <div class="context-cols">
     <div class="term tilt" id="term">
       <div class="term-bar">
         <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-        <span class="mono term-title">model_list · config</span>
+        <span class="mono term-title">model_list · catalog</span>
       </div>
-      <pre class="term-body mono"><code><span class="t-cm"># Write window suffixes right in the model list</span>
+      <pre class="term-body mono"><code><span class="t-cm"># Declare window suffixes right in the model list</span>
 deepseek-v4-pro<span class="t-hl">[1M]</span>
 claude-opus-5.5<span class="t-hl">[200K]</span>
-your-model<span class="t-hl">[128000]</span>
+custom-model<span class="t-hl">[128000]</span>
 
-<span class="t-cm"># Swivox generates model_catalog_json</span>
-<span class="t-cm"># codex reads each model's own window ↓</span></code></pre>
-      <div class="term-out mono" id="termOut"><span class="t-ok">✓ catalog injected</span> <span class="t-dim">config.toml · model_catalog_json</span></div>
+<span class="t-cm"># Dedicated model_catalog_json generated</span>
+<span class="t-cm"># client applies each model's exact window ↓</span></code></pre>
+      <div class="term-out mono" id="termOut"><span class="t-ok">✓ catalog ready</span> <span class="t-dim">model_catalog_json · per-model limits</span></div>
     </div>
     <div class="bars">
       <div class="bar-row" data-pct="20">
@@ -277,20 +279,20 @@ your-model<span class="t-hl">[128000]</span>
   </div>
   <div class="faq-list">
     <details class="faq-item">
-      <summary>Why is there no Swivox menu after launch?<span class="faq-x" aria-hidden="true"></span></summary>
-      <div class="faq-a"><p>Make sure you launched the official app from the <b>Swivox</b> manager with the "Launch" button. Check the app path, launch status and diagnostic logs in the manager's Maintenance and About pages.</p></div>
+      <summary>How do I install, update, roll back, or uninstall provider plugins?<span class="faq-x" aria-hidden="true"></span></summary>
+      <div class="faq-a"><p>Open <b>Plugin Center</b> at the top-left of Swivox to install, toggle, or update any provider plugin on demand. Every update automatically backs up the previous build and runs a <span class="mono">--stdio-rpc</span> smoke-ping check with automatic rollback on failure; uninstalling preserves your local account data by default.</p></div>
     </details>
     <details class="faq-item">
-      <summary>Why do requests fail after switching providers?<span class="faq-x" aria-hidden="true"></span></summary>
-      <div class="faq-a"><p>Run a model test or Provider Doctor in the provider details first: verify protocol, Base URL, key and model. API-only and official+API modes store credentials differently — don't hand-copy <span class="mono">auth.json</span> between them.</p></div>
+      <summary>How can I write or install a third-party plugin in my preferred language?<span class="faq-x" aria-hidden="true"></span></summary>
+      <div class="faq-a"><p>Any executable or script that speaks newline-delimited JSON-RPC 2.0 over <span class="mono">stdin / stdout</span> and provides a <span class="mono">plugin.json</span> manifest works out of the box, inheriting native GPUI views and Lamplighter monitoring. Import from a local directory, <span class="mono">.zip</span> archive, HTTPS URL, or custom <span class="mono">index.json</span> feed.</p></div>
     </details>
     <details class="faq-item">
-      <summary>Can enhancements be disabled? Will they survive official app updates?<span class="faq-x" aria-hidden="true"></span></summary>
-      <div class="faq-a"><p>Yes — individually or via the master switch. Swivox depends on the official app's page structure, CDP and local data formats, so some features may need follow-up adaptations after official updates. Back up before changing provider settings or session data.</p></div>
+      <summary>Does Swivox modify official client binaries or require a system-wide TUN adapter?<span class="faq-x" aria-hidden="true"></span></summary>
+      <div class="faq-a"><p>No. Swivox never patches files inside official client installation directories, and its proxy routing operates per-process or per-instance without a global TUN virtual adapter, <span class="mono">hosts</span> edits, or conflicts with existing proxy tools.</p></div>
     </details>
     <details class="faq-item">
-      <summary>Where are config, sessions and logs stored?<span class="faq-x" aria-hidden="true"></span></summary>
-      <div class="faq-a"><p><span class="mono">CODEX_HOME</span> wins when set; otherwise <span class="mono">~/.codex</span>. API keys never leave your machine — redact secrets before submitting feedback.</p></div>
+      <summary>Where are settings, plugin sandboxes, and diagnostic logs stored?<span class="faq-x" aria-hidden="true"></span></summary>
+      <div class="faq-a"><p>All Swivox state, proxy nodes, installed plugins (<span class="mono">plugins/installed</span>), isolated plugin data (<span class="mono">plugins/data</span>), Lamplighter history, and logs live locally under <span class="mono">~/.swivox/</span> (overridable via <span class="mono">SWIVOX_STATE_DIR</span>). Redact secrets before sharing diagnostics.</p></div>
     </details>
   </div>
 </section>

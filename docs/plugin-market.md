@@ -1,6 +1,8 @@
-# CodeX 插件市场
+# Codex 插件内建插件市场
 
-管理工具的「CodeX 插件市场」可以检索、筛选并按需下载安装插件。Codex 侧复用原生插件页面，注入层拦截插件请求并接入相同后端。
+> 所属插件：[Codex 插件（`swivox-plugin-codex`）](plugins/codex.md) · 返回 [Swivox 主文档](../README.md)
+
+Codex 插件工作区内的「插件市场」可以检索、筛选并按需下载安装 Codex 客户端扩展插件。Codex 侧复用原生插件页面，注入层拦截插件请求并接入相同后端。
 
 ## 下载行为
 
@@ -25,7 +27,7 @@
 
 - `crates/swivox-core/src/plugin_market.rs`：索引、分包下载、安装和原生协议适配。
 - `assets/inject/renderer-inject/62-plugin-market-adapter.js`：原生页面请求拦截与响应合并。
-- `apps/swivox-manager/src/PluginMarketScreen.tsx`：管理页面。
+- `apps/swivox-gpui/src/views/plugin_market.rs`：原生 GPUI 管理页面。
 - `scripts/build-plugin-market-index.mjs`：从缓存仓库的已提交文件生成轻量索引。
 
 索引生成示例：

@@ -1,7 +1,7 @@
 /* ============================================================
    Swivox 官网 · Three.js 极光流体叠层
    单 pass 片元着色器：domain-warped fbm，青→靛→紫→琥珀色带
-   用法：CodexNebula.attach(canvas, { intensity })
+   用法：SwivoxNebula.attach(canvas, { intensity })
    ============================================================ */
 
 (function () {
@@ -207,5 +207,5 @@
     };
   }
 
-  window.CodexNebula = { attach: attach };
+  window.SwivoxNebula = { attach: attach };
 })();

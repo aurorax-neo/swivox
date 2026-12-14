@@ -14,9 +14,10 @@ Swivox is a derivative work originally forked from **CodexPlusPlus**:
 - **Derivative Modifications**: Copyright (C) 2026 aurorax-neo (<https://github.com/aurorax-neo/swivox>)
 
 Summary of major architectural and product modifications in Swivox:
-- Rebranded application package, bundle identifiers (`com.swivox.app`), extension namespace (`window.swivox`), isolated state directory (`~/.swivox`, including `user_scripts` and `lamplighter`), and isolated loopback ports (`58318–58321`) to **Swivox** with zero configuration overlap against upstream `Codex++`.
-- Migrated the entire desktop management frontend from Tauri/React to a pure Rust + **GPUI** native GPU-accelerated desktop application (`apps/swivox-gpui` + `crates/swivox-backend`).
-- Added multi-account official OAuth PKCE login, automatic token refresh, real-time quota inspection, macOS Keychain synchronization, per-account third-party API provider binding, official account multi-instance launch, main-instance stop control, and unified global network proxy settings.
+- Rebranded application package, bundle identifiers (`com.swivox.app`), extension namespace (`window.swivox`), isolated state directory (`~/.swivox`, including `plugins`, `user_scripts`, and `lamplighter`), and isolated loopback ports (`58318–58321`) to **Swivox** with zero configuration overlap against upstream `Codex++`.
+- Migrated the entire management application from Tauri/React to a pure Rust + **GPUI** native GPU-accelerated application (`apps/swivox-gpui` + `crates/swivox-backend`).
+- Decoupled provider integrations into an independent `--stdio-rpc` (JSON-RPC 2.0) **Plugin Center** (`swivox-plugin-api` v1) supporting independent releases, smoke-test auto-rollback, official standalone plugins (**Codex**, **Antigravity**, **Gemini**), and language-agnostic third-party plugins.
+- Added **Lamplighter** multi-service quota monitoring & dynamic-model 5-hour window auto-ignition, multi-account official OAuth PKCE management, system credential store synchronization, per-account API provider binding, isolated multi-instance launch, and a unified global network proxy pool with no-TUN per-process routing.
 
 In accordance with AGPL-3.0 Section 5 and Section 13, the complete corresponding source code of Swivox is publicly available at <https://github.com/aurorax-neo/swivox>.
 
@@ -53,10 +54,10 @@ The optional usage widget and desktop pet engine in `assets/inject/upstream/whal
 
 ## 5. Antigravity Multi-Account & Enhancement References — Antigravity-Manager & EasyAntigravity
 
-Swivox's native first-class **Antigravity** support (`crates/swivox-core/src/antigravity/`) references the multi-account OAuth/Protobuf credential workflows, reversible CDP UI localization dictionaries, and local context-ring inspection designs of:
+Swivox's **Antigravity** provider plugin (`crates/swivox-plugin-antigravity` & `crates/swivox-core/src/antigravity/`) references the multi-account OAuth/Protobuf credential workflows, quota inspection, and device fingerprint isolation designs of:
 
 - **Antigravity-Manager**: <https://github.com/lbjlaq/Antigravity-Manager> — Copyright (c) lbjlaq and contributors (referenced for Google/Antigravity OAuth, Cloud Code Private 3-endpoint quota inspection, `state.vscdb` UnifiedState Topic/Row Protobuf credential sync, and per-account device fingerprint isolation).
-- **EasyAntigravity / AG Pulse**: <https://github.com/DSDS-CMHL/EasyAntigravity> — MIT License, Copyright (c) DSDS-CMHL and contributors (reversible 3,376-entry CDP UI localization dictionaries bundled under `assets/antigravity/dicts/`, proxy-free launch flags, Desktop `language_server` hot-switch, and read-only `LanguageServerService` context usage ring).
+- **EasyAntigravity / AG Pulse**: <https://github.com/DSDS-CMHL/EasyAntigravity> — MIT License, Copyright (c) DSDS-CMHL and contributors (referenced for no-TUN proxy launch flags and `language_server` hot-switch workflows).
 
 ---
 

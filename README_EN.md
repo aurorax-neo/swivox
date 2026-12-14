@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/readme-preview/hero.svg" alt="Swivox — Modular Native Rust + GPUI AI Client & Quota Hub" width="100%">
+  <img src="docs/images/readme-preview/hero-en.svg" alt="Swivox — Modular Native Rust + GPUI AI Client & Quota Hub" width="100%">
 </p>
 
 <p align="center">

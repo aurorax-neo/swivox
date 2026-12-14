@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Swivox — 原生 GPUI 驱动的 Codex 多账号与供应商控制中心">
-  <title>Swivox — 让 Codex 更顺手</title>
-  <desc>深色曜石蓝背景与青紫双色棱镜切换徽标，展示 Swivox 原生 Rust + GPUI 工作台、多官方账号、供应商路由与客户端增强。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Swivox — 原生 Rust + GPUI 模块化 AI 客户端管理与额度监控中心">
+  <title>Swivox — 让 AI 工作流更自由、更顺手</title>
+  <desc>深色曜石蓝背景与青紫双色棱镜切换徽标，展示 Swivox 原生 Rust + GPUI 模块化插件中心、多服务账号与额度监控、全局代理池及开放第三方插件协议。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
       <stop stop-color="#0B0F1E"/>
@@ -26,12 +26,12 @@
 
   <!-- Left Brand Column -->
   <rect x="56" y="46" width="4" height="20" rx="2" fill="url(#cyanRibbon)"/>
-  <text x="73" y="61" fill="#9FB0D8" font-family="system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600" letter-spacing="2.8">NATIVE RUST + GPUI CODEX HUB</text>
+  <text x="73" y="61" fill="#9FB0D8" font-family="system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600" letter-spacing="2.8">MODULAR NATIVE AI CLIENT &amp; PLUGIN HUB</text>
 
   <text x="54" y="146" fill="#F6F8FF" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">Swi<tspan fill="#6FD6FF">vox</tspan></text>
 
-  <text x="56" y="206" fill="#E8EEFC" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="600">让 Codex 桌面工作流更自由、更顺手。</text>
-  <text x="56" y="258" fill="#9AA7C7" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5">多官方账号与配额 · 25+ 供应商协议路由 · 每模型窗口目录 · 独立多开与增强</text>
+  <text x="56" y="206" fill="#E8EEFC" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="600">让 AI 工作流更自由、更顺手。</text>
+  <text x="56" y="258" fill="#9AA7C7" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5">轻量原生宿主 · 独立服务商插件中心 · 点灯人额度监控与自动点火 · 开放第三方插件</text>
 
   <!-- Right GPUI Window Preview -->
   <rect x="742" y="54" width="396" height="212" rx="16" fill="#0E1324" stroke="#313B5E" stroke-width="1.2"/>
@@ -39,7 +39,7 @@
   <circle cx="766" cy="73" r="4.2" fill="#FF6B81"/>
   <circle cx="782" cy="73" r="4.2" fill="#F5B95F"/>
   <circle cx="798" cy="73" r="4.2" fill="#4FD19B"/>
-  <text x="820" y="77" fill="#8B98BA" font-family="system-ui, sans-serif" font-size="11.5" font-weight="500">Swivox — Native GPUI Control Center</text>
+  <text x="820" y="77" fill="#8B98BA" font-family="system-ui, sans-serif" font-size="11.5" font-weight="500">Swivox — Modular Plugin &amp; Quota Hub</text>
 
   <!-- Sidebar mock -->
   <rect x="758" y="108" width="76" height="142" rx="9" fill="#151C33"/>

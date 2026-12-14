@@ -3,14 +3,16 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use swivox_plugin_gemini::format_effective_gemini_target_proxy;
 use swivox_plugin_gemini::proxy_bridge::{
+    BUNDLED_PROXY_BRIDGE_META_FILE, BUNDLED_PROXY_BRIDGE_REL_DIR, BUNDLED_WINDOWS_REQUIRED_FILES,
     ProxyBridgeStartOutcome, ProxyBridgeStatus, build_macos_gemini_process_pattern,
     build_macos_pbprofile_json, build_macos_proxy_bridge_cli_args,
-    build_win_linux_pbprofile_json, download_and_verify_proxy_bridge_asset,
-    ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status, parse_proxy_endpoint,
-    proxy_bridge_profile_path, select_latest_platform_release_asset,
-    set_proxy_bridge_binary_for_tests, set_proxy_bridge_gui_running_for_tests,
-    set_proxy_bridge_releases_api_url_for_tests, set_proxy_bridge_runtime_dir_for_tests,
-    stop_managed_proxy_bridge,
+    build_win_linux_pbprofile_json, discover_bundled_proxy_bridge_for_os,
+    download_and_verify_proxy_bridge_asset, ensure_proxy_bridge_for_gemini,
+    inspect_proxy_bridge_status, parse_proxy_endpoint, proxy_bridge_profile_path,
+    proxy_bridge_spawn_working_dir, resolve_bundled_proxy_bridge_dir_from,
+    select_latest_platform_release_asset, set_proxy_bridge_binary_for_tests,
+    set_proxy_bridge_gui_running_for_tests, set_proxy_bridge_releases_api_url_for_tests,
+    set_proxy_bridge_runtime_dir_for_tests, stop_managed_proxy_bridge,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -542,4 +544,99 @@ done
     set_proxy_bridge_gui_running_for_tests(prev_gui);
     set_proxy_bridge_runtime_dir_for_tests(prev_dir);
     set_proxy_bridge_binary_for_tests(prev_bin);
+}
+
+#[test]
+fn discovers_bundled_proxy_bridge_for_windows_and_linux_and_skips_macos() {
+    let tmp = TempDir::new().unwrap();
+    let plugin_dir = tmp.path().join("installed/gemini");
+    let bundled_dir = plugin_dir.join(BUNDLED_PROXY_BRIDGE_REL_DIR);
+    let fake_exe = plugin_dir.join("bin/swivox-plugin-gemini");
+    std::fs::create_dir_all(&bundled_dir).unwrap();
+    std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+    std::fs::write(&fake_exe, b"bin").unwrap();
+
+    // 既支持由 plugin_dir 解析，也支持从 <plugin_dir>/bin/<exe> 反推
+    assert_eq!(
+        resolve_bundled_proxy_bridge_dir_from(Some(&plugin_dir), None),
+        Some(bundled_dir.clone())
+    );
+    assert_eq!(
+        resolve_bundled_proxy_bridge_dir_from(None, Some(&fake_exe)),
+        Some(bundled_dir.clone())
+    );
+
+    // 写入元数据与不完整的 Windows 文件集合（缺少 WinDivert64.sys）-> 必须拒绝
+    std::fs::write(
+        bundled_dir.join(BUNDLED_PROXY_BRIDGE_META_FILE),
+        r#"{"schemaVersion":1,"version":"4.4.0","tagName":"v4.4.0_Windows","license":"MIT"}"#,
+    )
+    .unwrap();
+    std::fs::write(bundled_dir.join("ProxyBridge_CLI.exe"), b"MZ-cli").unwrap();
+    std::fs::write(bundled_dir.join("ProxyBridgeCore.dll"), b"MZ-core").unwrap();
+    std::fs::write(bundled_dir.join("WinDivert.dll"), b"MZ-wd").unwrap();
+    assert!(
+        discover_bundled_proxy_bridge_for_os(&bundled_dir, "windows").is_none(),
+        "incomplete Windows runtime missing WinDivert64.sys must not be accepted"
+    );
+
+    // 补齐 WinDivert64.sys -> Windows 探测通过并返回版本号
+    for name in BUNDLED_WINDOWS_REQUIRED_FILES {
+        if !bundled_dir.join(name).is_file() {
+            std::fs::write(bundled_dir.join(name), b"MZ-sys").unwrap();
+        }
+    }
+    let win_found =
+        discover_bundled_proxy_bridge_for_os(&bundled_dir, "windows").expect("windows bundled");
+    assert_eq!(win_found.binary_path, bundled_dir.join("ProxyBridge_CLI.exe"));
+    assert_eq!(win_found.runtime_dir, bundled_dir);
+    assert_eq!(win_found.version.as_deref(), Some("4.4.0"));
+
+    // Linux 写入 ProxyBridge 二进制 -> 探测通过
+    std::fs::write(bundled_dir.join("ProxyBridge"), b"\x7fELF-linux").unwrap();
+    let lin_found =
+        discover_bundled_proxy_bridge_for_os(&bundled_dir, "linux").expect("linux bundled");
+    assert_eq!(lin_found.binary_path, bundled_dir.join("ProxyBridge"));
+    assert_eq!(lin_found.version.as_deref(), Some("4.4.0"));
+
+    // 方案 B 硬约束：macOS 绝不使用内置二进制，始终返回 None（借用上游已公证 ProxyBridge.app）
+    assert!(discover_bundled_proxy_bridge_for_os(&bundled_dir, "macos").is_none());
+    assert!(discover_bundled_proxy_bridge_for_os(&bundled_dir, "darwin").is_none());
+
+    // 启动工作目录：Win/Linux 绑定二进制所在父目录加载同目录 DLL/驱动；macOS 不切换
+    assert_eq!(
+        proxy_bridge_spawn_working_dir(&win_found.binary_path, false),
+        Some(bundled_dir.clone())
+    );
+    assert_eq!(
+        proxy_bridge_spawn_working_dir(&win_found.binary_path, true),
+        None
+    );
+}
+
+#[test]
+fn formats_bundled_proxy_bridge_effective_proxy_labels() {
+    let bundled_ready = ProxyBridgeStatus {
+        installed: true,
+        bundled: true,
+        version: Some("4.4.0".to_string()),
+        ..Default::default()
+    };
+    let ready_auto =
+        format_effective_gemini_target_proxy("http://127.0.0.1:7890", &bundled_ready, true);
+    assert!(ready_auto.contains("内置 ProxyBridge 就绪"));
+    let ready_off =
+        format_effective_gemini_target_proxy("http://127.0.0.1:7890", &bundled_ready, false);
+    assert!(ready_off.contains("内置 ProxyBridge 自动联动已关"));
+
+    let bundled_running = ProxyBridgeStatus {
+        installed: true,
+        bundled: true,
+        managed_running: true,
+        active_proxy_display: Some("socks5://127.0.0.1:7891".to_string()),
+        ..Default::default()
+    };
+    let running_label =
+        format_effective_gemini_target_proxy("socks5://127.0.0.1:7891", &bundled_running, true);
+    assert!(running_label.contains("内置 ProxyBridge 免 TUN 接管中"));
 }

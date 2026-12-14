@@ -6,10 +6,10 @@
 //! - 本模块对接 MIT 开源、官方已签名公证的 `InterceptSuite/ProxyBridge` 透明代理引擎，在不开启全局 TUN
 //!   虚拟网卡的前提下，仅按进程/Bundle ID 将 Gemini 客户端（含 OAuth 换取/续期与 gRPC 流量）精准路由到
 //!   Swivox 当前账号对应的代理池节点：
-//!   - **macOS**：通过已公证 `ProxyBridge.app` 的 `NETransparentProxyProvider`（`/usr/local/bin/proxybridge --profile -`），
-//!     按 `com.google.GeminiMacOS; <Gemini.app>/*` 精准拦截，同时默认启用 `dnsEnabled + sendDomain` 防止 DNS 污染；
-//!   - **Windows**：通过 `ProxyBridge_CLI.exe --profile <file.pbprofile>`（WinDivert）；
-//!   - **Linux**：通过 `ProxyBridge --profile <file.pbprofile>`（eBPF）。
+//!   - **macOS**：借用上游已公证 `ProxyBridge.app` 的 `NETransparentProxyProvider`（`/usr/local/bin/proxybridge --profile -`），
+//!     按 `com.google.GeminiMacOS; <Gemini.app>/*` 精准拦截，同时默认启用 `dnsEnabled + sendDomain` 防止 DNS 污染（不修改 `/etc/hosts`、不装 root 后台守护、不与 Clash/Surge 冲突）；
+//!   - **Windows**：优先使用随 Gemini 插件包内置分发的 `runtime/proxybridge/ProxyBridge_CLI.exe`（附带 `ProxyBridgeCore.dll` + 微软 WHQL 签名 `WinDivert.dll`/`WinDivert64.sys`），免外部安装器即装即用；
+//!   - **Linux**：优先使用随 Gemini 插件包内置分发的 `runtime/proxybridge/ProxyBridge`（自包含 eBPF 二进制），免外部安装器即装即用。
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::accounts::effective_gemini_accounts_path;
+use crate::accounts::{
+    current_runtime_plugin_dir, effective_gemini_accounts_path,
+    is_gemini_plugin_dir_overridden_for_tests,
+};
 use crate::process::GEMINI_MACOS_BUNDLE_ID;
 
 pub const PROXY_BRIDGE_RELEASES_URL: &str = "https://github.com/InterceptSuite/ProxyBridge/releases";
@@ -32,12 +35,24 @@ pub const PROXY_BRIDGE_RELEASES_API_URL: &str =
     "https://api.github.com/repos/InterceptSuite/ProxyBridge/releases?per_page=15";
 pub const PROXY_BRIDGE_MACOS_BUNDLE_ID: &str = "com.interceptsuite.ProxyBridge";
 pub const PROXY_BRIDGE_MACOS_APP_PATH: &str = "/Applications/ProxyBridge.app";
+/// Windows / Linux 插件包内嵌 ProxyBridge 运行时相对目录（位于 `<plugin_dir>/runtime/proxybridge`）。
+pub const BUNDLED_PROXY_BRIDGE_REL_DIR: &str = "runtime/proxybridge";
+/// 内置 ProxyBridge 运行时版本与校验元数据文件。
+pub const BUNDLED_PROXY_BRIDGE_META_FILE: &str = "proxybridge-runtime.json";
+/// Windows 内置 ProxyBridge 运行时必需的同目录文件集合。
+pub const BUNDLED_WINDOWS_REQUIRED_FILES: &[&str] = &[
+    "ProxyBridge_CLI.exe",
+    "ProxyBridgeCore.dll",
+    "WinDivert.dll",
+    "WinDivert64.sys",
+];
 const MAX_PROXY_BRIDGE_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SWIVOX_PROFILE_NAME: &str = "swivox-gemini";
 const SWIVOX_MACOS_PROXY_ID: &str = "swivox-gemini-proxy";
 
 thread_local! {
     static TEST_BINARY_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_BUNDLED_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
     static TEST_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_GUI_RUNNING_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
     static TEST_RELEASES_API_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -46,6 +61,11 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_proxy_bridge_binary_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_BINARY_PATH.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_proxy_bridge_bundled_for_tests(val: Option<bool>) -> Option<bool> {
+    TEST_BUNDLED_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), val))
 }
 
 #[doc(hidden)]
@@ -99,15 +119,15 @@ fn reap_managed_child_if_exited(expected_pid: Option<u32>) -> Option<bool> {
 pub fn current_platform_engine_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "macOS NETransparentProxyProvider（免 TUN 系统扩展）"
+        "macOS NETransparentProxyProvider（上游公证 ProxyBridge.app · 免 TUN 零冲突）"
     }
     #[cfg(target_os = "windows")]
     {
-        "Windows WinDivert（按进程内核包分流）"
+        "Windows WinDivert（插件内置免外挂按进程内核分流）"
     }
     #[cfg(target_os = "linux")]
     {
-        "Linux eBPF（按进程 Socket 透明代理）"
+        "Linux eBPF（插件内置免外挂按进程 Socket 透明代理）"
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -119,15 +139,15 @@ pub fn current_platform_engine_label() -> &'static str {
 pub fn current_platform_download_hint_zh() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "下载最新 macOS Universal .pkg（含 Apple 公证扩展），安装后首次启动在「系统设置 → 隐私与安全性」点击一次允许即可免 TUN 代理 Gemini.app"
+        "下载最新 macOS Universal .pkg（含上游 Apple 公证网络扩展，不改 /etc/hosts、不与 Clash/Surge 冲突），安装后在「系统设置 → 登录项与扩展 → 网络扩展」开启一次 ProxyBridge 即可免 TUN 代理 Gemini.app"
     }
     #[cfg(target_os = "windows")]
     {
-        "下载最新 Windows 安装包（ProxyBridge-Setup-*.exe），安装后即可由 Swivox 调用 ProxyBridge_CLI.exe 按进程代理"
+        "官方 Windows Gemini 插件包已内置 ProxyBridge（含 WinDivert 驱动），免外部安装器；若使用自编译开发版未内置，可一键下载官方安装包"
     }
     #[cfg(target_os = "linux")]
     {
-        "下载最新 Linux tar.gz 并安装 ProxyBridge 至 /usr/local/bin/（需 Linux >= 5.11 与 CAP_BPF/CAP_NET_ADMIN）"
+        "官方 Linux Gemini 插件包已内置自包含 ProxyBridge（eBPF），免外部安装器（需 Linux >= 5.11 与 CAP_BPF/CAP_NET_ADMIN）；若未内置可一键下载"
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -447,6 +467,9 @@ pub struct ManagedProxyBridgeRuntime {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyBridgeStatus {
     pub installed: bool,
+    /// 是否正使用随 Gemini 插件包内置分发的 ProxyBridge 运行时（Windows / Linux 免外挂模式；macOS 始终为 `false`）。
+    #[serde(default)]
+    pub bundled: bool,
     pub cli_path: Option<String>,
     pub app_bundle_path: Option<String>,
     pub version: Option<String>,
@@ -460,6 +483,36 @@ pub struct ProxyBridgeStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub cached_installer_path: Option<String>,
+}
+
+/// 插件内置 ProxyBridge 运行时元数据（由 `scripts/fetch-proxybridge-runtime.mjs` 在打包期生成）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundledProxyBridgeMetadata {
+    pub version: String,
+    #[serde(default)]
+    pub tag_name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+}
+
+/// 解析到的插件内置 ProxyBridge 运行时信息（仅 Windows / Linux 使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledProxyBridgeBinary {
+    pub binary_path: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub version: Option<String>,
+}
+
+/// 完整的 ProxyBridge 探测结果（含是否来自插件内置运行时）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyBridgeDiscovery {
+    pub cli_path: Option<PathBuf>,
+    pub app_bundle_path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub bundled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,12 +560,122 @@ fn extract_plist_short_version(plist_path: &Path) -> Option<String> {
     (!val.is_empty()).then(|| val.to_string())
 }
 
-/// 探测本机安装的 ProxyBridge CLI / App 路径与版本。
-pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+fn read_bundled_proxy_bridge_version(bundled_dir: &Path) -> Option<String> {
+    let meta_path = bundled_dir.join(BUNDLED_PROXY_BRIDGE_META_FILE);
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let meta: BundledProxyBridgeMetadata = serde_json::from_str(&raw).ok()?;
+    let trimmed = meta.version.trim().trim_start_matches(['v', 'V']);
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 从插件安装目录或当前插件可执行文件路径推导 `runtime/proxybridge` 目录。
+pub fn resolve_bundled_proxy_bridge_dir_from(
+    plugin_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = plugin_dir {
+        let cand = dir.join(BUNDLED_PROXY_BRIDGE_REL_DIR);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    if let Some(exe) = current_exe
+        && let Some(plugin_root) = exe.parent().and_then(Path::parent)
+    {
+        let cand = plugin_root.join(BUNDLED_PROXY_BRIDGE_REL_DIR);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// 获取当前插件安装目录下的内置 ProxyBridge 运行时目录（如存在）。
+pub fn bundled_proxy_bridge_dir() -> Option<PathBuf> {
+    let plugin_dir = current_runtime_plugin_dir();
+    if is_gemini_plugin_dir_overridden_for_tests() {
+        return resolve_bundled_proxy_bridge_dir_from(plugin_dir.as_deref(), None);
+    }
+    let exe = std::env::current_exe().ok();
+    resolve_bundled_proxy_bridge_dir_from(plugin_dir.as_deref(), exe.as_deref())
+}
+
+/// 在指定 `runtime/proxybridge` 目录中校验并解析内置 ProxyBridge 可执行文件。
+///
+/// 按方案 B 跨平台策略：
+/// - **Windows**：要求 `ProxyBridge_CLI.exe`、`ProxyBridgeCore.dll`、`WinDivert.dll`、`WinDivert64.sys` 同目录齐备；
+/// - **Linux**：要求自包含 `ProxyBridge`（或 `proxybridge`）二进制存在；
+/// - **macOS**：显式返回 `None`（macOS 使用上游公证 `/Applications/ProxyBridge.app`，绝不加载未公证内置副本）。
+pub fn discover_bundled_proxy_bridge_for_os(
+    bundled_dir: &Path,
+    target_os: &str,
+) -> Option<BundledProxyBridgeBinary> {
+    if !bundled_dir.is_dir() {
+        return None;
+    }
+    let os_norm = target_os.trim().to_ascii_lowercase();
+    match os_norm.as_str() {
+        "macos" | "darwin" => None,
+        "windows" => {
+            let all_present = BUNDLED_WINDOWS_REQUIRED_FILES
+                .iter()
+                .all(|name| bundled_dir.join(name).is_file());
+            if !all_present {
+                return None;
+            }
+            Some(BundledProxyBridgeBinary {
+                binary_path: bundled_dir.join("ProxyBridge_CLI.exe"),
+                runtime_dir: bundled_dir.to_path_buf(),
+                version: read_bundled_proxy_bridge_version(bundled_dir),
+            })
+        }
+        "linux" => {
+            let bin = ["ProxyBridge", "proxybridge"]
+                .iter()
+                .map(|name| bundled_dir.join(name))
+                .find(|p| p.is_file())?;
+            Some(BundledProxyBridgeBinary {
+                binary_path: bin,
+                runtime_dir: bundled_dir.to_path_buf(),
+                version: read_bundled_proxy_bridge_version(bundled_dir),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 探测当前操作系统对应的插件内置 ProxyBridge 运行时（仅 Windows / Linux 会返回 `Some`）。
+pub fn discover_bundled_proxy_bridge() -> Option<BundledProxyBridgeBinary> {
+    let dir = bundled_proxy_bridge_dir()?;
+    discover_bundled_proxy_bridge_for_os(&dir, std::env::consts::OS)
+}
+
+/// 计算拉起 ProxyBridge CLI 时应当绑定的工作目录：
+/// - Windows / Linux：设为二进制所在父目录，确保 `ProxyBridge_CLI.exe` 稳定加载同目录的 `ProxyBridgeCore.dll` 与 `WinDivert.dll`/`WinDivert64.sys`；
+/// - macOS：无需切换工作目录。
+pub fn proxy_bridge_spawn_working_dir(cli_bin: &Path, is_macos: bool) -> Option<PathBuf> {
+    if is_macos {
+        return None;
+    }
+    cli_bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// 探测本机安装的 ProxyBridge CLI / App 路径、版本与是否来自插件内置运行时。
+pub fn discover_proxy_bridge_detailed() -> ProxyBridgeDiscovery {
     if let Some(p) = TEST_BINARY_PATH.with(|slot| slot.borrow().clone()) {
         let found = p.is_file().then_some(p);
         let ver = found.as_ref().map(|_| "test-stub".to_string());
-        return (found, None, ver);
+        let bundled = found.is_some()
+            && TEST_BUNDLED_OVERRIDE.with(|slot| slot.borrow().unwrap_or(false));
+        return ProxyBridgeDiscovery {
+            cli_path: found,
+            app_bundle_path: None,
+            version: ver,
+            bundled,
+        };
     }
 
     #[cfg(target_os = "macos")]
@@ -529,17 +692,42 @@ pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Opti
         ];
         for cand in candidates {
             if cand.is_file() {
-                return (Some(cand), app_found, version);
+                return ProxyBridgeDiscovery {
+                    cli_path: Some(cand),
+                    app_bundle_path: app_found,
+                    version,
+                    bundled: false,
+                };
             }
         }
         if let Some(in_path) = find_in_path(&["proxybridge"]) {
-            return (Some(in_path), app_found, version);
+            return ProxyBridgeDiscovery {
+                cli_path: Some(in_path),
+                app_bundle_path: app_found,
+                version,
+                bundled: false,
+            };
         }
-        (None, app_found, version)
+        ProxyBridgeDiscovery {
+            cli_path: None,
+            app_bundle_path: app_found,
+            version,
+            bundled: false,
+        }
     }
 
     #[cfg(target_os = "windows")]
     {
+        // 1. 优先使用随 Gemini 插件包内置分发的 ProxyBridge（免外部安装器）
+        if let Some(bundled) = discover_bundled_proxy_bridge() {
+            return ProxyBridgeDiscovery {
+                cli_path: Some(bundled.binary_path),
+                app_bundle_path: None,
+                version: bundled.version,
+                bundled: true,
+            };
+        }
+        // 2. 回退到本机用户手动/历史安装目录
         let mut candidates = vec![effective_runtime_dir().join("tools").join("ProxyBridge_CLI.exe")];
         if let Ok(pf) = std::env::var("ProgramFiles") {
             candidates.push(PathBuf::from(&pf).join("ProxyBridge").join("ProxyBridge_CLI.exe"));
@@ -557,17 +745,37 @@ pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Opti
         }
         for cand in candidates {
             if cand.is_file() {
-                return (Some(cand), None, None);
+                return ProxyBridgeDiscovery {
+                    cli_path: Some(cand),
+                    app_bundle_path: None,
+                    version: None,
+                    bundled: false,
+                };
             }
         }
         if let Some(in_path) = find_in_path(&["ProxyBridge_CLI.exe", "proxybridge.exe"]) {
-            return (Some(in_path), None, None);
+            return ProxyBridgeDiscovery {
+                cli_path: Some(in_path),
+                app_bundle_path: None,
+                version: None,
+                bundled: false,
+            };
         }
-        (None, None, None)
+        ProxyBridgeDiscovery::default()
     }
 
     #[cfg(target_os = "linux")]
     {
+        // 1. 优先使用随 Gemini 插件包内置分发的 ProxyBridge（免外部安装器）
+        if let Some(bundled) = discover_bundled_proxy_bridge() {
+            return ProxyBridgeDiscovery {
+                cli_path: Some(bundled.binary_path),
+                app_bundle_path: None,
+                version: bundled.version,
+                bundled: true,
+            };
+        }
+        // 2. 回退到插件数据 tools/ 或系统路径
         let mut candidates = vec![
             proxy_bridge_tools_dir().join("ProxyBridge"),
             proxy_bridge_tools_dir().join("proxybridge"),
@@ -582,19 +790,35 @@ pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Opti
         }
         for cand in candidates {
             if cand.is_file() {
-                return (Some(cand), None, None);
+                return ProxyBridgeDiscovery {
+                    cli_path: Some(cand),
+                    app_bundle_path: None,
+                    version: None,
+                    bundled: false,
+                };
             }
         }
         if let Some(in_path) = find_in_path(&["ProxyBridge", "proxybridge"]) {
-            return (Some(in_path), None, None);
+            return ProxyBridgeDiscovery {
+                cli_path: Some(in_path),
+                app_bundle_path: None,
+                version: None,
+                bundled: false,
+            };
         }
-        (None, None, None)
+        ProxyBridgeDiscovery::default()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        (None, None, None)
+        ProxyBridgeDiscovery::default()
     }
+}
+
+/// 探测本机安装的 ProxyBridge CLI / App 路径与版本。
+pub fn discover_proxy_bridge_binary() -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+    let d = discover_proxy_bridge_detailed();
+    (d.cli_path, d.app_bundle_path, d.version)
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -816,8 +1040,8 @@ fn find_cached_installer_path() -> Option<String> {
 
 /// 查询当前本机 ProxyBridge 安装与托管运行状态。
 pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
-    let (cli_path, app_bundle_path, version) = discover_proxy_bridge_binary();
-    let installed = cli_path.is_some();
+    let discovery = discover_proxy_bridge_detailed();
+    let installed = discovery.cli_path.is_some();
     let mut rt = load_managed_runtime();
     let managed_running = rt
         .as_ref()
@@ -842,9 +1066,10 @@ pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
 
     ProxyBridgeStatus {
         installed,
-        cli_path: cli_path.map(|p| p.display().to_string()),
-        app_bundle_path: app_bundle_path.map(|p| p.display().to_string()),
-        version,
+        bundled: discovery.bundled,
+        cli_path: discovery.cli_path.map(|p| p.display().to_string()),
+        app_bundle_path: discovery.app_bundle_path.map(|p| p.display().to_string()),
+        version: discovery.version,
         gui_running,
         managed_running,
         managed_pid,
@@ -1036,6 +1261,19 @@ pub fn ensure_proxy_bridge_for_gemini(
         .with_context(|| "复制 ProxyBridge 日志句柄失败")?;
 
     let mut cmd = Command::new(&cli_bin);
+    if let Some(work_dir) = proxy_bridge_spawn_working_dir(&cli_bin, use_macos_layout) {
+        cmd.current_dir(work_dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // 若内置二进制在解压后缺失可执行位，尽量补齐 0o755（绝不调用 sudo）
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(&cli_bin)
+            && (meta.permissions().mode() & 0o111) == 0
+        {
+            let _ = std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755));
+        }
+    }
     if use_macos_layout {
         // macOS ProxyBridge.app 为沙盒应用，通过 `--profile -` 从 stdin 管道注入 JSON 配置；
         // 当直接调用 `.app/Contents/MacOS/ProxyBridge`（而非 `/usr/local/bin/proxybridge` 包装脚本）时需补齐 `--cli` 参数。
@@ -1087,10 +1325,12 @@ pub fn ensure_proxy_bridge_for_gemini(
                 .find(|l| !l.is_empty())
                 .unwrap_or("未知错误")
                 .to_string();
+            let hint = format_platform_exit_permission_hint(&log_text, &cli_bin);
             bail!(
-                "ProxyBridge 启动后异常退出（exit={}）：{}",
+                "ProxyBridge 启动后异常退出（exit={}）：{}{}",
                 status.code().unwrap_or(-1),
-                err_line
+                err_line,
+                hint
             );
         }
 
@@ -1140,6 +1380,43 @@ pub fn ensure_proxy_bridge_for_gemini(
         reused_existing: false,
         redacted_proxy: endpoint.redacted_display,
     })
+}
+
+/// 当 Windows / Linux 下 ProxyBridge 因缺少管理员权限或 eBPF 能力退出时，附加清晰的一次性授权提示（绝不自动调用 sudo）。
+fn format_platform_exit_permission_hint(log_text: &str, cli_bin: &Path) -> String {
+    let lower = log_text.to_ascii_lowercase();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cli_bin;
+        if lower.contains("administrator")
+            || lower.contains("access is denied")
+            || lower.contains("windivert")
+            || lower.contains("privilege")
+        {
+            return "（提示：Windows WinDivert 按进程内核分流需要管理员权限，请右键「以管理员身份运行」Swivox 后重试）"
+                .to_string();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if lower.contains("operation not permitted")
+            || lower.contains("permission denied")
+            || lower.contains("must be run as root")
+            || lower.contains("cap_bpf")
+            || lower.contains("eperm")
+            || lower.contains("bpf")
+        {
+            return format!(
+                "（提示：Linux eBPF 免 TUN 透明代理需一次性赋予能力，请在终端执行：sudo setcap cap_net_admin,cap_bpf,cap_perfmon=eip \"{}\"）",
+                cli_bin.display()
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (lower, cli_bin);
+    }
+    String::new()
 }
 
 /// 构造 macOS 调用 ProxyBridge CLI 的参数列表：

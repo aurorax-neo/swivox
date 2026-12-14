@@ -41,6 +41,7 @@ use crate::session_vault::{
 
 static GEMINI_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static RUNTIME_GEMINI_DIRS: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
+static RUNTIME_GEMINI_PLUGIN_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 fn state_lock() -> &'static Mutex<()> {
     GEMINI_STATE_LOCK.get_or_init(|| Mutex::new(()))
@@ -48,6 +49,10 @@ fn state_lock() -> &'static Mutex<()> {
 
 fn runtime_dirs_slot() -> &'static Mutex<Option<(PathBuf, PathBuf)>> {
     RUNTIME_GEMINI_DIRS.get_or_init(|| Mutex::new(None))
+}
+
+fn runtime_plugin_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    RUNTIME_GEMINI_PLUGIN_DIR.get_or_init(|| Mutex::new(None))
 }
 
 /// 绑定独立插件子进程的数据目录（`~/.swivox/plugins/data/gemini`）与状态根目录（`~/.swivox`），
@@ -91,9 +96,31 @@ pub fn current_runtime_data_dir() -> Option<PathBuf> {
         .and_then(|g| g.as_ref().map(|(d, _)| d.clone()))
 }
 
+/// 绑定独立插件子进程的安装根目录（`~/.swivox/plugins/installed/gemini`），
+/// 供 Windows / Linux 运行时优先加载随插件包分发的 `runtime/proxybridge/` 内置免外挂引擎。
+pub fn bind_runtime_plugin_dir(plugin_dir: &Path) {
+    if plugin_dir.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = runtime_plugin_dir_slot().lock() {
+        *guard = Some(plugin_dir.to_path_buf());
+    }
+}
+
+pub fn current_runtime_plugin_dir() -> Option<PathBuf> {
+    if let Some(p) = TEST_PLUGIN_DIR.with(|slot| slot.borrow().clone()) {
+        return Some(p);
+    }
+    runtime_plugin_dir_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
 thread_local! {
     static TEST_ACCOUNTS_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_DOT_GEMINI_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_PLUGIN_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[doc(hidden)]
@@ -104,6 +131,16 @@ pub fn set_gemini_accounts_path_for_tests(path: Option<PathBuf>) -> Option<PathB
 #[doc(hidden)]
 pub fn set_dot_gemini_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_DOT_GEMINI_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_gemini_plugin_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_PLUGIN_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn is_gemini_plugin_dir_overridden_for_tests() -> bool {
+    TEST_PLUGIN_DIR.with(|slot| slot.borrow().is_some())
 }
 
 fn is_test_thread_override_active() -> bool {

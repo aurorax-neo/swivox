@@ -28,6 +28,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       crate_name: ${{ steps.meta.outputs.crate_name }}
       macos_only: ${{ steps.meta.outputs.macos_only }}
+      build_linux: ${{ steps.meta.outputs.build_linux }}
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
@@ -155,13 +156,25 @@ jobs:
           cache-on-failure: true
 
       - name: Build & package Windows standalone plugin
+        shell: pwsh
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CRATE_NAME: ${{ needs.verify-tag.outputs.crate_name }}
           PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
           PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
         run: |
-          cargo build --release -p ${{ env.CRATE_NAME }}
-          node scripts/package-plugins.mjs --plugin ${{ env.PLUGIN_ID }} --platform windows-x64 --bin-dir target/release --expect-version ${{ env.PLUGIN_VERSION }}
+          cargo build --release -p $env:CRATE_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:PLUGIN_ID -eq "gemini") {
+            # 方案 B：Windows 版 Gemini 插件内嵌 MIT ProxyBridge_CLI + WinDivert 运行时（免外挂）
+            node scripts/fetch-proxybridge-runtime.mjs --platform windows-x64 --out dist/proxybridge-runtime/windows-x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node scripts/package-plugins.mjs --plugin $env:PLUGIN_ID --platform windows-x64 --bin-dir target/release --expect-version $env:PLUGIN_VERSION --bundle-proxybridge-dir dist/proxybridge-runtime/windows-x64 --require-bundled-proxybridge
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            node scripts/package-plugins.mjs --plugin $env:PLUGIN_ID --platform windows-x64 --bin-dir target/release --expect-version $env:PLUGIN_VERSION
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Upload Windows plugin artifact
         uses: actions/upload-artifact@v4
@@ -170,13 +183,83 @@ jobs:
           path: dist/plugins/swivox-plugin-${{ needs.verify-tag.outputs.plugin_id }}-v${{ needs.verify-tag.outputs.version }}-windows-x64.zip
           if-no-files-found: error
 
+  linux-plugin:
+    name: Build Linux plugin (${{ matrix.arch }})
+    needs: verify-tag
+    if: needs.verify-tag.outputs.build_linux == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ needs.verify-tag.outputs.plugin_id }}-linux-${{ matrix.arch }}
+          cache-on-failure: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+
+      - name: Build & package Linux standalone plugin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CRATE_NAME: ${{ needs.verify-tag.outputs.crate_name }}
+          PLUGIN_ID: ${{ needs.verify-tag.outputs.plugin_id }}
+          PLUGIN_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p "$CRATE_NAME"
+          if [ "$PLUGIN_ID" = "gemini" ]; then
+            # 方案 B：Linux 版 Gemini 插件内嵌 MIT 自包含 ProxyBridge eBPF 二进制（免外挂）
+            node scripts/fetch-proxybridge-runtime.mjs \
+              --platform "linux-${{ matrix.arch }}" \
+              --out "dist/proxybridge-runtime/linux-${{ matrix.arch }}"
+            node scripts/package-plugins.mjs \
+              --plugin "$PLUGIN_ID" \
+              --platform "linux-${{ matrix.arch }}" \
+              --bin-dir target/release \
+              --expect-version "$PLUGIN_VERSION" \
+              --bundle-proxybridge-dir "dist/proxybridge-runtime/linux-${{ matrix.arch }}" \
+              --require-bundled-proxybridge
+          else
+            node scripts/package-plugins.mjs \
+              --plugin "$PLUGIN_ID" \
+              --platform "linux-${{ matrix.arch }}" \
+              --bin-dir target/release \
+              --expect-version "$PLUGIN_VERSION"
+          fi
+
+      - name: Upload Linux plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zip-linux-${{ matrix.arch }}
+          path: dist/plugins/swivox-plugin-${{ needs.verify-tag.outputs.plugin_id }}-v${{ needs.verify-tag.outputs.version }}-linux-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
   publish-and-update-catalog:
     name: Publish plugin release & merge plugins-catalog
     needs:
       - verify-tag
       - macos-plugin
       - windows-plugin
-    if: always() && needs.verify-tag.result == 'success' && needs.macos-plugin.result == 'success' && (needs.windows-plugin.result == 'success' || needs.windows-plugin.result == 'skipped')
+      - linux-plugin
+    if: always() && needs.verify-tag.result == 'success' && needs.macos-plugin.result == 'success' && (needs.windows-plugin.result == 'success' || needs.windows-plugin.result == 'skipped') && (needs.linux-plugin.result == 'success' || needs.linux-plugin.result == 'skipped')
     runs-on: ubuntu-latest
     concurrency:
       group: release-plugins-catalog

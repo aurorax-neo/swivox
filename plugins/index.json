@@ -98,13 +98,13 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.2.5",
-      "releaseTag": "plugin-gemini-v0.3.7",
-      "changelogZh": "支持 Gemini.app 原生加密凭据一键直写切换：通过 macOS 官方钥匙串读取 Gemini Safe Storage 主密钥（仅驻留内存，首次点「始终允许」），按 ArgoLib 原生 AES-256-GCM 容器格式直接生成 account_config 与 Data/user1/auth，点击「切换并重启」即直达目标账号已登录状态，无需在客户端逐个重新浏览器登录。",
-      "changelogEn": "Direct native Gemini.app credential injection on account switch: reads Gemini Safe Storage master key via macOS Keychain (RAM-only, one-time Always Allow) and writes native ArgoLib AES-256-GCM Data/user1/auth + account_config directly from Swivox OAuth tokens for true 1-click zero-login account switching.",
+      "releaseTag": "plugin-gemini-v0.3.8",
+      "changelogZh": "按方案 B 落地全平台 ProxyBridge 免 TUN 代理交付：Windows / Linux 版 Gemini 插件包直接内嵌 MIT 开源 ProxyBridge 运行时（Windows 随包附带 ProxyBridge_CLI.exe + ProxyBridgeCore.dll + 微软签名 WinDivert 驱动；Linux 随包附带纯 glibc 自包含 eBPF 二进制），免外部安装器即装即用；macOS 继续零冲突借用上游已公证 /Applications/ProxyBridge.app（不改 /etc/hosts、不装 root 后台守护、不与 Clash/Surge 冲突）。",
+      "changelogEn": "Scheme B cross-platform ProxyBridge delivery: Windows & Linux Gemini plugin packages now bundle the MIT-licensed ProxyBridge runtime directly inside runtime/proxybridge/ (Windows: ProxyBridge_CLI.exe + ProxyBridgeCore.dll + WinDivert; Linux: self-contained glibc eBPF binary) with zero external installer needed; macOS continues using upstream Apple-notarized /Applications/ProxyBridge.app with zero TUN/hosts conflicts.",
       "summaryZh": "Google Gemini 原生客户端与内置 Code Mode (Helpers/agy) 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、全平台 ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
       "summaryEn": "Google Gemini desktop client & bundled Code Mode (Helpers/agy) native OAuth, independent 5h/7d quota, encrypted session hot-switching, cross-platform ProxyBridge no-TUN transparent proxy, MCP & Skills.",
       "capabilitiesZh": [
@@ -130,10 +130,19 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.7/swivox-plugin-gemini-v0.3.7-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.7/swivox-plugin-gemini-v0.3.7-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-macos-x64.zip"
+        },
+        "windows-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-windows-x64.zip"
+        },
+        "linux-x64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-linux-x64.zip"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-linux-arm64.zip"
         }
       }
     }

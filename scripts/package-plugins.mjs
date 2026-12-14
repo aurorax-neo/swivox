@@ -24,6 +24,10 @@ import {
   parseSemVerStrict,
   readPluginCrateVersion,
 } from "./plugin-version.mjs";
+import {
+  isBundledProxyBridgePlatform,
+  requiredRuntimeFilesForPlatform,
+} from "./fetch-proxybridge-runtime.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -140,6 +144,8 @@ function parseArgs(argv) {
     mergeIndex: "",
     releaseAssetsDir: "",
     outIndex: "",
+    bundleProxybridgeDir: "",
+    requireBundledProxybridge: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
@@ -165,9 +171,77 @@ function parseArgs(argv) {
       opts.releaseAssetsDir = argv[++i];
     } else if (arg === "--out-index" && argv[i + 1]) {
       opts.outIndex = argv[++i];
+    } else if (arg === "--bundle-proxybridge-dir" && argv[i + 1]) {
+      opts.bundleProxybridgeDir = argv[++i];
+    } else if (arg === "--require-bundled-proxybridge") {
+      opts.requireBundledProxybridge = true;
     }
   }
   return opts;
+}
+
+/**
+ * 方案 B：仅在打包 `gemini` 插件的 Windows / Linux 目标时内嵌 `runtime/proxybridge/` 免外挂运行时；
+ * macOS 目标始终跳过内嵌（借用上游已公证 `/Applications/ProxyBridge.app`）。
+ */
+function collectBundledProxyBridgeEntries(opts, spec, platform) {
+  if (spec.id !== "gemini" || !isBundledProxyBridgePlatform(platform)) {
+    return [];
+  }
+
+  let runtimeDir = "";
+  if (opts.bundleProxybridgeDir) {
+    const base = path.resolve(opts.repoRoot, opts.bundleProxybridgeDir);
+    const platSub = path.join(base, platform);
+    if (fs.existsSync(platSub) && fs.statSync(platSub).isDirectory()) {
+      runtimeDir = platSub;
+    } else if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+      runtimeDir = base;
+    }
+  } else {
+    const autoDir = path.join(opts.repoRoot, "dist", "proxybridge-runtime", platform);
+    if (fs.existsSync(autoDir) && fs.statSync(autoDir).isDirectory()) {
+      runtimeDir = autoDir;
+    }
+  }
+
+  const requiredFiles = requiredRuntimeFilesForPlatform(platform);
+  if (!runtimeDir) {
+    if (opts.requireBundledProxybridge) {
+      throw new Error(
+        `打包 gemini (${platform}) 需要内置 ProxyBridge 运行时，但未找到目录。请先执行: node scripts/fetch-proxybridge-runtime.mjs --platform ${platform} --out dist/proxybridge-runtime/${platform}`,
+      );
+    }
+    return [];
+  }
+
+  for (const req of requiredFiles) {
+    const reqPath = path.join(runtimeDir, req);
+    if (!fs.existsSync(reqPath) || !fs.statSync(reqPath).isFile() || fs.statSync(reqPath).size === 0) {
+      throw new Error(
+        `内置 ProxyBridge 运行时目录 (${runtimeDir}) 缺少或为空的必需文件: ${req}`,
+      );
+    }
+  }
+
+  const fileNames = fs
+    .readdirSync(runtimeDir, { withFileTypes: true })
+    .filter((d) => d.isFile())
+    .map((d) => d.name)
+    .sort();
+
+  const isLinux = platform.startsWith("linux-");
+  return fileNames.map((name) => {
+    const lower = name.toLowerCase();
+    const executable = isLinux
+      ? name === "ProxyBridge" || lower === "proxybridge"
+      : lower.endsWith(".exe") || lower.endsWith(".dll");
+    return {
+      name: `runtime/proxybridge/${name}`,
+      data: fs.readFileSync(path.join(runtimeDir, name)),
+      executable,
+    };
+  });
 }
 
 function loadAndVerifyPluginManifest(repoRoot, spec, expectVersion) {
@@ -391,6 +465,7 @@ function runPackageArchives(opts) {
       );
     }
     const iconPath = path.join(opts.repoRoot, spec.crateDir, "icon.svg");
+    const bundledPbEntries = collectBundledProxyBridgeEntries(opts, spec, platform);
     const zipEntries = [
       {
         name: "plugin.json",
@@ -407,6 +482,7 @@ function runPackageArchives(opts) {
         data: fs.readFileSync(binPath),
         executable: true,
       },
+      ...bundledPbEntries,
     ];
 
     const zipBuf = createZipBuffer(zipEntries);
@@ -414,6 +490,12 @@ function runPackageArchives(opts) {
     const zipName = `${spec.binBase}-v${version}-${platform}.zip`;
     const zipOutPath = path.join(outDir, zipName);
     fs.writeFileSync(zipOutPath, zipBuf);
+
+    if (bundledPbEntries.length > 0) {
+      console.log(
+        `[package-plugins] bundled ${bundledPbEntries.length} ProxyBridge runtime file(s) into ${zipName}`,
+      );
+    }
 
     packagedEntries.push({
       id: manifest.id,

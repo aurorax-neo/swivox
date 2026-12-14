@@ -40,12 +40,12 @@ use swivox_plugin_api::{
 
 use crate::accounts::{
     GeminiAccount, GeminiAccountEditInput, GeminiPluginState, bind_runtime_data_dirs,
-    capture_live_gemini_app_session_now, effective_dot_gemini_dir, effective_gemini_accounts_path,
-    effective_proxy_for_gemini_account, effective_quota_proxy_for_gemini_account,
-    ensure_fresh_gemini_account_token, load_gemini_state, reset_active_account_session_vault,
-    set_gemini_proxy_bridge_dns_enabled, set_gemini_proxy_bridge_mode,
-    sync_or_capture_live_gemini_session_detailed, sync_running_proxy_bridge_for_current_state,
-    update_cached_quota_from_lamplighter,
+    bind_runtime_plugin_dir, capture_live_gemini_app_session_now, effective_dot_gemini_dir,
+    effective_gemini_accounts_path, effective_proxy_for_gemini_account,
+    effective_quota_proxy_for_gemini_account, ensure_fresh_gemini_account_token, load_gemini_state,
+    reset_active_account_session_vault, set_gemini_proxy_bridge_dns_enabled,
+    set_gemini_proxy_bridge_mode, sync_or_capture_live_gemini_session_detailed,
+    sync_running_proxy_bridge_for_current_state, update_cached_quota_from_lamplighter,
 };
 use crate::argo_crypt::gemini_safe_storage_available_silent;
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
@@ -69,6 +69,7 @@ use crate::skills::GeminiSkillsSnapshot;
 
 pub fn bind_gemini_runtime_context(ctx: &PluginRuntimeContext) {
     bind_runtime_data_dirs(&ctx.data_dir, &ctx.swivox_dir);
+    bind_runtime_plugin_dir(&ctx.plugin_dir);
 }
 
 pub struct GeminiProviderPlugin;
@@ -265,19 +266,26 @@ impl ProviderPlugin for GeminiProviderPlugin {
                         .as_deref()
                         .map(|v| format!(" v{v}"))
                         .unwrap_or_default();
+                    let origin = if pb.bundled {
+                        "已内置免外挂 ProxyBridge"
+                    } else if cfg!(target_os = "macos") {
+                        "已安装公证版 ProxyBridge"
+                    } else {
+                        "已安装 ProxyBridge"
+                    };
                     if state.proxy_bridge_mode.eq_ignore_ascii_case("disabled") {
                         (
-                            format!("已安装 ProxyBridge{ver}（自动联动已关闭）"),
+                            format!("{origin}{ver}（自动联动已关闭）"),
                             "found".to_string(),
                         )
                     } else if pb.gui_running {
                         (
-                            format!("已安装 ProxyBridge{ver} · 检测到 GUI 窗口运行中，退出 GUI 后可由 Swivox 自动托管"),
+                            format!("{origin}{ver} · 检测到 GUI 窗口运行中，退出 GUI 后可由 Swivox 自动托管"),
                             "warn".to_string(),
                         )
                     } else {
                         (
-                            format!("已安装 ProxyBridge{ver} · 启动/切号时将自动免 TUN 接管 Gemini 流量"),
+                            format!("{origin}{ver} · 启动/切号时将自动免 TUN 接管 Gemini 流量"),
                             "ready".to_string(),
                         )
                     }
@@ -573,11 +581,21 @@ pub fn format_effective_gemini_target_proxy(
         if pb.awaiting_approval {
             return format!("{active_px}（ProxyBridge 等待系统设置授权）");
         }
-        return format!("ProxyBridge 免 TUN 接管中 -> {active_px}");
+        return if pb.bundled {
+            format!("内置 ProxyBridge 免 TUN 接管中 -> {active_px}")
+        } else {
+            format!("ProxyBridge 免 TUN 接管中 -> {active_px}")
+        };
     }
     if pb.installed {
         if auto_enabled {
-            format!("{trimmed}（ProxyBridge 就绪，启动/切号自动接管）")
+            if pb.bundled {
+                format!("{trimmed}（内置 ProxyBridge 就绪，启动/切号自动接管）")
+            } else {
+                format!("{trimmed}（ProxyBridge 就绪，启动/切号自动接管）")
+            }
+        } else if pb.bundled {
+            format!("{trimmed}（内置 ProxyBridge 自动联动已关，仅环境变量）")
         } else {
             format!("{trimmed}（ProxyBridge 自动联动已关，仅环境变量）")
         }
@@ -684,11 +702,17 @@ fn build_gemini_proxy_bridge_custom_card(
             badges.push(("免 TUN 接管中".to_string(), "good".to_string()));
         }
     } else if pb.installed {
-        let ver = pb
-            .version
-            .as_deref()
-            .map(|v| format!("ProxyBridge v{v}"))
-            .unwrap_or_else(|| "引擎已就绪".to_string());
+        let ver = if pb.bundled {
+            pb.version
+                .as_deref()
+                .map(|v| format!("内置 ProxyBridge v{v}"))
+                .unwrap_or_else(|| "内置免外挂引擎就绪".to_string())
+        } else {
+            pb.version
+                .as_deref()
+                .map(|v| format!("ProxyBridge v{v}"))
+                .unwrap_or_else(|| "引擎已就绪".to_string())
+        };
         badges.push((ver, "info".to_string()));
     } else {
         badges.push(("需安装 ProxyBridge".to_string(), "warn".to_string()));
@@ -736,7 +760,19 @@ fn build_gemini_proxy_bridge_custom_card(
             .as_deref()
             .map(|v| format!("v{v} · "))
             .unwrap_or_default();
-        if auto_enabled {
+        if pb.bundled {
+            if auto_enabled {
+                format!("✓ 插件已内置免外挂引擎（{ver}启动或切号时自动免 TUN 接管，也可立即开启）")
+            } else {
+                format!("插件已内置免外挂引擎（{ver}自动联动已关闭）")
+            }
+        } else if cfg!(target_os = "macos") {
+            if auto_enabled {
+                format!("✓ 已安装公证版 ProxyBridge.app（{ver}零冲突 · 启动或切号时自动免 TUN 接管，也可立即开启）")
+            } else {
+                format!("已安装公证版 ProxyBridge.app（{ver}自动联动已关闭）")
+            }
+        } else if auto_enabled {
             format!("✓ 已安装（{ver}启动或切号时自动免 TUN 接管，也可立即开启）")
         } else {
             format!("已安装（{ver}自动联动已关闭）")

@@ -38,8 +38,8 @@ export const PLUGIN_CRATES = [
     crateName: "swivox-plugin-gemini",
     crateDir: "crates/swivox-plugin-gemini",
     binBase: "swivox-plugin-gemini",
-    macosOnly: true,
-    targets: ["macos-arm64", "macos-x64"],
+    macosOnly: false,
+    targets: ["macos-arm64", "macos-x64", "windows-x64", "linux-x64", "linux-arm64"],
   },
 ];
 
@@ -390,17 +390,19 @@ function runVerify(repoRoot, args) {
     }
 
     if (ghOutput) {
+      const buildLinux = found.targets.some((t) => t.startsWith("linux-"));
       const outLines = [
         `plugin_id=${found.id}`,
         `version=${found.manifestVersion}`,
         `release_tag=${tag}`,
         `crate_name=${found.crateName}`,
         `macos_only=${found.macosOnly ? "true" : "false"}`,
+        `build_linux=${buildLinux ? "true" : "false"}`,
       ];
       fs.appendFileSync(ghOutput, `${outLines.join("\n")}\n`);
     }
     console.log(
-      `[plugin-version] verified tag ${tag} -> ${found.crateName} v${found.manifestVersion} (macosOnly=${found.macosOnly})`,
+      `[plugin-version] verified tag ${tag} -> ${found.crateName} v${found.manifestVersion} (macosOnly=${found.macosOnly}, targets=${found.targets.join(",")})`,
     );
     return;
   }

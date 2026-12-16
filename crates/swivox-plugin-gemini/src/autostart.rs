@@ -532,8 +532,7 @@ mod windows_impl {
 
     pub fn scan_entries() -> Vec<String> {
         let mut found = Vec::new();
-        if let Ok(values) = swivox_core::windows_integration::read_current_user_string_values(RUN_KEY)
-        {
+        if let Ok(values) = swivox_core::windows_read_current_user_string_values(RUN_KEY) {
             for (name, value) in values {
                 let val_str = value.as_deref().unwrap_or("");
                 if is_gemini_autostart_entry_name(&name)
@@ -561,15 +560,13 @@ mod windows_impl {
 
     pub fn remove_entries() -> Vec<String> {
         let mut removed = Vec::new();
-        if let Ok(values) = swivox_core::windows_integration::read_current_user_string_values(RUN_KEY)
-        {
+        if let Ok(values) = swivox_core::windows_read_current_user_string_values(RUN_KEY) {
             for (name, value) in values {
                 let val_str = value.as_deref().unwrap_or("");
                 if (is_gemini_autostart_entry_name(&name)
                     || (val_str.to_ascii_lowercase().contains("gemini")
                         && !val_str.to_ascii_lowercase().contains("swivox")))
-                    && swivox_core::windows_integration::delete_current_user_value(RUN_KEY, &name)
-                        .is_ok()
+                    && swivox_core::windows_delete_current_user_value(RUN_KEY, &name).is_ok()
                 {
                     removed.push(format!("HKCU\\...\\Run\\{name}"));
                 }

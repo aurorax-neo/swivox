@@ -15,6 +15,61 @@ pub enum TrayAction {
     QuitApp,
 }
 
+/// 跨平台托盘单色图元着色模式（Windows 按任务栏深浅色自动切换，Linux 兼容深色顶栏）。
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconTone {
+    /// 深色任务栏 / 深色状态栏：高对比柔和亮白前景色。
+    LightGlyphOnDarkBar,
+    /// 浅色任务栏（Windows 浅色系统主题）：高对比深石墨色前景色，与系统原生托盘图标一致。
+    DarkGlyphOnLightBar,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl TrayIconTone {
+    pub fn from_light_taskbar(is_light_taskbar: bool) -> Self {
+        if is_light_taskbar {
+            Self::DarkGlyphOnLightBar
+        } else {
+            Self::LightGlyphOnDarkBar
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::LightGlyphOnDarkBar => (248, 250, 255),
+            Self::DarkGlyphOnLightBar => (24, 28, 36),
+        }
+    }
+}
+
+/// 将纯单色 Alpha 模板图元按目标任务栏主题着色。
+///
+/// - 当 `premultiply_alpha == true`（Windows 32bpp `CreateIcon` 路径）时，对半透明抗锯齿边缘执行精确预乘 Alpha，
+///   消除 Win32 DWM 合成时的边缘亮白毛刺与颜色溢出，并确保完全透明像素的 RGB 严格归零；
+/// - 当 `premultiply_alpha == false`（Linux AppIndicator PNG 文件路径）时，写入标准直通 RGBA。
+#[cfg(any(not(target_os = "macos"), test))]
+pub fn tint_monochrome_tray_rgba(rgba: &mut [u8], tone: TrayIconTone, premultiply_alpha: bool) {
+    let (r, g, b) = tone.rgb();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if premultiply_alpha {
+            let a16 = u16::from(a);
+            px[0] = ((u16::from(r) * a16 + 127) / 255) as u8;
+            px[1] = ((u16::from(g) * a16 + 127) / 255) as u8;
+            px[2] = ((u16::from(b) * a16 + 127) / 255) as u8;
+        } else {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+        }
+    }
+}
+
 /// 判断菜单栏图标点击是否应弹出右键上下文菜单（右键点击或 Ctrl + 左键辅助点击）；
 /// 普通左键点击统一直接打开 / 聚焦主窗口。
 #[cfg(any(target_os = "macos", test))]
@@ -359,6 +414,10 @@ mod macos_native {
             self.quit_item
                 .setTitle(&NSString::from_str(&t("退出程序")));
         }
+
+        pub fn sync_system_theme(&self) {
+            // macOS 模板图元由 AppKit 原生随菜单栏深浅色自动反色，无需手动替换。
+        }
     }
 
     impl Drop for ManagedTray {
@@ -381,15 +440,33 @@ pub fn poll_tray_actions() -> Vec<TrayAction> {
 
 #[cfg(windows)]
 mod windows_tray {
+    use std::cell::Cell;
+
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-    use super::{TRAY_MENU_QUIT, TRAY_MENU_SHOW, TrayAction, decode_brand_tray_rgba, t};
+    use super::{
+        TRAY_MENU_QUIT, TRAY_MENU_SHOW, TrayAction, TrayIconTone, decode_brand_tray_rgba, t,
+        tint_monochrome_tray_rgba,
+    };
+
+    fn detect_windows_tray_tone() -> TrayIconTone {
+        TrayIconTone::from_light_taskbar(swivox_core::windows_taskbar_uses_light_theme())
+    }
+
+    fn build_windows_tray_icon(tone: TrayIconTone) -> anyhow::Result<Icon> {
+        let (mut rgba, width, height) = decode_brand_tray_rgba()?;
+        // 按 Windows 任务栏实时深浅色主题动态着色并执行 Premultiplied Alpha，
+        // 避免浅色任务栏下纯白图标隐身以及 32bpp CreateIcon 半透明边缘发白毛边。
+        tint_monochrome_tray_rgba(&mut rgba, tone, true);
+        Ok(Icon::from_rgba(rgba, width, height)?)
+    }
 
     pub struct ManagedTray {
         _tray: TrayIcon,
         show_item: MenuItem,
         quit_item: MenuItem,
+        current_tone: Cell<TrayIconTone>,
     }
 
     impl ManagedTray {
@@ -397,16 +474,8 @@ mod windows_tray {
             let show_item = MenuItem::with_id(TRAY_MENU_SHOW, t("显示主窗口"), true, None);
             let quit_item = MenuItem::with_id(TRAY_MENU_QUIT, t("退出程序"), true, None);
             let tray_menu = Menu::with_items(&[&show_item, &quit_item])?;
-            let (mut rgba, width, height) = decode_brand_tray_rgba()?;
-            // Windows 无系统级模板染色，将透明底单色 Alpha 图元染为高对比度亮白以兼容深色任务栏。
-            for px in rgba.chunks_exact_mut(4) {
-                if px[3] > 0 {
-                    px[0] = 248;
-                    px[1] = 250;
-                    px[2] = 255;
-                }
-            }
-            let icon = Icon::from_rgba(rgba, width, height)?;
+            let tone = detect_windows_tray_tone();
+            let icon = build_windows_tray_icon(tone)?;
 
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(tray_menu))
@@ -421,6 +490,7 @@ mod windows_tray {
                 _tray: tray,
                 show_item,
                 quit_item,
+                current_tone: Cell::new(tone),
             })
         }
 
@@ -431,6 +501,19 @@ mod windows_tray {
         /// 开机早于 `explorer.exe` 就绪时重试 `Shell_NotifyIconW(NIM_ADD)`，避免托盘图标丢失。
         pub fn ensure_visible(&self) {
             let _ = self._tray.set_visible(true);
+        }
+
+        /// 跟随 Windows 系统任务栏深浅色切换实时刷新托盘图标前景色。
+        pub fn sync_system_theme(&self) {
+            let next_tone = detect_windows_tray_tone();
+            if next_tone == self.current_tone.get() {
+                return;
+            }
+            if let Ok(icon) = build_windows_tray_icon(next_tone)
+                && self._tray.set_icon(Some(icon)).is_ok()
+            {
+                self.current_tone.set(next_tone);
+            }
         }
 
         pub fn rect_debug(&self) -> Option<String> {
@@ -487,7 +570,10 @@ mod linux_tray {
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    use super::{TRAY_MENU_QUIT, TRAY_MENU_SHOW, TrayAction, decode_brand_tray_rgba, t};
+    use super::{
+        TRAY_MENU_QUIT, TRAY_MENU_SHOW, TrayAction, TrayIconTone, decode_brand_tray_rgba, t,
+        tint_monochrome_tray_rgba,
+    };
 
     enum LinuxTrayCmd {
         RefreshLabels { show: String, quit: String },
@@ -525,13 +611,11 @@ mod linux_tray {
                             .map_err(|e| e.to_string())?;
                         let (mut rgba, width, height) =
                             decode_brand_tray_rgba().map_err(|e| e.to_string())?;
-                        for px in rgba.chunks_exact_mut(4) {
-                            if px[3] > 0 {
-                                px[0] = 248;
-                                px[1] = 250;
-                                px[2] = 255;
-                            }
-                        }
+                        tint_monochrome_tray_rgba(
+                            &mut rgba,
+                            TrayIconTone::LightGlyphOnDarkBar,
+                            false,
+                        );
                         let icon =
                             Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())?;
 
@@ -611,6 +695,8 @@ mod linux_tray {
                 quit: t("退出程序"),
             });
         }
+
+        pub fn sync_system_theme(&self) {}
     }
 
     impl Drop for ManagedTray {
@@ -717,6 +803,59 @@ mod tests {
         assert!(is_context_menu_click(true, false));
         assert!(is_context_menu_click(false, true));
         assert!(is_context_menu_click(true, true));
+    }
+
+    #[test]
+    fn windows_taskbar_theme_resolution_and_premultiplied_tinting_avoid_washed_out_edges() {
+        // 浅色任务栏（未开主题色）应采用深石墨色；深色任务栏或开启任务栏主题色时采用高对比亮白。
+        assert!(swivox_core::resolve_windows_taskbar_is_light(
+            Some(1),
+            Some(0)
+        ));
+        assert!(swivox_core::resolve_windows_taskbar_is_light(Some(1), None));
+        assert!(!swivox_core::resolve_windows_taskbar_is_light(
+            Some(1),
+            Some(1)
+        ));
+        assert!(!swivox_core::resolve_windows_taskbar_is_light(
+            Some(0),
+            Some(0)
+        ));
+        assert!(!swivox_core::resolve_windows_taskbar_is_light(None, None));
+
+        assert_eq!(
+            TrayIconTone::from_light_taskbar(true),
+            TrayIconTone::DarkGlyphOnLightBar
+        );
+        assert_eq!(
+            TrayIconTone::from_light_taskbar(false),
+            TrayIconTone::LightGlyphOnDarkBar
+        );
+
+        // 预乘 Alpha：完全透明归零，半透明按 alpha 比例缩放，完全不透明保留原目标色值。
+        let mut dark_bar_buf = vec![99, 88, 77, 0, 0, 0, 0, 40, 0, 0, 0, 255];
+        tint_monochrome_tray_rgba(&mut dark_bar_buf, TrayIconTone::LightGlyphOnDarkBar, true);
+        assert_eq!(&dark_bar_buf[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&dark_bar_buf[4..8], &[39, 39, 40, 40]);
+        assert_eq!(&dark_bar_buf[8..12], &[248, 250, 255, 255]);
+
+        let mut light_bar_buf = vec![12, 34, 56, 0, 0, 0, 0, 128, 0, 0, 0, 255];
+        tint_monochrome_tray_rgba(&mut light_bar_buf, TrayIconTone::DarkGlyphOnLightBar, true);
+        assert_eq!(&light_bar_buf[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&light_bar_buf[4..8], &[12, 14, 18, 128]);
+        assert_eq!(&light_bar_buf[8..12], &[24, 28, 36, 255]);
+
+        // 对真实 tray-icon.png 着色后，深浅两套均须满足 Premultiplied 不变式（R/G/B <= A）。
+        for tone in [
+            TrayIconTone::LightGlyphOnDarkBar,
+            TrayIconTone::DarkGlyphOnLightBar,
+        ] {
+            let (mut rgba, _, _) = decode_brand_tray_rgba().unwrap();
+            tint_monochrome_tray_rgba(&mut rgba, tone, true);
+            for px in rgba.chunks_exact(4) {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

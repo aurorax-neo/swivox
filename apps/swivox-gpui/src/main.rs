@@ -387,6 +387,10 @@ fn main() {
                                 if matches!(poll_ticks, 15 | 40 | 80 | 140) && !tray.is_ready() {
                                     tray.ensure_visible();
                                 }
+                                // 周期性同步 Windows 系统任务栏深浅色变化，实时切换托盘图标深/浅前景色。
+                                if poll_ticks % 12 == 0 {
+                                    tray.sync_system_theme();
+                                }
                                 if !logged_settled_tray_rect && poll_ticks >= 10 {
                                     logged_settled_tray_rect = true;
                                     let _ = swivox_core::diagnostic_log::append_diagnostic_log(

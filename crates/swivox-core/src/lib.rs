@@ -96,3 +96,29 @@ pub fn windows_process_command_line(process_id: u32) -> Option<String> {
 pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessInfo> {
     windows_integration::enumerate_processes()
 }
+
+#[cfg(windows)]
+pub fn windows_read_current_user_string_values(
+    subkey: &str,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    windows_integration::read_current_user_string_values(subkey)
+}
+
+#[cfg(windows)]
+pub fn windows_delete_current_user_value(subkey: &str, name: &str) -> anyhow::Result<()> {
+    windows_integration::delete_current_user_value(subkey, name)
+}
+
+/// 解析 Windows 任务栏注册表主题值，判断任务栏是否为浅色背景。
+pub fn resolve_windows_taskbar_is_light(
+    system_uses_light_theme: Option<u32>,
+    color_prevalence: Option<u32>,
+) -> bool {
+    windows_integration::resolve_windows_taskbar_is_light(system_uses_light_theme, color_prevalence)
+}
+
+/// 实时检测当前 Windows 任务栏是否为浅色背景（用于托盘图标深浅色自适应）。
+#[cfg(windows)]
+pub fn windows_taskbar_uses_light_theme() -> bool {
+    windows_integration::taskbar_uses_light_theme()
+}

@@ -24,7 +24,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
     REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW,
     RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
@@ -326,6 +326,75 @@ pub fn read_current_user_binary_value(subkey: &str, name: &str) -> anyhow::Resul
     }
     buf.truncate(data_len as usize);
     Ok(Some(buf))
+}
+
+/// 读取当前用户注册表下的单个 `REG_DWORD` 键值（如 `Themes\Personalize\SystemUsesLightTheme`）。
+#[cfg(windows)]
+pub fn read_current_user_dword_value(subkey: &str, name: &str) -> anyhow::Result<Option<u32>> {
+    let subkey_w = wide_null(subkey);
+    let mut key = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return Ok(None);
+    }
+    let _guard = RegistryKeyGuard(key);
+    let name_w = wide_null(name);
+    let mut value_type = 0u32;
+    let mut data: u32 = 0;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+    if unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    }
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if value_type != REG_DWORD.0 || data_len != std::mem::size_of::<u32>() as u32 {
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+/// 根据 Windows `Themes\Personalize` 注册表值判定任务栏背景是否为浅色。
+///
+/// - `SystemUsesLightTheme == 1` 且未启用深色主题色任务栏（`ColorPrevalence != 1`）-> 浅色任务栏（托盘图标应使用深色前景色）；
+/// - `SystemUsesLightTheme == 0`、启用任务栏主题色或注册表项缺失 -> 深色任务栏（托盘图标应使用高对比亮白色）。
+pub fn resolve_windows_taskbar_is_light(
+    system_uses_light_theme: Option<u32>,
+    color_prevalence: Option<u32>,
+) -> bool {
+    system_uses_light_theme == Some(1) && color_prevalence != Some(1)
+}
+
+/// 实时探测当前 Windows 任务栏是否为浅色背景（读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`）。
+#[cfg(windows)]
+pub fn taskbar_uses_light_theme() -> bool {
+    const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let system_light =
+        read_current_user_dword_value(PERSONALIZE_KEY, "SystemUsesLightTheme")
+            .ok()
+            .flatten();
+    let color_prevalence =
+        read_current_user_dword_value(PERSONALIZE_KEY, "ColorPrevalence")
+            .ok()
+            .flatten();
+    resolve_windows_taskbar_is_light(system_light, color_prevalence)
 }
 
 #[cfg(windows)]

@@ -43,6 +43,28 @@ fn build_main_window_options(cx: &App) -> WindowOptions {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn raise_macos_windows_from_dock_or_hidden() {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        app.unhide(None);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        let windows = app.windows();
+        for win in windows.iter() {
+            if win.isMiniaturized() {
+                win.deminiaturize(None);
+            }
+            if win.canBecomeKeyWindow() {
+                win.makeKeyAndOrderFront(None);
+            }
+        }
+    }
+}
+
 fn open_or_focus_main_window(
     slot: &mut Option<AnyWindowHandle>,
     store: &Entity<AppStore>,
@@ -56,6 +78,12 @@ fn open_or_focus_main_window(
             })
             .is_ok()
     {
+        #[cfg(target_os = "macos")]
+        raise_macos_windows_from_dock_or_hidden();
+        #[cfg(windows)]
+        {
+            let _ = swivox_core::windows_activate_process_window(std::process::id());
+        }
         return;
     }
 
@@ -64,6 +92,12 @@ fn open_or_focus_main_window(
         cx.new(|cx| ManagerShell::new(store_for_window, window, cx))
     }) {
         *slot = Some(handle);
+        #[cfg(target_os = "macos")]
+        raise_macos_windows_from_dock_or_hidden();
+        #[cfg(windows)]
+        {
+            let _ = swivox_core::windows_activate_process_window(std::process::id());
+        }
     }
 }
 
@@ -161,7 +195,9 @@ fn main() {
                 || std::env::var("SWIVOX_CAPTURE_TOUR_DIR")
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty());
-            let start_hidden_in_tray = prefs.start_to_tray && !force_open_window;
+            let cli_start_to_tray = std::env::args()
+                .any(|arg| matches!(arg.as_str(), "--start-to-tray" | "--minimized"));
+            let start_hidden_in_tray = (prefs.start_to_tray || cli_start_to_tray) && !force_open_window;
 
             let mut main_window: Option<AnyWindowHandle> = None;
             if !start_hidden_in_tray {
@@ -171,6 +207,7 @@ fn main() {
                     "manager.start_to_tray",
                     serde_json::json!({
                         "autostart_arg": std::env::args().any(|a| a == "--autostart"),
+                        "cli_start_to_tray": cli_start_to_tray,
                     }),
                 );
             }
@@ -328,11 +365,28 @@ fn main() {
                                             "manager.tray_install_failed",
                                             serde_json::json!({ "error": err.to_string() }),
                                         );
+                                        // 若配置了静默启动到托盘但系统托盘不可用（如无 StatusNotifier 的 Linux 桌面），
+                                        // 自动兜底打开主窗口，避免应用成为无法唤出的不可见进程。
+                                        if window_cell.borrow().is_none() {
+                                            let _ = swivox_core::diagnostic_log::append_diagnostic_log(
+                                                "manager.tray_fallback_open_window",
+                                                serde_json::json!({ "reason": "tray_install_failed" }),
+                                            );
+                                            open_or_focus_main_window(
+                                                &mut window_cell.borrow_mut(),
+                                                &store,
+                                                app,
+                                            );
+                                        }
                                     }
                                 }
                             }
 
                             if let Some(tray) = &tray {
+                                // Windows 开机自启可能早于 explorer.exe 任务栏初始化完成，早期若干拍若未拿到托盘矩形则自动重试显示。
+                                if matches!(poll_ticks, 15 | 40 | 80 | 140) && !tray.is_ready() {
+                                    tray.ensure_visible();
+                                }
                                 if !logged_settled_tray_rect && poll_ticks >= 10 {
                                     logged_settled_tray_rect = true;
                                     let _ = swivox_core::diagnostic_log::append_diagnostic_log(

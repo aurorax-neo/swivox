@@ -290,7 +290,12 @@ pub fn option_or_current_exe(value: &Option<PathBuf>, binary: &str) -> PathBuf {
 
 pub fn companion_binary_path(binary: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    companion_binary_path_from_exe(&exe, binary)
+    let appimage_env = if cfg!(target_os = "linux") {
+        std::env::var("APPIMAGE").ok()
+    } else {
+        None
+    };
+    companion_binary_path_from_exe_with_env(&exe, binary, appimage_env.as_deref())
 }
 
 pub fn spawn_companion<I, S>(binary: &str, args: I) -> anyhow::Result<String>
@@ -366,8 +371,27 @@ pub fn macos_companion_bundle_identifier_from_exe(
 }
 
 pub fn companion_binary_path_from_exe(exe: &Path, binary: &str) -> PathBuf {
+    companion_binary_path_from_exe_with_env(exe, binary, None)
+}
+
+/// 根据当前可执行文件路径与可选 Linux `APPIMAGE` 环境变量解析同伴主程序路径。
+///
+/// - 在 Linux AppImage 中运行，`current_exe()` 指向退出即消失的 `/tmp/.mount_*` 挂载点，
+///   此时必须优先返回持久的 `$APPIMAGE` 文件路径，否则写入开机自启的 `.desktop` 重启即失效；
+/// - 兼容大小写不同的主程序文件名（如 `Swivox.exe` / `Swivox` / `swivox-gpui`），避免在大小写敏感或自定义安装目录下拼出不存在路径。
+pub fn companion_binary_path_from_exe_with_env(
+    exe: &Path,
+    binary: &str,
+    appimage_env: Option<&str>,
+) -> PathBuf {
     let dir = exe.parent().unwrap_or_else(|| Path::new("."));
     if matches!(binary, APP_BINARY | MANAGER_BINARY) {
+        if let Some(appimage) = appimage_env.map(str::trim).filter(|v| !v.is_empty()) {
+            let appimage_path = PathBuf::from(appimage);
+            if appimage_path.is_absolute() {
+                return appimage_path;
+            }
+        }
         #[cfg(target_os = "macos")]
         if macos::native_application_bundle_from_executable(exe).is_ok() {
             return exe.to_path_buf();
@@ -383,7 +407,9 @@ pub fn companion_binary_path_from_exe(exe: &Path, binary: &str) -> PathBuf {
                 .join("Contents/MacOS")
                 .join(MACOS_APP_EXECUTABLE);
         }
-        if exe.file_stem().and_then(|name| name.to_str()) == Some(APP_BINARY) {
+        if let Some(stem) = exe.file_stem().and_then(|name| name.to_str())
+            && (stem.eq_ignore_ascii_case(APP_BINARY) || stem.eq_ignore_ascii_case("swivox-gpui"))
+        {
             return exe.to_path_buf();
         }
         let suffix = if cfg!(windows) { ".exe" } else { "" };

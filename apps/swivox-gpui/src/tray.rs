@@ -15,21 +15,32 @@ pub enum TrayAction {
     QuitApp,
 }
 
+/// 判断菜单栏图标点击是否应弹出右键上下文菜单（右键点击或 Ctrl + 左键辅助点击）；
+/// 普通左键点击统一直接打开 / 聚焦主窗口。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_context_menu_click(is_right_mouse: bool, control_pressed: bool) -> bool {
+    is_right_mouse || control_pressed
+}
+
 #[cfg(target_os = "macos")]
 mod macos_native {
+    use std::cell::{Cell, OnceCell};
     use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
 
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{AllocAnyThread, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSImage, NSImageScaling, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
-        NSVariableStatusItemLength,
+        NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSImage,
+        NSImageScaling, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+        NSVariableStatusItemLength, NSView,
     };
-    use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
+    use objc2_foundation::{
+        MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSRect, NSSize, NSString,
+    };
 
-    use super::{APP_ICON_PNG, TRAY_ICON_PNG, TrayAction, t};
+    use super::{APP_ICON_PNG, TRAY_ICON_PNG, TrayAction, is_context_menu_click, t};
 
     static TRAY_ACTION_QUEUE: OnceLock<Mutex<VecDeque<TrayAction>>> = OnceLock::new();
 
@@ -50,11 +61,31 @@ mod macos_native {
         queue.drain(..).collect()
     }
 
+    pub struct SwivoxTrayMenuTargetIvars {
+        status_item: OnceCell<Retained<NSStatusItem>>,
+    }
+
     define_class!(
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
+        #[ivars = SwivoxTrayMenuTargetIvars]
         #[name = "SwivoxTrayMenuTarget"]
         pub struct SwivoxTrayMenuTarget;
+
+        unsafe impl NSObjectProtocol for SwivoxTrayMenuTarget {}
+
+        unsafe impl NSMenuDelegate for SwivoxTrayMenuTarget {
+            /// 右键菜单关闭后立即解绑 `status_item.setMenu(None)`，避免静态挂载菜单干扰左键点击与 Cmd+拖动排布。
+            #[unsafe(method(menuDidClose:))]
+            fn menu_did_close(&self, _menu: &NSMenu) {
+                if let Some(status_item) = self.ivars().status_item.get() {
+                    status_item.setMenu(None);
+                    if let Some(button) = status_item.button(self.mtm()) {
+                        button.highlight(false);
+                    }
+                }
+            }
+        }
 
         impl SwivoxTrayMenuTarget {
             #[unsafe(method(onShowMainWindow:))]
@@ -76,13 +107,132 @@ mod macos_native {
 
     impl SwivoxTrayMenuTarget {
         fn new(mtm: MainThreadMarker) -> Retained<Self> {
-            unsafe { msg_send![mtm.alloc::<Self>(), init] }
+            let this = mtm.alloc::<Self>().set_ivars(SwivoxTrayMenuTargetIvars {
+                status_item: OnceCell::new(),
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn bind_status_item(&self, status_item: Retained<NSStatusItem>) {
+            let _ = self.ivars().status_item.set(status_item);
+        }
+    }
+
+    pub struct SwivoxTrayOverlayIvars {
+        status_item: Retained<NSStatusItem>,
+        menu: Retained<NSMenu>,
+        left_click_armed: Cell<bool>,
+    }
+
+    define_class!(
+        /// 透明覆盖于 `NSStatusBarButton` 之上的原生 `NSView` 响应层（与 Tauri/Electron macOS 托盘方案同源）：
+        /// - 直接在 `NSResponder` 链路拦截 `mouseDown:` / `mouseUp:` / `rightMouseDown:`，不受各版本 macOS `sendActionOn(RightMouseUp)` 差异影响；
+        /// - 左键按下提供原生高亮反馈，松开即直接打开/聚焦主窗口；
+        /// - 右键（或 Ctrl+左键）按下即挂接 `NSMenu` 并触发 `button.performClick(None)` 弹出系统原生菜单，关闭时由 `menuDidClose:` 自动解绑；
+        /// - 保留 `Command + 拖动` 转发至父类，不破坏 macOS 菜单栏图标自由排序。
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = SwivoxTrayOverlayIvars]
+        #[name = "SwivoxTrayOverlayView"]
+        pub struct SwivoxTrayOverlayView;
+
+        impl SwivoxTrayOverlayView {
+            #[unsafe(method(mouseDown:))]
+            fn on_mouse_down(&self, event: &NSEvent) {
+                let flags = event.modifierFlags();
+                if flags.contains(NSEventModifierFlags::Command) {
+                    self.ivars().left_click_armed.set(false);
+                    unsafe {
+                        let _: () = msg_send![super(self), mouseDown: event];
+                    }
+                    return;
+                }
+                if is_context_menu_click(false, flags.contains(NSEventModifierFlags::Control)) {
+                    self.ivars().left_click_armed.set(false);
+                    self.popup_context_menu();
+                    return;
+                }
+                self.ivars().left_click_armed.set(true);
+                if let Some(button) = self.ivars().status_item.button(self.mtm()) {
+                    button.highlight(true);
+                }
+            }
+
+            #[unsafe(method(mouseUp:))]
+            fn on_mouse_up(&self, event: &NSEvent) {
+                let was_armed = self.ivars().left_click_armed.replace(false);
+                if let Some(button) = self.ivars().status_item.button(self.mtm()) {
+                    button.highlight(false);
+                }
+                if !was_armed {
+                    return;
+                }
+                let local = self.convertPoint_fromView(event.locationInWindow(), None);
+                let bounds = self.bounds();
+                let inside = local.x >= bounds.origin.x
+                    && local.x <= bounds.origin.x + bounds.size.width
+                    && local.y >= bounds.origin.y
+                    && local.y <= bounds.origin.y + bounds.size.height;
+                if inside {
+                    self.ivars().status_item.setMenu(None);
+                    push_action(TrayAction::ShowMainWindow);
+                }
+            }
+
+            #[unsafe(method(rightMouseDown:))]
+            fn on_right_mouse_down(&self, _event: &NSEvent) {
+                self.ivars().left_click_armed.set(false);
+                if is_context_menu_click(true, false) {
+                    self.popup_context_menu();
+                }
+            }
+
+            #[unsafe(method(rightMouseUp:))]
+            fn on_right_mouse_up(&self, _event: &NSEvent) {
+                self.ivars().left_click_armed.set(false);
+            }
+        }
+    );
+
+    impl SwivoxTrayOverlayView {
+        fn new(
+            mtm: MainThreadMarker,
+            frame: NSRect,
+            status_item: Retained<NSStatusItem>,
+            menu: Retained<NSMenu>,
+        ) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(SwivoxTrayOverlayIvars {
+                status_item,
+                menu,
+                left_click_armed: Cell::new(false),
+            });
+            let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+            view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            view
+        }
+
+        fn popup_context_menu(&self) {
+            let mtm = self.mtm();
+            let status_item = &self.ivars().status_item;
+            let menu = &self.ivars().menu;
+            status_item.setMenu(Some(menu));
+            if let Some(button) = status_item.button(mtm) {
+                unsafe {
+                    button.performClick(None);
+                }
+            } else {
+                status_item.setMenu(None);
+            }
         }
     }
 
     pub struct ManagedTray {
         status_item: Retained<NSStatusItem>,
-        _menu: Retained<NSMenu>,
+        menu: Retained<NSMenu>,
+        overlay: Retained<SwivoxTrayOverlayView>,
         show_item: Retained<NSMenuItem>,
         quit_item: Retained<NSMenuItem>,
         _target: Retained<SwivoxTrayMenuTarget>,
@@ -124,8 +274,10 @@ mod macos_native {
             button.setToolTip(Some(&NSString::from_str("Swivox")));
 
             let target = SwivoxTrayMenuTarget::new(mtm);
+            target.bind_status_item(status_item.clone());
             let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Swivox"));
             menu.setAutoenablesItems(false);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
 
             let show_item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -158,16 +310,33 @@ mod macos_native {
             quit_item.setEnabled(true);
             menu.addItem(&quit_item);
 
-            status_item.setMenu(Some(&menu));
+            // 默认不静态挂载 menu，通过覆盖 NSView 响应层精准区分左键（直接打开主窗口）与右键/Ctrl+左键（弹出菜单）。
+            status_item.setMenu(None);
+            let overlay = SwivoxTrayOverlayView::new(
+                mtm,
+                button.bounds(),
+                status_item.clone(),
+                menu.clone(),
+            );
+            button.addSubview(&overlay);
 
             Ok(Self {
                 status_item,
-                _menu: menu,
+                menu,
+                overlay,
                 show_item,
                 quit_item,
                 _target: target,
                 mtm,
             })
+        }
+
+        pub fn is_ready(&self) -> bool {
+            self.status_item.isVisible()
+        }
+
+        pub fn ensure_visible(&self) {
+            self.status_item.setVisible(true);
         }
 
         pub fn rect_debug(&self) -> Option<String> {
@@ -194,6 +363,9 @@ mod macos_native {
 
     impl Drop for ManagedTray {
         fn drop(&mut self) {
+            self.menu.setDelegate(None);
+            self.status_item.setMenu(None);
+            self.overlay.removeFromSuperview();
             NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
         }
     }
@@ -207,8 +379,8 @@ pub fn poll_tray_actions() -> Vec<TrayAction> {
     macos_native::drain_actions()
 }
 
-#[cfg(not(target_os = "macos"))]
-mod cross_platform {
+#[cfg(windows)]
+mod windows_tray {
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -226,7 +398,7 @@ mod cross_platform {
             let quit_item = MenuItem::with_id(TRAY_MENU_QUIT, t("退出程序"), true, None);
             let tray_menu = Menu::with_items(&[&show_item, &quit_item])?;
             let (mut rgba, width, height) = decode_brand_tray_rgba()?;
-            // 非 macOS 平台无系统级模板染色，将透明底单色 Alpha 图元染为高对比度亮白以兼容深色任务栏。
+            // Windows 无系统级模板染色，将透明底单色 Alpha 图元染为高对比度亮白以兼容深色任务栏。
             for px in rgba.chunks_exact_mut(4) {
                 if px[3] > 0 {
                     px[0] = 248;
@@ -240,8 +412,9 @@ mod cross_platform {
                 .with_menu(Box::new(tray_menu))
                 .with_tooltip("Swivox")
                 .with_icon(icon)
-                // Windows/Linux 标准托盘交互：左键点击直接恢复主窗口，右键弹出菜单（显示主窗口 / 退出程序）。
+                // Windows 标准托盘交互：左键点击直接恢复主窗口，右键弹出菜单（显示主窗口 / 退出程序）。
                 .with_menu_on_left_click(false)
+                .with_menu_on_right_click(true)
                 .build()?;
 
             Ok(Self {
@@ -249,6 +422,15 @@ mod cross_platform {
                 show_item,
                 quit_item,
             })
+        }
+
+        pub fn is_ready(&self) -> bool {
+            self._tray.rect().is_some()
+        }
+
+        /// 开机早于 `explorer.exe` 就绪时重试 `Shell_NotifyIconW(NIM_ADD)`，避免托盘图标丢失。
+        pub fn ensure_visible(&self) {
+            let _ = self._tray.set_visible(true);
         }
 
         pub fn rect_debug(&self) -> Option<String> {
@@ -292,8 +474,184 @@ mod cross_platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub use cross_platform::{ManagedTray, poll_tray_actions};
+#[cfg(windows)]
+pub use windows_tray::{ManagedTray, poll_tray_actions};
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+mod linux_tray {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    use super::{TRAY_MENU_QUIT, TRAY_MENU_SHOW, TrayAction, decode_brand_tray_rgba, t};
+
+    enum LinuxTrayCmd {
+        RefreshLabels { show: String, quit: String },
+        EnsureVisible,
+        Shutdown,
+    }
+
+    pub struct ManagedTray {
+        cmd_tx: mpsc::Sender<LinuxTrayCmd>,
+    }
+
+    impl ManagedTray {
+        pub fn install() -> anyhow::Result<Self> {
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<LinuxTrayCmd>();
+            let initial_show = t("显示主窗口");
+            let initial_quit = t("退出程序");
+
+            // GPUI 在 Linux 下运行 Wayland/X11 calloop 而不初始化 GTK；
+            // `tray-icon` (libappindicator + gtk) 必须在独立 GTK 线程中完成 `gtk::init()` 与 `gtk::main()` 才能显示并响应点击。
+            std::thread::Builder::new()
+                .name("swivox-linux-tray".to_string())
+                .spawn(move || {
+                    if let Err(err) = gtk::init() {
+                        let _ = ready_tx.send(Err(format!("gtk::init failed: {err}")));
+                        return;
+                    }
+
+                    let build_result: Result<_, String> = (|| {
+                        let show_item =
+                            MenuItem::with_id(TRAY_MENU_SHOW, initial_show, true, None);
+                        let quit_item =
+                            MenuItem::with_id(TRAY_MENU_QUIT, initial_quit, true, None);
+                        let tray_menu = Menu::with_items(&[&show_item, &quit_item])
+                            .map_err(|e| e.to_string())?;
+                        let (mut rgba, width, height) =
+                            decode_brand_tray_rgba().map_err(|e| e.to_string())?;
+                        for px in rgba.chunks_exact_mut(4) {
+                            if px[3] > 0 {
+                                px[0] = 248;
+                                px[1] = 250;
+                                px[2] = 255;
+                            }
+                        }
+                        let icon =
+                            Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())?;
+
+                        let tray = TrayIconBuilder::new()
+                            .with_id("swivox")
+                            .with_menu(Box::new(tray_menu))
+                            .with_tooltip("Swivox")
+                            .with_icon(icon)
+                            .with_menu_on_left_click(false)
+                            .with_menu_on_right_click(true)
+                            .build()
+                            .map_err(|e| e.to_string())?;
+
+                        Ok((tray, show_item, quit_item))
+                    })();
+
+                    let (tray, show_item, quit_item) = match build_result {
+                        Ok(bundle) => {
+                            let _ = ready_tx.send(Ok(()));
+                            bundle
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let tray_slot = Rc::new(RefCell::new(Some(tray)));
+                    let tray_for_loop = tray_slot.clone();
+                    gtk::glib::timeout_add_local(Duration::from_millis(120), move || {
+                        while let Ok(cmd) = cmd_rx.try_recv() {
+                            match cmd {
+                                LinuxTrayCmd::RefreshLabels { show, quit } => {
+                                    show_item.set_text(show);
+                                    quit_item.set_text(quit);
+                                }
+                                LinuxTrayCmd::EnsureVisible => {
+                                    if let Some(ref tray) = *tray_for_loop.borrow() {
+                                        let _ = tray.set_visible(true);
+                                    }
+                                }
+                                LinuxTrayCmd::Shutdown => {
+                                    tray_for_loop.borrow_mut().take();
+                                    gtk::main_quit();
+                                    return gtk::glib::ControlFlow::Break;
+                                }
+                            }
+                        }
+                        gtk::glib::ControlFlow::Continue
+                    });
+
+                    gtk::main();
+                })?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Self { cmd_tx }),
+                Ok(Err(err)) => anyhow::bail!("Linux 托盘初始化失败：{err}"),
+                Err(err) => anyhow::bail!("等待 Linux GTK 托盘线程就绪超时：{err}"),
+            }
+        }
+
+        pub fn is_ready(&self) -> bool {
+            true
+        }
+
+        pub fn ensure_visible(&self) {
+            let _ = self.cmd_tx.send(LinuxTrayCmd::EnsureVisible);
+        }
+
+        pub fn rect_debug(&self) -> Option<String> {
+            Some("linux-gtk-appindicator".to_string())
+        }
+
+        pub fn refresh_labels(&self) {
+            let _ = self.cmd_tx.send(LinuxTrayCmd::RefreshLabels {
+                show: t("显示主窗口"),
+                quit: t("退出程序"),
+            });
+        }
+    }
+
+    impl Drop for ManagedTray {
+        fn drop(&mut self) {
+            let _ = self.cmd_tx.send(LinuxTrayCmd::Shutdown);
+        }
+    }
+
+    pub fn poll_tray_actions() -> Vec<TrayAction> {
+        let mut actions = Vec::new();
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == MenuId::new(TRAY_MENU_SHOW) {
+                actions.push(TrayAction::ShowMainWindow);
+            } else if event.id == MenuId::new(TRAY_MENU_QUIT) {
+                actions.push(TrayAction::QuitApp);
+            }
+        }
+        let mut requested_show = actions.contains(&TrayAction::ShowMainWindow);
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            let is_left_activate = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if is_left_activate && !requested_show {
+                requested_show = true;
+                actions.push(TrayAction::ShowMainWindow);
+            }
+        }
+        actions
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub use linux_tray::{ManagedTray, poll_tray_actions};
 
 #[cfg(any(not(target_os = "macos"), test))]
 pub fn decode_brand_tray_rgba() -> anyhow::Result<(Vec<u8>, u32, u32)> {
@@ -351,6 +709,14 @@ mod tests {
         }
         assert!(min_x >= 4 && max_x <= 27, "unexpected x bounds: {min_x}..={max_x}");
         assert!(min_y >= 4 && max_y <= 28, "unexpected y bounds: {min_y}..={max_y}");
+    }
+
+    #[test]
+    fn left_click_opens_window_and_right_click_opens_menu() {
+        assert!(!is_context_menu_click(false, false));
+        assert!(is_context_menu_click(true, false));
+        assert!(is_context_menu_click(false, true));
+        assert!(is_context_menu_click(true, true));
     }
 
     #[cfg(target_os = "macos")]

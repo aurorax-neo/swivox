@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod argo_crypt;
+pub mod autostart;
 pub mod mcp;
 pub mod oauth;
 pub mod process;
@@ -43,11 +44,16 @@ use crate::accounts::{
     bind_runtime_plugin_dir, capture_live_gemini_app_session_now, effective_dot_gemini_dir,
     effective_gemini_accounts_path, effective_proxy_for_gemini_account,
     effective_quota_proxy_for_gemini_account, ensure_fresh_gemini_account_token, load_gemini_state,
-    reset_active_account_session_vault, set_gemini_proxy_bridge_dns_enabled,
-    set_gemini_proxy_bridge_mode, sync_or_capture_live_gemini_session_detailed,
-    sync_running_proxy_bridge_for_current_state, update_cached_quota_from_lamplighter,
+    reset_active_account_session_vault, set_gemini_disable_autostart,
+    set_gemini_proxy_bridge_dns_enabled, set_gemini_proxy_bridge_mode,
+    sync_or_capture_live_gemini_session_detailed, sync_running_proxy_bridge_for_current_state,
+    update_cached_quota_from_lamplighter,
 };
 use crate::argo_crypt::gemini_safe_storage_available_silent;
+use crate::autostart::{
+    apply_disable_gemini_autostart, enforce_gemini_autostart_guard_if_enabled,
+    inspect_gemini_autostart_status,
+};
 use crate::mcp::{GeminiMcpServerEntry, GeminiMcpSnapshot};
 use crate::process::discover_gemini_installation;
 use crate::proxy_bridge::{
@@ -643,12 +649,10 @@ pub fn build_standard_gemini_accounts_snapshot() -> StandardAccountsSnapshot {
         .map(|acc| map_gemini_account_to_standard(acc, &state, live_owner_id.as_deref()))
         .collect();
 
-    let custom_cards = vec![build_gemini_proxy_bridge_custom_card(
-        &state,
-        &eff_proxy,
-        &pb,
-        live_owner_id.as_deref(),
-    )];
+    let custom_cards = vec![
+        build_gemini_proxy_bridge_custom_card(&state, &eff_proxy, &pb, live_owner_id.as_deref()),
+        build_gemini_autostart_guard_custom_card(&state),
+    ];
 
     StandardAccountsSnapshot {
         active_account_id: state.active_account_id.clone(),
@@ -1111,6 +1115,147 @@ fn build_gemini_proxy_bridge_custom_card(
     }
 }
 
+fn build_gemini_autostart_guard_custom_card(state: &GeminiPluginState) -> StandardCustomCard {
+    let status = inspect_gemini_autostart_status(
+        state.disable_gemini_autostart,
+        Some(&state.custom_app_path),
+    );
+    let mut badges = Vec::new();
+    if state.disable_gemini_autostart {
+        if status.autostart_active {
+            badges.push(("守护已开 · 待清理残留".to_string(), "warn".to_string()));
+        } else {
+            badges.push(("已禁止自启动".to_string(), "good".to_string()));
+        }
+    } else if status.autostart_active {
+        badges.push(("系统自启动活跃".to_string(), "warn".to_string()));
+    } else {
+        badges.push(("未开启守护".to_string(), "secondary".to_string()));
+    }
+    if status.launcher_running {
+        badges.push(("后台启动器运行中".to_string(), "info".to_string()));
+    }
+
+    let login_item_desc = match status.system_login_item_status.as_deref() {
+        Some(raw) => match raw.trim().to_ascii_uppercase().as_str() {
+            "ENABLED" => "已注册开机自启 (ENABLED)".to_string(),
+            "REQUIRES_APPROVAL" => "待系统设置审批 (REQUIRES_APPROVAL)".to_string(),
+            "NOT_REGISTERED" => "已注销 (NOT_REGISTERED)".to_string(),
+            "NOT_FOUND" => "未注册 (NOT_FOUND)".to_string(),
+            other => other.to_string(),
+        },
+        None => {
+            if status.external_autostart_entries.is_empty() {
+                "未检测到活跃开机启动项".to_string()
+            } else {
+                format!(
+                    "检测到 {} 项外部自启动条目",
+                    status.external_autostart_entries.len()
+                )
+            }
+        }
+    };
+
+    let pref_desc = match (
+        status.pref_login_item_enabled,
+        status.pref_pending_registration,
+        status.pref_completed_initial_registration,
+    ) {
+        (Some(false), Some(false) | None, Some(true)) => {
+            "✓ 已锁止（loginItemEnabled=false，禁止首次自动注册）".to_string()
+        }
+        (None, None, None) => {
+            if cfg!(target_os = "macos") {
+                "未初始化（开启后将写入防自动注册锁止偏好）".to_string()
+            } else {
+                "通过用户级系统启动项检测与清理生效".to_string()
+            }
+        }
+        (en, pend, init) => format!(
+            "loginItemEnabled={} · pending={} · initialDone={}",
+            en.map(|b| if b { "true" } else { "false" })
+                .unwrap_or("unset"),
+            pend.map(|b| if b { "true" } else { "false" })
+                .unwrap_or("false"),
+            init.map(|b| if b { "true" } else { "false" })
+                .unwrap_or("false"),
+        ),
+    };
+
+    let mut info_rows = vec![
+        (
+            "禁止自启动守护".to_string(),
+            if state.disable_gemini_autostart {
+                "✓ 已开启（启动 / 切号 / 停止客户端时自动锁止并拦截反弹注册）".to_string()
+            } else {
+                "未开启（允许 Gemini 客户端自行管理登录启动项）".to_string()
+            },
+        ),
+        ("系统登录项状态".to_string(), login_item_desc),
+        ("客户端自启偏好".to_string(), pref_desc),
+        (
+            "后台启动器进程".to_string(),
+            if status.launcher_running {
+                "运行中（GeminiAppLauncher 后台驻留进程）".to_string()
+            } else {
+                "未运行".to_string()
+            },
+        ),
+    ];
+    if !status.external_autostart_entries.is_empty() {
+        info_rows.push((
+            "外部自启动条目".to_string(),
+            status.external_autostart_entries.join(" · "),
+        ));
+    }
+
+    let actions = vec![
+        StandardCustomActionSpec {
+            action_id: "toggle_disable_gemini_autostart".to_string(),
+            label_zh: if state.disable_gemini_autostart {
+                "关闭禁止自启动".to_string()
+            } else {
+                "开启禁止自启动".to_string()
+            },
+            label_en: if state.disable_gemini_autostart {
+                "Disable Autostart Block".to_string()
+            } else {
+                "Enable Autostart Block".to_string()
+            },
+            variant: if state.disable_gemini_autostart {
+                "outline".to_string()
+            } else {
+                "primary".to_string()
+            },
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        },
+        StandardCustomActionSpec {
+            action_id: "enforce_disable_gemini_autostart".to_string(),
+            label_zh: "立即清理并禁止".to_string(),
+            label_en: "Clean & Block Now".to_string(),
+            variant: "secondary".to_string(),
+            confirm_title_zh: None,
+            confirm_title_en: None,
+            confirm_body_zh: None,
+            confirm_body_en: None,
+        },
+    ];
+
+    StandardCustomCard {
+        id: "gemini-autostart-guard".to_string(),
+        title_zh: "禁止 Gemini 开机自启动".to_string(),
+        title_en: "Disable Gemini Autostart".to_string(),
+        subtitle_zh: "无需修改安装包签名，通过原生登录项注销通知、共享偏好锁止与用户级自启动目录清理，彻底阻止 Gemini 及其后台启动器在系统登录时自动拉起。".to_string(),
+        subtitle_en: "Blocks Gemini and its background launcher from auto-starting at login without altering signed app bundles, combining native login-item unregistration, preference locking, and user autostart cleanup.".to_string(),
+        badges,
+        info_rows,
+        actions,
+    }
+}
+
 fn map_gemini_quota_to_lamplighter_groups(
     snap: &GeminiQuotaSnapshot,
 ) -> Vec<StandardLamplighterQuotaGroup> {
@@ -1326,6 +1471,8 @@ fn is_mutating_lifecycle_rpc(method: &str, params: &Value) -> bool {
                 | "sync_proxy_bridge_slot"
                 | "toggle_proxy_bridge_auto"
                 | "toggle_proxy_bridge_dns"
+                | "toggle_disable_gemini_autostart"
+                | "enforce_disable_gemini_autostart"
         ),
         _ => false,
     }
@@ -1411,10 +1558,15 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 })?)
             }
             "host.stop" => {
-                let custom_path = load_gemini_state().custom_app_path;
+                let state_before = load_gemini_state();
+                let custom_path = state_before.custom_app_path;
+                let guard_autostart = state_before.disable_gemini_autostart;
                 let (cnt, stopped_bridge) = tokio::task::spawn_blocking(move || {
                     let c = crate::process::stop_gemini_app(Some(&custom_path))?;
                     let b = stop_managed_proxy_bridge().unwrap_or(false);
+                    if guard_autostart {
+                        enforce_gemini_autostart_guard_if_enabled(true, Some(&custom_path), true);
+                    }
                     Ok::<(usize, bool), anyhow::Error>((c, b))
                 })
                 .await??;
@@ -2184,6 +2336,92 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                         Ok(serde_json::to_value(StandardActionResult {
                             message_zh: msg_zh,
                             message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "toggle_disable_gemini_autostart" => {
+                        let cur = load_gemini_state();
+                        let next_enabled = !cur.disable_gemini_autostart;
+                        let updated = set_gemini_disable_autostart(next_enabled)?;
+                        let (msg_zh, msg_en) = if next_enabled {
+                            let custom_path = updated.custom_app_path.clone();
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                apply_disable_gemini_autostart(true, Some(&custom_path), true)
+                            })
+                            .await??;
+                            let mut parts_zh = vec!["已开启「禁止 Gemini 自启动」守护".to_string()];
+                            if outcome.prefs_updated {
+                                parts_zh.push("已锁止客户端自启偏好".to_string());
+                            }
+                            if outcome.unregistered_login_item {
+                                parts_zh.push("已下发系统登录项注销指令".to_string());
+                            }
+                            if outcome.stopped_launcher_pids > 0 {
+                                parts_zh.push(format!(
+                                    "已停止 {} 个后台启动器进程",
+                                    outcome.stopped_launcher_pids
+                                ));
+                            }
+                            if !outcome.removed_external_entries.is_empty() {
+                                parts_zh.push(format!(
+                                    "已清理 {} 项外部自启条目",
+                                    outcome.removed_external_entries.len()
+                                ));
+                            }
+                            (
+                                format!("{}。", parts_zh.join("，")),
+                                "Enabled Gemini autostart block and cleared active login items."
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "已关闭「禁止 Gemini 自启动」自动守护（不会擅自开启开机自启，后续由 Gemini 客户端自行管理）。"
+                                    .to_string(),
+                                "Disabled Gemini autostart guard (Gemini can now manage its own login item setting)."
+                                    .to_string(),
+                            )
+                        };
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: msg_zh,
+                            message_en: msg_en,
+                            accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
+                            detect: Some(provider.detect_host_installation()),
+                        })?)
+                    }
+                    "enforce_disable_gemini_autostart" => {
+                        let cur = load_gemini_state();
+                        let custom_path = cur.custom_app_path.clone();
+                        let guard_enabled = cur.disable_gemini_autostart;
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            apply_disable_gemini_autostart(guard_enabled, Some(&custom_path), true)
+                        })
+                        .await??;
+                        let mut parts_zh = vec!["已执行 Gemini 自启动清理与禁止".to_string()];
+                        if outcome.prefs_updated {
+                            parts_zh.push("已锁止防注册偏好".to_string());
+                        }
+                        if outcome.unregistered_login_item {
+                            parts_zh.push("已注销系统登录项".to_string());
+                        }
+                        if outcome.stopped_launcher_pids > 0 {
+                            parts_zh.push(format!(
+                                "已停止 {} 个后台启动器进程",
+                                outcome.stopped_launcher_pids
+                            ));
+                        }
+                        if !outcome.removed_external_entries.is_empty() {
+                            parts_zh.push(format!(
+                                "已清理 {} 项外部自启条目",
+                                outcome.removed_external_entries.len()
+                            ));
+                        }
+                        if !outcome.status.autostart_active && !outcome.status.launcher_running {
+                            parts_zh.push("当前已无活跃自启动项".to_string());
+                        }
+                        Ok(serde_json::to_value(StandardActionResult {
+                            message_zh: format!("{}。", parts_zh.join("，")),
+                            message_en: "Cleaned and blocked Gemini autostart entries.".to_string(),
                             accounts_snapshot: Some(build_standard_gemini_accounts_snapshot()),
                             detect: Some(provider.detect_host_installation()),
                         })?)
@@ -3199,5 +3437,43 @@ mod tests {
                 .any(|s| s.id == "my-gemini-skill" && s.enabled)
         );
         set_gemini_skills_roots_for_tests(prev);
+    }
+
+    #[test]
+    fn gemini_autostart_guard_state_persists_and_exposes_enhance_card() {
+        let tmp = TempDir::new().unwrap();
+        let acc_path = tmp.path().join("accounts.json");
+        let prev = crate::accounts::set_gemini_accounts_path_for_tests(Some(acc_path));
+
+        let initial = load_gemini_state();
+        assert!(!initial.disable_gemini_autostart);
+        let card_off = super::build_gemini_autostart_guard_custom_card(&initial);
+        assert_eq!(card_off.id, "gemini-autostart-guard");
+        assert!(
+            card_off
+                .actions
+                .iter()
+                .any(|a| a.action_id == "toggle_disable_gemini_autostart" && a.variant == "primary")
+        );
+        assert!(
+            card_off
+                .actions
+                .iter()
+                .any(|a| a.action_id == "enforce_disable_gemini_autostart")
+        );
+
+        let updated = crate::accounts::set_gemini_disable_autostart(true).unwrap();
+        assert!(updated.disable_gemini_autostart);
+        assert!(load_gemini_state().disable_gemini_autostart);
+
+        let card_on = super::build_gemini_autostart_guard_custom_card(&updated);
+        assert!(
+            card_on
+                .actions
+                .iter()
+                .any(|a| a.action_id == "toggle_disable_gemini_autostart" && a.variant == "outline")
+        );
+
+        crate::accounts::set_gemini_accounts_path_for_tests(prev);
     }
 }

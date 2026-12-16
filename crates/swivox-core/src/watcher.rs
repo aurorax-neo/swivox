@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -17,9 +17,25 @@ const LAUNCHER_WAIT_BACKOFF_MAX_MS: u64 = 1_000;
 const LAUNCHER_FORCE_KILL_GRACE_MS: u64 = 2_000;
 pub const WATCHER_RUN_NAME: &str = "SwivoxWatcher";
 pub const WATCHER_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const WATCHER_STARTUP_APPROVED_RUN_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+pub const WATCHER_STARTUP_APPROVED_FOLDER_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
 pub const WATCHER_STARTUP_SHORTCUT_NAME: &str = "SwivoxWatcher.lnk";
 /// macOS 开机启动用的 LaunchAgent 标签；plist 文件名即 `<标签>.plist`。
 pub const MACOS_WATCHER_LABEL: &str = "com.swivox.app.watcher";
+/// Linux XDG Autostart `.desktop` 文件名（写入 `$XDG_CONFIG_HOME/autostart/`）。
+pub const LINUX_AUTOSTART_FILE_NAME: &str = "swivox.desktop";
+
+/// 解析 Windows 任务管理器 `Explorer\StartupApproved\*` 的 `REG_BINARY` 状态字节。
+///
+/// Windows 约定首字节低位为偶数（常见 `0x02` / `0x06`）表示允许自启，
+/// 为奇数且 `>= 0x03`（常见 `0x03` / `0x07`）表示用户已在任务管理器中禁用该启动项。
+pub fn windows_startup_approved_is_disabled(bytes: &[u8]) -> bool {
+    bytes
+        .first()
+        .is_some_and(|first| *first >= 0x03 && (*first & 0x01) == 0x01)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatcherInstallPlan {
@@ -62,19 +78,102 @@ pub fn disable_watcher() -> std::io::Result<()> {
     disable_watcher_at(&crate::paths::default_app_state_dir())
 }
 
-/// 开关式开机启动：开启时确保「已注册 + 未禁用」，关闭时确保「已注销 + 已禁用」。
+/// 开关式开机启动：开启时始终幂等刷新「登记路径 + 清除禁用标记」，关闭时确保「已注销 + 已禁用」。
 /// 关闭时额外写禁用标记，是为了让「注销失败但仍残留的登记」也不会在下次登录打开界面。
 pub fn set_watcher_enabled(enabled: bool, launcher_path: &Path, debug_port: u16) -> anyhow::Result<()> {
     if enabled {
-        if !watcher_is_installed() {
-            install_watcher(launcher_path, debug_port)?;
-        }
+        // 无论是否已存在旧登记，开启时始终幂等覆写，确保应用移动/升级后的路径以及 Windows 任务管理器禁用位被同步修复。
+        install_watcher(launcher_path, debug_port)?;
         enable_watcher()?;
     } else {
         disable_watcher()?;
         uninstall_watcher()?;
     }
     Ok(())
+}
+
+/// 判断给定可执行路径是否适合作为持久开机自启目标（排除开发期构建目录与临时挂载目录，防止覆盖正式安装路径）。
+pub fn is_stable_autostart_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("/target/debug/")
+        || lower.contains("/target/release/")
+        || lower.contains("/.mount_")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/private/tmp/")
+        || lower.starts_with("/var/folders/")
+        || lower.contains("/app/local/temp/")
+        || lower.contains("/appdata/local/temp/")
+    {
+        return false;
+    }
+    true
+}
+
+/// 若当前已开启登录自启且运行中的正式安装路径与已登记路径不一致，则自动刷新开机自启项，修复应用移动/升级后自启失效问题。
+pub fn sync_installed_watcher_path_if_needed(
+    launcher_path: &Path,
+    debug_port: u16,
+) -> anyhow::Result<bool> {
+    if default_watcher_disabled_flag().exists() || !watcher_is_installed() {
+        return Ok(false);
+    }
+    if !is_stable_autostart_executable(launcher_path) {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
+            return Ok(false);
+        };
+        let expected = macos_launch_agent_plist(launcher_path);
+        let current = std::fs::read_to_string(macos_launch_agent_path_at(&home)).ok();
+        if current.as_deref() == Some(expected.as_str()) {
+            return Ok(false);
+        }
+        install_watcher(launcher_path, debug_port)?;
+        return Ok(true);
+    }
+
+    #[cfg(windows)]
+    {
+        let plan = build_watcher_install_plan(launcher_path.to_path_buf(), debug_port);
+        let current_run = crate::windows_integration::read_current_user_string_values(WATCHER_RUN_KEY)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(name, _)| name == WATCHER_RUN_NAME)
+            .and_then(|(_, val)| val);
+        let has_legacy_shortcut = startup_shortcut_path().is_some_and(|p| p.is_file());
+        if current_run.as_deref() == Some(plan.run_value.as_str()) && !has_legacy_shortcut {
+            return Ok(false);
+        }
+        install_watcher(launcher_path, debug_port)?;
+        return Ok(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(config_home) = linux_xdg_config_home() else {
+            return Ok(false);
+        };
+        let expected = linux_autostart_desktop_entry(launcher_path);
+        let current = std::fs::read_to_string(linux_autostart_desktop_path_at(&config_home)).ok();
+        if current.as_deref() == Some(expected.as_str()) {
+            return Ok(false);
+        }
+        install_watcher(launcher_path, debug_port)?;
+        return Ok(true);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (launcher_path, debug_port);
+        Ok(false)
+    }
 }
 
 /// LaunchAgent 的 plist 路径：`<home>/Library/LaunchAgents/<label>.plist`。
@@ -84,7 +183,7 @@ pub fn macos_launch_agent_path_at(home: &Path) -> PathBuf {
         .join(format!("{MACOS_WATCHER_LABEL}.plist"))
 }
 
-/// 登录时由 launchd 自动加载的 plist。只登记 `--autostart`，界面照旧要用户自己点启动。
+/// 登录时由 launchd 自动加载的 plist。只登记 `--autostart`，由用户「启动到托盘」偏好决定是否静默驻留。
 pub fn macos_launch_agent_plist(launcher_path: &Path) -> String {
     let executable = xml_escape(&launcher_path.to_string_lossy());
     format!(
@@ -101,6 +200,8 @@ pub fn macos_launch_agent_plist(launcher_path: &Path) -> String {
   </array>
   <key>RunAtLoad</key>
   <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>ProcessType</key>
   <string>Interactive</string>
 </dict>
@@ -142,6 +243,104 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// 按 FreeDesktop Desktop Entry 规范转义 `Exec=` 中的双引号参数值。
+fn desktop_exec_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '`' => out.push_str("\\`"),
+            '$' => out.push_str("\\$"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Linux XDG Autostart `.desktop` 文件路径：`<config_home>/autostart/swivox.desktop`。
+pub fn linux_autostart_desktop_path_at(config_home: &Path) -> PathBuf {
+    config_home.join("autostart").join(LINUX_AUTOSTART_FILE_NAME)
+}
+
+/// 生成 Linux XDG Autostart `.desktop` 配置内容（兼容 GNOME / KDE / Xfce / Hyprland / Sway）。
+pub fn linux_autostart_desktop_entry(launcher_path: &Path) -> String {
+    let escaped = desktop_exec_escape(&launcher_path.to_string_lossy());
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name=Swivox\n\
+Comment=Swivox AI Workspace Manager\n\
+Exec=\"{escaped}\" --autostart\n\
+Terminal=false\n\
+Hidden=false\n\
+X-GNOME-Autostart-enabled=true\n\
+StartupNotify=false\n"
+    )
+}
+
+/// 写入 Linux XDG Autostart `.desktop` 文件。
+pub fn write_linux_autostart_at(config_home: &Path, launcher_path: &Path) -> std::io::Result<PathBuf> {
+    let path = linux_autostart_desktop_path_at(config_home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, linux_autostart_desktop_entry(launcher_path))?;
+    Ok(path)
+}
+
+/// 移除 Linux XDG Autostart `.desktop` 文件（幂等）。
+pub fn remove_linux_autostart_at(config_home: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(linux_autostart_desktop_path_at(config_home)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// 判断 Linux XDG Autostart `.desktop` 是否处于已启用状态（文件存在且未被 `Hidden=true` 或 `X-GNOME-Autostart-enabled=false` 禁用）。
+pub fn linux_autostart_installed_at(config_home: &Path) -> bool {
+    let path = linux_autostart_desktop_path_at(config_home);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut has_exec = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("Hidden") && value.eq_ignore_ascii_case("true") {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("X-GNOME-Autostart-enabled")
+                && value.eq_ignore_ascii_case("false")
+            {
+                return false;
+            }
+            if key == "Exec" && !value.is_empty() {
+                has_exec = true;
+            }
+        }
+    }
+    has_exec
+}
+
+#[cfg(target_os = "linux")]
+fn linux_xdg_config_home() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg));
+    }
+    directories::BaseDirs::new().map(|dirs| dirs.config_dir().to_path_buf())
+}
+
 #[cfg(target_os = "macos")]
 fn macos_launch_agent_path() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| macos_launch_agent_path_at(dirs.home_dir()))
@@ -150,7 +349,7 @@ fn macos_launch_agent_path() -> Option<PathBuf> {
 pub fn watcher_is_installed() -> bool {
     #[cfg(windows)]
     {
-        let registered =
+        let run_present =
             crate::windows_integration::read_current_user_string_values(WATCHER_RUN_KEY)
                 .unwrap_or_default()
                 .iter()
@@ -158,13 +357,34 @@ pub fn watcher_is_installed() -> bool {
                     name == WATCHER_RUN_NAME
                         && value.as_ref().is_some_and(|value| !value.is_empty())
                 });
-        registered || startup_shortcut_path().is_some_and(|path| path.is_file())
+        let run_approved = !crate::windows_integration::read_current_user_binary_value(
+            WATCHER_STARTUP_APPROVED_RUN_KEY,
+            WATCHER_RUN_NAME,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| windows_startup_approved_is_disabled(&bytes));
+
+        let shortcut_present = startup_shortcut_path().is_some_and(|path| path.is_file());
+        let shortcut_approved = !crate::windows_integration::read_current_user_binary_value(
+            WATCHER_STARTUP_APPROVED_FOLDER_KEY,
+            WATCHER_STARTUP_SHORTCUT_NAME,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| windows_startup_approved_is_disabled(&bytes));
+
+        (run_present && run_approved) || (shortcut_present && shortcut_approved)
     }
     #[cfg(target_os = "macos")]
     {
         macos_launch_agent_path().is_some_and(|path| path.is_file())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_xdg_config_home().is_some_and(|config_home| linux_autostart_installed_at(&config_home))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
     }
@@ -827,14 +1047,28 @@ pub fn process_id_is_running(_process_id: u32) -> Option<bool> {
 
 #[cfg(windows)]
 pub fn install_watcher(launcher_path: &Path, debug_port: u16) -> anyhow::Result<()> {
+    if !launcher_path.is_file() {
+        anyhow::bail!("找不到 Swivox 可执行文件：{}", launcher_path.display());
+    }
     let plan = build_watcher_install_plan(launcher_path.to_path_buf(), debug_port);
+    // 仅登记 HKCU\...\Run 单一入口并清除旧任务管理器禁用位与历史 Startup 快捷方式，
+    // 彻底避免登录时触发双实例竞争弹出主窗口，也不在勾选开关时额外拉起新进程。
     crate::windows_integration::set_current_user_string_value(
         WATCHER_RUN_KEY,
         &plan.run_value_name,
         &plan.run_value,
     )?;
-    create_startup_shortcut(launcher_path, &plan.shortcut_arguments)?;
-    spawn_launcher(launcher_path, debug_port);
+    let _ = crate::windows_integration::delete_current_user_value(
+        WATCHER_STARTUP_APPROVED_RUN_KEY,
+        &plan.run_value_name,
+    );
+    if let Some(shortcut) = startup_shortcut_path() {
+        let _ = std::fs::remove_file(shortcut);
+    }
+    let _ = crate::windows_integration::delete_current_user_value(
+        WATCHER_STARTUP_APPROVED_FOLDER_KEY,
+        WATCHER_STARTUP_SHORTCUT_NAME,
+    );
     Ok(())
 }
 
@@ -850,19 +1084,37 @@ pub fn install_watcher(launcher_path: &Path, _debug_port: u16) -> anyhow::Result
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn install_watcher(launcher_path: &Path, _debug_port: u16) -> anyhow::Result<()> {
+    if !launcher_path.is_file() {
+        anyhow::bail!("找不到 Swivox 可执行文件：{}", launcher_path.display());
+    }
+    let config_home =
+        linux_xdg_config_home().ok_or_else(|| anyhow::anyhow!("无法定位 Linux XDG 配置目录"))?;
+    write_linux_autostart_at(&config_home, launcher_path)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn install_watcher(_launcher_path: &Path, _debug_port: u16) -> anyhow::Result<()> {
-    anyhow::bail!("watcher install is only supported on Windows and macOS")
+    anyhow::bail!("watcher install is only supported on Windows, macOS, and Linux")
 }
 
 #[cfg(windows)]
 pub fn uninstall_watcher() -> anyhow::Result<()> {
     let _ =
         crate::windows_integration::delete_current_user_value(WATCHER_RUN_KEY, WATCHER_RUN_NAME);
+    let _ = crate::windows_integration::delete_current_user_value(
+        WATCHER_STARTUP_APPROVED_RUN_KEY,
+        WATCHER_RUN_NAME,
+    );
     if let Some(shortcut) = startup_shortcut_path() {
         let _ = std::fs::remove_file(shortcut);
     }
-    // 开机项现在打开主界面，不再有独立 watcher/launcher 进程需要停止。
+    let _ = crate::windows_integration::delete_current_user_value(
+        WATCHER_STARTUP_APPROVED_FOLDER_KEY,
+        WATCHER_STARTUP_SHORTCUT_NAME,
+    );
     Ok(())
 }
 
@@ -875,7 +1127,16 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn uninstall_watcher() -> anyhow::Result<()> {
+    let Some(config_home) = linux_xdg_config_home() else {
+        return Ok(());
+    };
+    remove_linux_autostart_at(&config_home)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn uninstall_watcher() -> anyhow::Result<()> {
     Ok(())
 }
@@ -2125,38 +2386,6 @@ fn terminate_and_wait_for_exit(process_ids: Vec<u32>, timeout_ms: u64, interval_
             break;
         }
         std::thread::sleep(Duration::from_millis(interval_ms));
-    }
-}
-
-#[cfg(windows)]
-fn create_startup_shortcut(launcher_path: &Path, arguments: &str) -> anyhow::Result<()> {
-    let Some(shortcut_path) = startup_shortcut_path() else {
-        anyhow::bail!("无法定位 Windows 启动目录")
-    };
-    crate::windows_integration::create_shortcut(&crate::windows_integration::ShortcutSpec {
-        path: shortcut_path,
-        target: launcher_path.to_path_buf(),
-        arguments: arguments.to_string(),
-        working_directory: launcher_path.parent().map(Path::to_path_buf),
-        description: "打开 Swivox 界面".to_string(),
-        icon: None,
-        show_minimized: false,
-    })
-}
-
-#[cfg(windows)]
-fn spawn_launcher(launcher_path: &Path, debug_port: u16) {
-    let command = build_spawn_launcher_command(&launcher_path.to_string_lossy(), debug_port);
-    if let Some((exe, args)) = command.split_first() {
-        let mut command = Command::new(exe);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-        let _ = command.spawn();
     }
 }
 

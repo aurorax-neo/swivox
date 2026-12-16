@@ -1,9 +1,13 @@
+use swivox_core::install::companion_binary_path_from_exe_with_env;
 use swivox_core::watcher::{
-    MACOS_WATCHER_LABEL, build_spawn_launcher_command, build_watcher_install_plan, cdp_listening,
-    codex_process_ids, disable_watcher_at, enable_watcher_at, filter_killable_launcher_processes,
-    macos_launcher_process_names, macos_launch_agent_installed_at, macos_launch_agent_path_at,
-    macos_launch_agent_plist, process_id_is_running, process_ids_still_running,
-    remove_macos_launch_agent_at, should_recover_stale_launcher, watcher_disabled_flag,
+    LINUX_AUTOSTART_FILE_NAME, MACOS_WATCHER_LABEL, build_spawn_launcher_command,
+    build_watcher_install_plan, cdp_listening, codex_process_ids, disable_watcher_at,
+    enable_watcher_at, filter_killable_launcher_processes, is_stable_autostart_executable,
+    linux_autostart_desktop_entry, linux_autostart_desktop_path_at, linux_autostart_installed_at,
+    macos_launch_agent_installed_at, macos_launch_agent_path_at, macos_launch_agent_plist,
+    macos_launcher_process_names, process_id_is_running, process_ids_still_running,
+    remove_linux_autostart_at, remove_macos_launch_agent_at, should_recover_stale_launcher,
+    watcher_disabled_flag, windows_startup_approved_is_disabled, write_linux_autostart_at,
     write_macos_launch_agent_at,
 };
 
@@ -78,6 +82,7 @@ fn macos_launch_agent_registers_the_gui_at_login() {
     assert!(plist.contains(&launcher.to_string_lossy().to_string()));
     assert!(plist.contains("<string>--autostart</string>"));
     assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+    assert!(plist.contains("<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>"));
 
     remove_macos_launch_agent_at(home.path()).unwrap();
     assert!(!macos_launch_agent_installed_at(home.path()));
@@ -350,4 +355,83 @@ fn find_codex_processes_ignores_unrelated_processes() {
     ];
 
     assert!(find_codex_processes_from_snapshot(&processes).is_empty());
+}
+
+#[test]
+fn linux_xdg_autostart_writes_checks_and_removes_desktop_entry() {
+    let config_home = tempfile::tempdir().unwrap();
+    let exe = config_home.path().join("bin/Swivox App$1%.AppImage");
+
+    assert!(!linux_autostart_installed_at(config_home.path()));
+
+    let path = write_linux_autostart_at(config_home.path(), &exe).unwrap();
+    assert_eq!(path, linux_autostart_desktop_path_at(config_home.path()));
+    assert_eq!(
+        path.file_name().unwrap().to_string_lossy(),
+        LINUX_AUTOSTART_FILE_NAME
+    );
+    assert!(linux_autostart_installed_at(config_home.path()));
+
+    let entry = std::fs::read_to_string(&path).unwrap();
+    assert!(entry.contains("Type=Application"));
+    assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+    assert!(entry.contains("Hidden=false"));
+    assert!(entry.contains("Swivox App\\$1%%.AppImage\" --autostart"));
+    assert_eq!(entry, linux_autostart_desktop_entry(&exe));
+
+    // 用户或桌面环境写入 Hidden=true 时，应判定为未开启自启。
+    std::fs::write(&path, entry.replace("Hidden=false", "Hidden=true")).unwrap();
+    assert!(!linux_autostart_installed_at(config_home.path()));
+
+    // 重新写入后立即恢复。
+    write_linux_autostart_at(config_home.path(), &exe).unwrap();
+    assert!(linux_autostart_installed_at(config_home.path()));
+
+    remove_linux_autostart_at(config_home.path()).unwrap();
+    assert!(!linux_autostart_installed_at(config_home.path()));
+    remove_linux_autostart_at(config_home.path()).unwrap();
+}
+
+#[test]
+fn windows_startup_approved_disabled_bit_is_parsed_accurately() {
+    // 0x02 / 0x06 为任务管理器启用状态
+    assert!(!windows_startup_approved_is_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!windows_startup_approved_is_disabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!windows_startup_approved_is_disabled(&[]));
+    // 0x03 / 0x07 为任务管理器禁用状态
+    assert!(windows_startup_approved_is_disabled(&[0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+    assert!(windows_startup_approved_is_disabled(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+}
+
+#[test]
+fn stable_autostart_executable_filters_dev_build_and_temp_mounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev_bin = dir.path().join("target/debug/swivox");
+    std::fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
+    std::fs::write(&dev_bin, b"bin").unwrap();
+    assert!(!is_stable_autostart_executable(&dev_bin));
+
+    let rel_bin = dir.path().join("target/release/swivox");
+    std::fs::create_dir_all(rel_bin.parent().unwrap()).unwrap();
+    std::fs::write(&rel_bin, b"bin").unwrap();
+    assert!(!is_stable_autostart_executable(&rel_bin));
+}
+
+#[test]
+fn companion_binary_prefers_linux_appimage_and_preserves_case_variants() {
+    let mounted = std::path::Path::new("/tmp/.mount_Swivox1234/usr/bin/swivox");
+    assert_eq!(
+        companion_binary_path_from_exe_with_env(
+            mounted,
+            "swivox",
+            Some("/home/user/Applications/Swivox.AppImage"),
+        ),
+        std::path::PathBuf::from("/home/user/Applications/Swivox.AppImage")
+    );
+
+    let cap_win = std::path::Path::new("/opt/Swivox/Swivox");
+    assert_eq!(
+        companion_binary_path_from_exe_with_env(cap_win, "swivox", None),
+        std::path::PathBuf::from("/opt/Swivox/Swivox")
+    );
 }

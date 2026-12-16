@@ -243,6 +243,9 @@ pub struct GeminiPluginState {
     /// macOS `ProxyBridge` 是否启用 DNS 代理配合 `sendDomain` 防 DNS 污染（默认 `true`）。
     #[serde(default = "default_true")]
     pub proxy_bridge_dns_enabled: bool,
+    /// 禁止 Gemini 客户端注册开机自启动与后台登录项守护（开启后自动锁止客户端偏好并注销系统登录项）。
+    #[serde(default)]
+    pub disable_gemini_autostart: bool,
 }
 
 impl Default for GeminiPluginState {
@@ -256,6 +259,7 @@ impl Default for GeminiPluginState {
             launch_proxy_url: String::new(),
             proxy_bridge_mode: default_proxy_bridge_mode(),
             proxy_bridge_dns_enabled: true,
+            disable_gemini_autostart: false,
         }
     }
 }
@@ -968,6 +972,14 @@ pub fn set_gemini_proxy_bridge_dns_enabled(enabled: bool) -> anyhow::Result<Gemi
     Ok(state)
 }
 
+pub fn set_gemini_disable_autostart(enabled: bool) -> anyhow::Result<GeminiPluginState> {
+    let _guard = state_lock().lock().ok();
+    let mut state = load_state_unlocked();
+    state.disable_gemini_autostart = enabled;
+    save_state_unlocked(&state)?;
+    Ok(state)
+}
+
 /// 将指定账号凭据同步写入 `~/.gemini/`（供离线 CLI / Code Mode 辅助进程读取）。
 pub fn sync_account_to_dot_gemini_files(account: &GeminiAccount) -> anyhow::Result<PathBuf> {
     let dir = effective_dot_gemini_dir();
@@ -1302,6 +1314,19 @@ pub async fn launch_active_gemini_client(
         let _ = crate::mcp::ensure_enabled_gemini_mcp_tools_hydrated(Some(&custom_path)).await;
     }
 
+    // 若用户开启了「禁止 Gemini 自启动」增强守护，启动前自动锁止客户端自启偏好并注销反弹登录项。
+    if state_before_launch.disable_gemini_autostart && !is_test_thread_override_active() {
+        let guard_custom_path = custom_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::autostart::enforce_gemini_autostart_guard_if_enabled(
+                true,
+                Some(&guard_custom_path),
+                false,
+            );
+        })
+        .await;
+    }
+
     let mut outcome = tokio::task::spawn_blocking(move || {
         launch_gemini_app(Some(&custom_path), proxy.as_deref(), None, false)
     })
@@ -1446,6 +1471,18 @@ pub async fn switch_gemini_account(
                 }
                 bridge_suffix = format!("（ProxyBridge 未接管：{err}）");
             }
+        }
+
+        if state_after.disable_gemini_autostart && !is_test_thread_override_active() {
+            let guard_custom_path = state_after.custom_app_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::autostart::enforce_gemini_autostart_guard_if_enabled(
+                    true,
+                    Some(&guard_custom_path),
+                    false,
+                );
+            })
+            .await;
         }
 
         let custom_path = state_after.custom_app_path.clone();

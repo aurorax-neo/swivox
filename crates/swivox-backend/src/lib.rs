@@ -154,6 +154,20 @@ pub fn should_skip_autostart(args: impl IntoIterator<Item = String>, disabled: b
     disabled && args.into_iter().any(|arg| arg == "--autostart")
 }
 
+/// 判断当前启动是否为静默/自启动拉起（`--autostart` / `--start-to-tray` / `--minimized`）。
+///
+/// 当此类静默进程撞上已运行的单实例锁（例如 macOS 登录恢复与 LaunchAgent 竞态、或桌面会话恢复与 XDG 自启重叠）时，
+/// 应静默退出，绝不可强行唤醒已驻留托盘的主窗口。
+pub fn is_background_autostart_launch(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter()
+        .any(|arg| matches!(arg.as_str(), "--autostart" | "--start-to-tray" | "--minimized"))
+}
+
+/// 当单实例锁已被占用时，是否应当唤醒已有主窗口。
+pub fn should_focus_existing_on_duplicate(args: impl IntoIterator<Item = String>) -> bool {
+    !is_background_autostart_launch(args)
+}
+
 pub fn install_panic_logger() {
     std::panic::set_hook(Box::new(|panic_info| {
         let payload = panic_info
@@ -208,6 +222,24 @@ pub fn run_startup_housekeeping() {
     }
     if swivox_core::plugin_registry::is_plugin_enabled("codex") {
         commands::sync_bound_official_account_on_startup();
+    }
+    // 若用户已开启登录自启且应用安装路径已更新（如升级/移动目录），自动静默自愈自启登记路径。
+    let autostart_exe =
+        swivox_core::install::companion_binary_path(swivox_core::install::SILENT_BINARY);
+    match swivox_core::watcher::sync_installed_watcher_path_if_needed(&autostart_exe, 9229) {
+        Ok(true) => {
+            let _ = swivox_core::diagnostic_log::append_diagnostic_log(
+                "manager.autostart_path_refreshed",
+                serde_json::json!({ "executable": autostart_exe }),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            let _ = swivox_core::diagnostic_log::append_diagnostic_log(
+                "manager.autostart_path_refresh_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some(root) = swivox_core::install::default_install_root() {
@@ -303,13 +335,17 @@ pub fn acquire_single_instance_guard() -> Option<swivox_core::ports::LoopbackPor
                 std::io::ErrorKind::AddrInUse | std::io::ErrorKind::WouldBlock
             ) =>
         {
+            let focus_existing = should_focus_existing_on_duplicate(std::env::args());
             let _ = swivox_core::diagnostic_log::append_diagnostic_log(
                 "manager.already_running",
                 serde_json::json!({
-                    "guard_port": swivox_core::ports::manager_guard_port()
+                    "guard_port": swivox_core::ports::manager_guard_port(),
+                    "focus_existing": focus_existing
                 }),
             );
-            focus_existing_manager_window();
+            if focus_existing {
+                focus_existing_manager_window();
+            }
             None
         }
         Err(error) => {
@@ -338,7 +374,9 @@ pub fn acquire_single_instance_guard() -> Option<swivox_core::ports::LoopbackPor
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_autostart;
+    use super::{
+        is_background_autostart_launch, should_focus_existing_on_duplicate, should_skip_autostart,
+    };
 
     #[test]
     fn disabling_login_startup_still_allows_opening_the_gui() {
@@ -359,6 +397,28 @@ mod tests {
         assert!(!should_skip_autostart(
             ["swivox", "--autostart"].map(String::from),
             false
+        ));
+    }
+
+    #[test]
+    fn duplicate_autostart_launch_does_not_pop_open_existing_tray_instance() {
+        assert!(is_background_autostart_launch(
+            ["swivox", "--autostart"].map(String::from)
+        ));
+        assert!(is_background_autostart_launch(
+            ["swivox", "--start-to-tray"].map(String::from)
+        ));
+        assert!(is_background_autostart_launch(
+            ["swivox", "--minimized"].map(String::from)
+        ));
+        assert!(!should_focus_existing_on_duplicate(
+            ["swivox", "--autostart"].map(String::from)
+        ));
+        assert!(!should_focus_existing_on_duplicate(
+            ["swivox", "--start-to-tray"].map(String::from)
+        ));
+        assert!(should_focus_existing_on_duplicate(
+            ["swivox"].map(String::from)
         ));
     }
 }

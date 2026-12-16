@@ -24,9 +24,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
-    RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+    REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
@@ -268,6 +268,64 @@ pub fn read_current_user_string_values(
     subkey: &str,
 ) -> anyhow::Result<Vec<(String, Option<String>)>> {
     read_registry_string_values(HKEY_CURRENT_USER, subkey)
+}
+
+/// 读取当前用户注册表下的单个 `REG_BINARY` 键值（如 `Explorer\StartupApproved\Run`）。
+#[cfg(windows)]
+pub fn read_current_user_binary_value(subkey: &str, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let subkey_w = wide_null(subkey);
+    let mut key = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return Ok(None);
+    }
+    let _guard = RegistryKeyGuard(key);
+    let name_w = wide_null(name);
+    let mut value_type = 0u32;
+    let mut data_len = 0u32;
+    if unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut data_len),
+        )
+    }
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if value_type != REG_BINARY.0 || data_len == 0 || data_len > 4096 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; data_len as usize];
+    if unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut data_len),
+        )
+    }
+    .is_err()
+    {
+        return Ok(None);
+    }
+    buf.truncate(data_len as usize);
+    Ok(Some(buf))
 }
 
 #[cfg(windows)]

@@ -1,6 +1,14 @@
 {
-  "generated_at": "2026-12-14T06:11:24.791Z",
+  "generated_at": "2026-12-16T18:49:54.003Z",
   "releases": [
+    {
+      "version": "0.3.1",
+      "date": "2026-12-17",
+      "items": [
+        "**托盘常驻、开机自启动与任务栏图标体验全面修复**： - 重构多平台托盘初始化、可见性保活与开机登录自启注册：统一收敛自启命令行与注册表/启动目录/系统服务项路径同步，补齐 Linux 独立 GTK 托盘事件循环线程与 `.deb` 运行库兼容依赖，修复开启「启动时最小化…",
+        "**Gemini 插件（`swivox-plugin-gemini v0.3.9`）能力升级与稳定性加固**： - **修复客户端无法识别插件配置的 MCP 工具问题**：对齐客户端本地工具元数据存储规范（`inputSchemaJSON` 标准 Base64 编码与实验开…"
+      ]
+    },
     {
       "version": "0.3.0",
       "date": "2026-12-14",
@@ -26,13 +34,6 @@
       "items": [
         "**修复 Antigravity（反重力）`2.34.0+` 上下文监控圆环展示异常**： - 适配 Antigravity `2.34.0+` 移除 `language_server` 命令行 `--csrf_token` 参数的变化，Hub 页面改为同源携带 Sessi…",
         "**大幅提速 Lamplighter（点灯人）手动点火与多账号配额刷新**： - 重构候选模型低延迟分档排序（优先选用 `flash-lite`、`haiku`、`sonnet-*-low` 等低首包延迟模型，规避慢速 `tiered` / `thinking` 模型）； …"
-      ]
-    },
-    {
-      "version": "0.2.3",
-      "date": "2026-11-23",
-      "items": [
-        "**修复 Lamplighter（点灯人）休眠唤醒后自动点火报 `HTTP 401: {` 误触发熔断问题**： - 修复配额轮询通过 `refresh_account_quota` 刷新落盘新 `access_token` 后未同步回写内存凭据的问题，避免同轮自动点火仍携…"
       ]
     }
   ]

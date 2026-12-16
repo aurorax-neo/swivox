@@ -388,7 +388,7 @@ fn main() {
                                     tray.ensure_visible();
                                 }
                                 // 周期性同步 Windows 系统任务栏深浅色变化，实时切换托盘图标深/浅前景色。
-                                if poll_ticks % 12 == 0 {
+                                if poll_ticks.is_multiple_of(12) {
                                     tray.sync_system_theme();
                                 }
                                 if !logged_settled_tray_rect && poll_ticks >= 10 {

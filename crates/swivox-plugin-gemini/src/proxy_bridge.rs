@@ -94,13 +94,21 @@ fn runtime_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn lock_runtime() -> std::sync::MutexGuard<'static, ()> {
+    runtime_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn managed_child_slot() -> &'static Mutex<Option<std::process::Child>> {
     static CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
     CHILD.get_or_init(|| Mutex::new(None))
 }
 
 fn reap_managed_child_if_exited(expected_pid: Option<u32>) -> Option<bool> {
-    let mut guard = managed_child_slot().lock().ok()?;
+    let mut guard = managed_child_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let child = guard.as_mut()?;
     if expected_pid.is_some() && Some(child.id()) != expected_pid {
         return None;
@@ -128,6 +136,26 @@ pub fn current_platform_engine_label() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         "Linux eBPF（插件内置免外挂按进程 Socket 透明代理）"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "ProxyBridge CLI"
+    }
+}
+
+/// 跨平台 ProxyBridge 底层引擎形态描述（英文）。
+pub fn current_platform_engine_label_en() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS NETransparentProxyProvider (Notarized ProxyBridge.app · No-TUN Zero Conflict)"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows WinDivert (Bundled Per-Process Kernel Proxy)"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux eBPF (Bundled Per-Process Socket Transparent Proxy)"
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -204,8 +232,9 @@ pub fn parse_proxy_endpoint(proxy_url: &str) -> anyhow::Result<ParsedProxyEndpoi
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
         bail!("当前代理模式为直连或未配置代理地址，无需启动 ProxyBridge。");
     }
+    let redacted_input = strip_proxy_credentials_raw(trimmed);
     let parsed = Url::parse(trimmed)
-        .with_context(|| format!("代理地址格式非法，无法供 ProxyBridge 解析: {trimmed}"))?;
+        .with_context(|| format!("代理地址格式非法，无法供 ProxyBridge 解析: {redacted_input}"))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     let kind = match scheme.as_str() {
         "http" | "https" => "http".to_string(),
@@ -216,16 +245,16 @@ pub fn parse_proxy_endpoint(proxy_url: &str) -> anyhow::Result<ParsedProxyEndpoi
         .host_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("代理地址缺少主机名: {trimmed}"))?
+        .with_context(|| format!("代理地址缺少主机名: {redacted_input}"))?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
     let port = parsed
         .port_or_known_default()
         .or_else(|| (kind == "socks5").then_some(1080))
-        .with_context(|| format!("代理地址缺少有效端口（1..=65535）: {trimmed}"))?;
+        .with_context(|| format!("代理地址缺少有效端口（1..=65535）: {redacted_input}"))?;
     if port == 0 {
-        bail!("代理端口不能为 0: {trimmed}");
+        bail!("代理端口不能为 0: {redacted_input}");
     }
 
     let username = (!parsed.username().is_empty())
@@ -252,17 +281,7 @@ pub fn parse_proxy_endpoint(proxy_url: &str) -> anyhow::Result<ParsedProxyEndpoi
 }
 
 /// 将任意代理 URL 脱敏为仅含 `scheme://host[:port]` 的展示文本，确保账号密码绝不暴露在界面卡片、通知或探测详情中。
-pub fn redact_proxy_url_for_display(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("direct")
-        || trimmed.eq_ignore_ascii_case("system (direct)")
-    {
-        return trimmed.to_string();
-    }
-    if let Ok(ep) = parse_proxy_endpoint(trimmed) {
-        return ep.redacted_display;
-    }
+fn strip_proxy_credentials_raw(trimmed: &str) -> String {
     if let Ok(mut parsed) = Url::parse(trimmed) {
         let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
@@ -275,6 +294,20 @@ pub fn redact_proxy_url_for_display(raw: &str) -> String {
         return after_at.to_string();
     }
     trimmed.to_string()
+}
+
+pub fn redact_proxy_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("system (direct)")
+    {
+        return trimmed.to_string();
+    }
+    if let Ok(ep) = parse_proxy_endpoint(trimmed) {
+        return ep.redacted_display;
+    }
+    strip_proxy_credentials_raw(trimmed)
 }
 
 /// 构造 macOS `ProxyBridge` 规则的 `processNames` 字段（对齐上游 `AppRulePattern.swift`）。
@@ -1020,7 +1053,7 @@ fn load_managed_runtime() -> Option<ManagedProxyBridgeRuntime> {
 fn save_managed_runtime(rt: &ManagedProxyBridgeRuntime) -> anyhow::Result<()> {
     let path = proxy_bridge_state_path();
     let bytes = serde_json::to_vec_pretty(rt)?;
-    swivox_core::settings::atomic_write(&path, &bytes)
+    swivox_core::settings::atomic_write_private(&path, &bytes)
         .with_context(|| format!("写入 ProxyBridge 状态文件失败: {}", path.display()))
 }
 
@@ -1031,17 +1064,31 @@ fn clear_managed_runtime_file() {
     }
 }
 
-fn read_recent_log_summary() -> (Option<String>, Option<String>, bool, bool) {
-    let path = proxy_bridge_log_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (None, None, false, false);
-    };
+/// 读取日志文件尾部最多 64 KiB 原始字节，避免长驻进程日志体积增长导致重复全量读取。
+fn read_tail_log_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// 清洗 ProxyBridge 日志原始字节（剔除文件偏移竞争残留的 `\0` 空字节与控制字符）并提取最新状态摘要。
+pub fn summarize_proxy_bridge_log_bytes(
+    raw_bytes: &[u8],
+) -> (Option<String>, Option<String>, bool, bool) {
+    let decoded = String::from_utf8_lossy(raw_bytes);
     let mut last_line: Option<String> = None;
     let mut last_error: Option<String> = None;
     let mut awaiting = false;
     let mut ready = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
+    for raw_line in decoded.lines() {
+        let without_nul = raw_line.replace('\0', "");
+        let trimmed = without_nul.trim_matches(|c: char| c.is_whitespace() || c.is_control());
         if trimmed.is_empty() {
             continue;
         }
@@ -1063,6 +1110,14 @@ fn read_recent_log_summary() -> (Option<String>, Option<String>, bool, bool) {
         }
     }
     (last_line, last_error, awaiting, ready)
+}
+
+fn read_recent_log_summary() -> (Option<String>, Option<String>, bool, bool) {
+    let path = proxy_bridge_log_path();
+    let Some(raw_bytes) = read_tail_log_bytes(&path, 64 * 1024) else {
+        return (None, None, false, false);
+    };
+    summarize_proxy_bridge_log_bytes(&raw_bytes)
 }
 
 fn find_cached_installer_path() -> Option<String> {
@@ -1148,7 +1203,7 @@ pub fn inspect_proxy_bridge_status() -> ProxyBridgeStatus {
 
 /// 优雅停止由 Swivox 托管启动的 `ProxyBridge` 进程（先发送 `SIGTERM` 让系统扩展清理规则并停止隧道）。
 pub fn stop_managed_proxy_bridge() -> anyhow::Result<bool> {
-    let _guard = runtime_lock().lock().ok();
+    let _guard = lock_runtime();
     stop_managed_proxy_bridge_unlocked()
 }
 
@@ -1246,7 +1301,7 @@ pub fn ensure_proxy_bridge_for_gemini(
         return Ok(ProxyBridgeStartOutcome::NotInstalled);
     };
 
-    let _guard = runtime_lock().lock().ok();
+    let _guard = lock_runtime();
 
     let use_macos_layout = cfg!(target_os = "macos");
     let process_pattern = if use_macos_layout {
@@ -1310,12 +1365,13 @@ pub fn ensure_proxy_bridge_for_gemini(
         let _ = std::fs::set_permissions(&profile_file, std::fs::Permissions::from_mode(0o600));
     }
 
-    // 将 stdout/stderr 重定向到持久日志文件（绝不使用会被释放的 pipe，避免 macOS CLIRunner.swift 写日志触发 EPIPE 自停）
+    // 将 stdout/stderr 重定向到持久日志文件：
+    // 先 unlink 旧路径彻底解绑可能尚在退出中的旧进程句柄（防止旧文件偏移导致前导 \0 空洞），并以 O_APPEND 原子追加模式打开新文件。
     let log_file_path = proxy_bridge_log_path();
+    let _ = std::fs::remove_file(&log_file_path);
     let log_stdout: File = OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
+        .append(true)
         .open(&log_file_path)
         .with_context(|| format!("创建 ProxyBridge 日志文件失败: {}", log_file_path.display()))?;
     let log_stderr = log_stdout
@@ -1379,14 +1435,12 @@ pub fn ensure_proxy_bridge_for_gemini(
 
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            let log_text = std::fs::read_to_string(&log_file_path).unwrap_or_default();
-            let err_line = log_text
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("未知错误")
-                .to_string();
+            let log_bytes = read_tail_log_bytes(&log_file_path, 64 * 1024).unwrap_or_default();
+            let log_text = String::from_utf8_lossy(&log_bytes).replace('\0', "");
+            let (last_line, last_err, _, _) = summarize_proxy_bridge_log_bytes(&log_bytes);
+            let err_line = last_err
+                .or(last_line)
+                .unwrap_or_else(|| "未知错误".to_string());
             let hint = format_platform_exit_permission_hint(&log_text, &cli_bin);
             bail!(
                 "ProxyBridge 启动后异常退出（exit={}）：{}{}",
@@ -1396,17 +1450,14 @@ pub fn ensure_proxy_bridge_for_gemini(
             );
         }
 
-        if let Ok(log_text) = std::fs::read_to_string(&log_file_path) {
-            if log_text.contains("Redirecting traffic")
-                || log_text.contains("rules applied")
-                || log_text.contains("ProxyBridge started")
-                || log_text.contains("Press Ctrl+C")
-            {
+        if let Some(log_bytes) = read_tail_log_bytes(&log_file_path, 64 * 1024) {
+            let (_, _, is_awaiting, is_ready) = summarize_proxy_bridge_log_bytes(&log_bytes);
+            if is_ready {
                 ready = true;
                 awaiting_approval = false;
                 break;
             }
-            if log_text.contains("waiting for your approval") {
+            if is_awaiting {
                 awaiting_approval = true;
                 break;
             }
@@ -1949,8 +2000,10 @@ pub fn open_proxy_bridge_releases_in_browser() -> anyhow::Result<()> {
 pub struct OAuthConnectivityProbe {
     pub direct_ok: bool,
     pub direct_detail: String,
+    pub direct_detail_en: String,
     pub proxy_ok: Option<bool>,
     pub proxy_detail: Option<String>,
+    pub proxy_detail_en: Option<String>,
 }
 
 pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> OAuthConnectivityProbe {
@@ -1960,21 +2013,33 @@ pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> O
         .no_proxy()
         .timeout(Duration::from_secs(4))
         .build();
-    let (direct_ok, direct_detail) = match direct_client {
+    let (direct_ok, direct_detail, direct_detail_en) = match direct_client {
         Ok(cli) => match cli.head(TARGET_URL).send().await {
-            Ok(resp) => (
-                true,
-                format!("直连/TUN 连通正常（HTTP {}）", resp.status().as_u16()),
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                (
+                    true,
+                    format!("直连/TUN 连通正常（HTTP {code}）"),
+                    format!("Direct/TUN reachable (HTTP {code})"),
+                )
+            }
+            Err(err) => (
+                false,
+                format!("直连超时/受阻（{}）", summarize_reqwest_err(&err)),
+                format!("Direct blocked/timeout ({})", summarize_reqwest_err_en(&err)),
             ),
-            Err(err) => (false, format!("直连超时/受阻（{}）", summarize_reqwest_err(&err))),
         },
-        Err(err) => (false, format!("构建探测客户端失败: {err}")),
+        Err(err) => (
+            false,
+            format!("构建探测客户端失败: {err}"),
+            format!("Failed to build probe client: {err}"),
+        ),
     };
 
     let clean_proxy = effective_proxy
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"));
-    let (proxy_ok, proxy_detail) = if let Some(px_url) = clean_proxy {
+    let (proxy_ok, proxy_detail, proxy_detail_en) = if let Some(px_url) = clean_proxy {
         let redacted_px = redact_proxy_url_for_display(px_url);
         match reqwest::Proxy::all(px_url).and_then(|px| {
             reqwest::Client::builder()
@@ -1983,32 +2048,53 @@ pub async fn probe_gemini_oauth_connectivity(effective_proxy: Option<&str>) -> O
                 .build()
         }) {
             Ok(cli) => match cli.head(TARGET_URL).send().await {
-                Ok(resp) => (
-                    Some(true),
-                    Some(format!(
-                        "上游代理 {redacted_px} 连通正常（HTTP {}）",
-                        resp.status().as_u16()
-                    )),
-                ),
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    (
+                        Some(true),
+                        Some(format!("上游代理 {redacted_px} 连通正常（HTTP {code}）")),
+                        Some(format!("Upstream proxy {redacted_px} reachable (HTTP {code})")),
+                    )
+                }
                 Err(err) => (
                     Some(false),
                     Some(format!(
                         "上游代理 {redacted_px} 访问失败（{}）",
                         summarize_reqwest_err(&err)
                     )),
+                    Some(format!(
+                        "Upstream proxy {redacted_px} failed ({})",
+                        summarize_reqwest_err_en(&err)
+                    )),
                 ),
             },
-            Err(err) => (Some(false), Some(format!("代理配置无效: {err}"))),
+            Err(err) => (
+                Some(false),
+                Some(format!("代理配置无效: {err}")),
+                Some(format!("Invalid proxy config: {err}")),
+            ),
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     OAuthConnectivityProbe {
         direct_ok,
         direct_detail,
+        direct_detail_en,
         proxy_ok,
         proxy_detail,
+        proxy_detail_en,
+    }
+}
+
+fn summarize_reqwest_err_en(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "connection timed out".to_string()
+    } else if err.is_connect() {
+        "TCP/TLS connection refused or reset".to_string()
+    } else {
+        err.to_string()
     }
 }
 
@@ -2043,5 +2129,40 @@ pub fn purge_proxy_bridge_artifacts() {
             }
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_proxy_bridge_log_strips_nul_padding_and_control_chars() {
+        let noisy = b"\0\0\0\0Starting ProxyBridge...\r\n\0\0ERROR: permission denied (CAP_BPF)\r\n\0\0";
+        let (last_line, last_err, awaiting, ready) = summarize_proxy_bridge_log_bytes(noisy);
+        assert_eq!(last_line.as_deref(), Some("ERROR: permission denied (CAP_BPF)"));
+        assert_eq!(last_err.as_deref(), Some("ERROR: permission denied (CAP_BPF)"));
+        assert!(!awaiting);
+        assert!(!ready);
+
+        let recovered = b"\0\0ERROR: transient\n\0Redirecting traffic via socks5://127.0.0.1:7890\r\n";
+        let (last_line2, last_err2, awaiting2, ready2) = summarize_proxy_bridge_log_bytes(recovered);
+        assert_eq!(
+            last_line2.as_deref(),
+            Some("Redirecting traffic via socks5://127.0.0.1:7890")
+        );
+        assert!(last_err2.is_none());
+        assert!(!awaiting2);
+        assert!(ready2);
+    }
+
+    #[test]
+    fn parse_proxy_endpoint_redacts_credentials_in_errors() {
+        let bad = "http://myuser:supersecret123@:7890";
+        let err = parse_proxy_endpoint(bad).unwrap_err().to_string();
+        assert!(
+            !err.contains("supersecret123"),
+            "credentials leaked in error: {err}"
+        );
     }
 }

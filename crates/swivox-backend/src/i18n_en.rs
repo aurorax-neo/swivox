@@ -2717,6 +2717,11 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("更新说明", "Release Notes"),
     ("验证回调链接", "Verify Callback URL"),
     ("管理代理池", "Manage Proxy Pool"),
+    ("KEY=VALUE（每行一条环境变量，可选）", "KEY=VALUE (one environment variable per line, optional)"),
+    ("Authorization=Bearer xxx（每行一条请求头，可选）", "Authorization=Bearer xxx (one request header per line, optional)"),
+    ("原始基线已备份", "Baseline Backed Up"),
+    ("待备份基线", "Baseline Pending"),
+    ("代理未接管", "Unmanaged Proxy"),
 ];
 
 pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[

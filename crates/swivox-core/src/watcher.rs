@@ -136,7 +136,7 @@ pub fn sync_installed_watcher_path_if_needed(
             return Ok(false);
         }
         install_watcher(launcher_path, debug_port)?;
-        return Ok(true);
+        Ok(true)
     }
 
     #[cfg(windows)]
@@ -152,7 +152,7 @@ pub fn sync_installed_watcher_path_if_needed(
             return Ok(false);
         }
         install_watcher(launcher_path, debug_port)?;
-        return Ok(true);
+        Ok(true)
     }
 
     #[cfg(target_os = "linux")]
@@ -166,7 +166,7 @@ pub fn sync_installed_watcher_path_if_needed(
             return Ok(false);
         }
         install_watcher(launcher_path, debug_port)?;
-        return Ok(true);
+        Ok(true)
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -2197,6 +2197,7 @@ pub(crate) fn find_macos_codex_processes_for_debug_port(debug_port: u16) -> Vec<
 }
 
 /// 精确匹配命令行中的 `remote-debugging-port=<port>` 参数边界，防止端口前缀（如 922 匹配 9222）误判。
+#[cfg(any(target_os = "macos", test))]
 fn args_has_debug_flag(args: &str, flag: &str) -> bool {
     args.match_indices(flag).any(|(idx, _)| {
         let before_ok = idx == 0

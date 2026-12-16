@@ -388,7 +388,7 @@ pub fn companion_binary_path_from_exe_with_env(
     if matches!(binary, APP_BINARY | MANAGER_BINARY) {
         if let Some(appimage) = appimage_env.map(str::trim).filter(|v| !v.is_empty()) {
             let appimage_path = PathBuf::from(appimage);
-            if appimage_path.is_absolute() {
+            if appimage_path.is_absolute() || appimage.starts_with('/') {
                 return appimage_path;
             }
         }

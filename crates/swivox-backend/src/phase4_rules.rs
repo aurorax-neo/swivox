@@ -201,6 +201,116 @@ pub fn format_relative_time_ms(ts_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
+/// 将参数数组格式化为单行可编辑字符串，对含空白或引号的路径自动加双引号转义，
+/// 兼容 macOS (`Application Support`) 与 Windows (`C:\Program Files\...`) 含空格路径无损往返。
+pub fn format_cli_args_line(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() {
+                return "\"\"".to_string();
+            }
+            if !arg
+                .chars()
+                .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+            {
+                return arg.clone();
+            }
+            let mut out = String::with_capacity(arg.len() + 4);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                if ch == '\\' {
+                    backslashes += 1;
+                } else if ch == '"' {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                } else {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 解析单行 MCP 启动参数，支持双引号、单引号以及兼容 Windows 路径反斜杠的 `\"` 转义。
+pub fn parse_cli_args_line(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            if ch == '\\' {
+                let mut bs_count = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    bs_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    for _ in 0..(bs_count / 2) {
+                        current.push('\\');
+                    }
+                    if bs_count % 2 == 1 {
+                        current.push('"');
+                    } else {
+                        in_double = false;
+                    }
+                } else {
+                    for _ in 0..bs_count {
+                        current.push('\\');
+                    }
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if token_started {
+                args.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            token_started = true;
+        } else if ch == '"' {
+            in_double = true;
+            token_started = true;
+        } else {
+            current.push(ch);
+            token_started = true;
+        }
+    }
+
+    if token_started {
+        args.push(current);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +380,23 @@ mod tests {
         assert_eq!(by_time.len(), 2);
         assert_eq!(by_time[0].key, "today");
         assert_eq!(by_time[1].key, "earlier");
+    }
+
+    #[test]
+    fn cli_args_line_preserves_quoted_paths_with_spaces_and_windows_backslashes() {
+        let original = vec![
+            "--mcp-http-stdio-bridge".to_string(),
+            "/Users/wunk/Library/Application Support/Gemini/bridge.json".to_string(),
+            r"C:\Program Files\Swivox\plugins\swivox-plugin-gemini.exe".to_string(),
+            r"C:\Users\gemini\My Dir\".to_string(),
+            "flag=\"quoted value\"".to_string(),
+            String::new(),
+        ];
+        let formatted = format_cli_args_line(&original);
+        assert_eq!(parse_cli_args_line(&formatted), original);
+        assert_eq!(
+            parse_cli_args_line("-y '@upstash/context7-mcp' \"--dir=/tmp/my folder\""),
+            vec!["-y", "@upstash/context7-mcp", "--dir=/tmp/my folder"]
+        );
     }
 }

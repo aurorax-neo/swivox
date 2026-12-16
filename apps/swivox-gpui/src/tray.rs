@@ -22,11 +22,13 @@ pub enum TrayIconTone {
     /// 深色任务栏 / 深色状态栏：高对比柔和亮白前景色。
     LightGlyphOnDarkBar,
     /// 浅色任务栏（Windows 浅色系统主题）：高对比深石墨色前景色，与系统原生托盘图标一致。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     DarkGlyphOnLightBar,
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
 impl TrayIconTone {
+    #[cfg(any(windows, test))]
     pub fn from_light_taskbar(is_light_taskbar: bool) -> Self {
         if is_light_taskbar {
             Self::DarkGlyphOnLightBar
@@ -51,7 +53,7 @@ impl TrayIconTone {
 #[cfg(any(not(target_os = "macos"), test))]
 pub fn tint_monochrome_tray_rgba(rgba: &mut [u8], tone: TrayIconTone, premultiply_alpha: bool) {
     let (r, g, b) = tone.rgb();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;
@@ -79,20 +81,19 @@ pub(crate) fn is_context_menu_click(is_right_mouse: bool, control_pressed: bool)
 
 #[cfg(target_os = "macos")]
 mod macos_native {
-    use std::cell::{Cell, OnceCell};
+    use std::cell::OnceCell;
     use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
 
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSImage,
-        NSImageScaling, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-        NSVariableStatusItemLength, NSView,
+        NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling,
+        NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSRect, NSSize, NSString,
+        MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString,
     };
 
     use super::{APP_ICON_PNG, TRAY_ICON_PNG, TrayAction, is_context_menu_click, t};
@@ -117,7 +118,8 @@ mod macos_native {
     }
 
     pub struct SwivoxTrayMenuTargetIvars {
-        status_item: OnceCell<Retained<NSStatusItem>>,
+        status_item: OnceCell<Weak<NSStatusItem>>,
+        menu: OnceCell<Weak<NSMenu>>,
     }
 
     define_class!(
@@ -133,7 +135,7 @@ mod macos_native {
             /// 右键菜单关闭后立即解绑 `status_item.setMenu(None)`，避免静态挂载菜单干扰左键点击与 Cmd+拖动排布。
             #[unsafe(method(menuDidClose:))]
             fn menu_did_close(&self, _menu: &NSMenu) {
-                if let Some(status_item) = self.ivars().status_item.get() {
+                if let Some(status_item) = self.ivars().status_item.get().and_then(Weak::load) {
                     status_item.setMenu(None);
                     if let Some(button) = status_item.button(self.mtm()) {
                         button.highlight(false);
@@ -143,6 +145,48 @@ mod macos_native {
         }
 
         impl SwivoxTrayMenuTarget {
+            /// 原生 `NSStatusBarButton` action（零自定义 `NSView` 子视图注入，兼容 macOS 27 `MenuBarAgent` 且无强引用环）：
+            /// - 右键或 Ctrl+左键：临时挂载 `NSMenu` 并调用 `button.performClick(None)` 弹出系统菜单；
+            /// - 普通左键：直接打开/聚焦主窗口。
+            #[unsafe(method(onStatusButtonClicked:))]
+            fn on_status_button_clicked(&self, _sender: Option<&AnyObject>) {
+                let mtm = self.mtm();
+                let app = NSApplication::sharedApplication(mtm);
+                let (is_right, ctrl_pressed) = match app.currentEvent() {
+                    Some(ev) => {
+                        let ev_type = ev.r#type();
+                        let right = matches!(
+                            ev_type,
+                            NSEventType::RightMouseUp | NSEventType::RightMouseDown
+                        ) || ev.buttonNumber() == 1;
+                        let ctrl = ev.modifierFlags().contains(NSEventModifierFlags::Control);
+                        (right, ctrl)
+                    }
+                    None => (false, false),
+                };
+
+                if is_context_menu_click(is_right, ctrl_pressed) {
+                    if let (Some(status_item), Some(menu)) = (
+                        self.ivars().status_item.get().and_then(Weak::load),
+                        self.ivars().menu.get().and_then(Weak::load),
+                    ) {
+                        status_item.setMenu(Some(&menu));
+                        if let Some(button) = status_item.button(mtm) {
+                            unsafe {
+                                button.performClick(None);
+                            }
+                        } else {
+                            status_item.setMenu(None);
+                        }
+                    }
+                } else {
+                    if let Some(status_item) = self.ivars().status_item.get().and_then(Weak::load) {
+                        status_item.setMenu(None);
+                    }
+                    push_action(TrayAction::ShowMainWindow);
+                }
+            }
+
             #[unsafe(method(onShowMainWindow:))]
             fn on_show_main_window(&self, _sender: Option<&AnyObject>) {
                 push_action(TrayAction::ShowMainWindow);
@@ -164,130 +208,20 @@ mod macos_native {
         fn new(mtm: MainThreadMarker) -> Retained<Self> {
             let this = mtm.alloc::<Self>().set_ivars(SwivoxTrayMenuTargetIvars {
                 status_item: OnceCell::new(),
+                menu: OnceCell::new(),
             });
             unsafe { msg_send![super(this), init] }
         }
 
-        fn bind_status_item(&self, status_item: Retained<NSStatusItem>) {
-            let _ = self.ivars().status_item.set(status_item);
-        }
-    }
-
-    pub struct SwivoxTrayOverlayIvars {
-        status_item: Retained<NSStatusItem>,
-        menu: Retained<NSMenu>,
-        left_click_armed: Cell<bool>,
-    }
-
-    define_class!(
-        /// 透明覆盖于 `NSStatusBarButton` 之上的原生 `NSView` 响应层（与 Tauri/Electron macOS 托盘方案同源）：
-        /// - 直接在 `NSResponder` 链路拦截 `mouseDown:` / `mouseUp:` / `rightMouseDown:`，不受各版本 macOS `sendActionOn(RightMouseUp)` 差异影响；
-        /// - 左键按下提供原生高亮反馈，松开即直接打开/聚焦主窗口；
-        /// - 右键（或 Ctrl+左键）按下即挂接 `NSMenu` 并触发 `button.performClick(None)` 弹出系统原生菜单，关闭时由 `menuDidClose:` 自动解绑；
-        /// - 保留 `Command + 拖动` 转发至父类，不破坏 macOS 菜单栏图标自由排序。
-        #[unsafe(super(NSView))]
-        #[thread_kind = MainThreadOnly]
-        #[ivars = SwivoxTrayOverlayIvars]
-        #[name = "SwivoxTrayOverlayView"]
-        pub struct SwivoxTrayOverlayView;
-
-        impl SwivoxTrayOverlayView {
-            #[unsafe(method(mouseDown:))]
-            fn on_mouse_down(&self, event: &NSEvent) {
-                let flags = event.modifierFlags();
-                if flags.contains(NSEventModifierFlags::Command) {
-                    self.ivars().left_click_armed.set(false);
-                    unsafe {
-                        let _: () = msg_send![super(self), mouseDown: event];
-                    }
-                    return;
-                }
-                if is_context_menu_click(false, flags.contains(NSEventModifierFlags::Control)) {
-                    self.ivars().left_click_armed.set(false);
-                    self.popup_context_menu();
-                    return;
-                }
-                self.ivars().left_click_armed.set(true);
-                if let Some(button) = self.ivars().status_item.button(self.mtm()) {
-                    button.highlight(true);
-                }
-            }
-
-            #[unsafe(method(mouseUp:))]
-            fn on_mouse_up(&self, event: &NSEvent) {
-                let was_armed = self.ivars().left_click_armed.replace(false);
-                if let Some(button) = self.ivars().status_item.button(self.mtm()) {
-                    button.highlight(false);
-                }
-                if !was_armed {
-                    return;
-                }
-                let local = self.convertPoint_fromView(event.locationInWindow(), None);
-                let bounds = self.bounds();
-                let inside = local.x >= bounds.origin.x
-                    && local.x <= bounds.origin.x + bounds.size.width
-                    && local.y >= bounds.origin.y
-                    && local.y <= bounds.origin.y + bounds.size.height;
-                if inside {
-                    self.ivars().status_item.setMenu(None);
-                    push_action(TrayAction::ShowMainWindow);
-                }
-            }
-
-            #[unsafe(method(rightMouseDown:))]
-            fn on_right_mouse_down(&self, _event: &NSEvent) {
-                self.ivars().left_click_armed.set(false);
-                if is_context_menu_click(true, false) {
-                    self.popup_context_menu();
-                }
-            }
-
-            #[unsafe(method(rightMouseUp:))]
-            fn on_right_mouse_up(&self, _event: &NSEvent) {
-                self.ivars().left_click_armed.set(false);
-            }
-        }
-    );
-
-    impl SwivoxTrayOverlayView {
-        fn new(
-            mtm: MainThreadMarker,
-            frame: NSRect,
-            status_item: Retained<NSStatusItem>,
-            menu: Retained<NSMenu>,
-        ) -> Retained<Self> {
-            let this = mtm.alloc::<Self>().set_ivars(SwivoxTrayOverlayIvars {
-                status_item,
-                menu,
-                left_click_armed: Cell::new(false),
-            });
-            let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-            view.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable
-                    | NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
-            view
-        }
-
-        fn popup_context_menu(&self) {
-            let mtm = self.mtm();
-            let status_item = &self.ivars().status_item;
-            let menu = &self.ivars().menu;
-            status_item.setMenu(Some(menu));
-            if let Some(button) = status_item.button(mtm) {
-                unsafe {
-                    button.performClick(None);
-                }
-            } else {
-                status_item.setMenu(None);
-            }
+        fn bind(&self, status_item: &Retained<NSStatusItem>, menu: &Retained<NSMenu>) {
+            let _ = self.ivars().status_item.set(Weak::from_retained(status_item));
+            let _ = self.ivars().menu.set(Weak::from_retained(menu));
         }
     }
 
     pub struct ManagedTray {
         status_item: Retained<NSStatusItem>,
         menu: Retained<NSMenu>,
-        overlay: Retained<SwivoxTrayOverlayView>,
         show_item: Retained<NSMenuItem>,
         quit_item: Retained<NSMenuItem>,
         _target: Retained<SwivoxTrayMenuTarget>,
@@ -329,10 +263,10 @@ mod macos_native {
             button.setToolTip(Some(&NSString::from_str("Swivox")));
 
             let target = SwivoxTrayMenuTarget::new(mtm);
-            target.bind_status_item(status_item.clone());
             let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Swivox"));
             menu.setAutoenablesItems(false);
             menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+            target.bind(&status_item, &menu);
 
             let show_item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -365,20 +299,17 @@ mod macos_native {
             quit_item.setEnabled(true);
             menu.addItem(&quit_item);
 
-            // 默认不静态挂载 menu，通过覆盖 NSView 响应层精准区分左键（直接打开主窗口）与右键/Ctrl+左键（弹出菜单）。
+            // 默认不静态挂载 menu，通过原生 NSStatusBarButton sendActionOn(LeftMouseUp | RightMouseUp) 精准区分左右键。
             status_item.setMenu(None);
-            let overlay = SwivoxTrayOverlayView::new(
-                mtm,
-                button.bounds(),
-                status_item.clone(),
-                menu.clone(),
-            );
-            button.addSubview(&overlay);
+            unsafe {
+                button.setTarget(Some(&target));
+                button.setAction(Some(sel!(onStatusButtonClicked:)));
+            }
+            button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
 
             Ok(Self {
                 status_item,
                 menu,
-                overlay,
                 show_item,
                 quit_item,
                 _target: target,
@@ -422,9 +353,14 @@ mod macos_native {
 
     impl Drop for ManagedTray {
         fn drop(&mut self) {
+            if let Some(button) = self.status_item.button(self.mtm) {
+                unsafe {
+                    button.setTarget(None);
+                    button.setAction(None);
+                }
+            }
             self.menu.setDelegate(None);
             self.status_item.setMenu(None);
-            self.overlay.removeFromSuperview();
             NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
         }
     }
@@ -560,7 +496,7 @@ mod windows_tray {
 #[cfg(windows)]
 pub use windows_tray::{ManagedTray, poll_tray_actions};
 
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(target_os = "linux")]
 mod linux_tray {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -736,7 +672,7 @@ mod linux_tray {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(windows)))]
+#[cfg(target_os = "linux")]
 pub use linux_tray::{ManagedTray, poll_tray_actions};
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -852,7 +788,7 @@ mod tests {
         ] {
             let (mut rgba, _, _) = decode_brand_tray_rgba().unwrap();
             tint_monochrome_tray_rgba(&mut rgba, tone, true);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
             }
         }

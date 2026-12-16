@@ -96,21 +96,22 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.8",
+      "version": "0.3.9",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.3.0",
-      "releaseTag": "plugin-gemini-v0.3.8",
-      "changelogZh": "支持原生加密凭据一键直写免登录热切号、会话实时身份校验与 ProxyBridge 免 TUN 按进程透明代理自动托管。",
-      "changelogEn": "Direct encrypted credential hot-switching, live session identity verification, and automated ProxyBridge no-TUN per-process transparent proxy.",
-      "summaryZh": "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
-      "summaryEn": "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, MCP & Skills.",
+      "releaseTag": "plugin-gemini-v0.3.9",
+      "changelogZh": "新增禁止 Gemini 开机自启动守护；修复 MCP 工具参数 Base64 编码与代理日志空字节，内置 HTTP/SSE 转 Stdio 协议桥接与自动工具探测同步。",
+      "changelogEn": "Add Gemini autostart blocker guard; fix MCP Base64 inputSchemaJSON encoding and log NUL padding, with built-in HTTP/SSE-to-Stdio bridge and automatic tool schema sync.",
+      "summaryZh": "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、禁止开机自启守护、MCP（Stdio + HTTP/SSE 桥接）与 Skills 管理。",
+      "summaryEn": "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, autostart blocker, MCP (Stdio + HTTP/SSE bridge) & Skills.",
       "capabilitiesZh": [
         "Gemini 原生 OAuth PKCE 多账号",
         "Gemini 独立 5h / 7d 额度监控",
         "原生加密凭据热切与 ~/.gemini 同步",
         "ProxyBridge 免 TUN 按进程代理",
-        "5 个内置官方 MCP 一键挂载",
+        "禁止 Gemini 开机自启动守护",
+        "内置 MCP 挂载与 HTTP/SSE 协议桥接",
         "~/.gemini/config/skills 管理"
       ],
       "capabilitiesEn": [
@@ -118,7 +119,8 @@
         "Independent 5h / 7d Gemini Quota",
         "Encrypted Session Hot-Switch & ~/.gemini Sync",
         "ProxyBridge No-TUN Process Proxy",
-        "5 Bundled Official MCP Servers",
+        "Gemini Login Autostart Blocker",
+        "Bundled MCP & HTTP/SSE Protocol Bridge",
         "~/.gemini/config/skills Manager"
       ],
       "supportedPlatforms": [
@@ -128,19 +130,19 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-windows-x64.zip"
         },
         "linux-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-linux-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-linux-x64.zip"
         },
         "linux-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.8/swivox-plugin-gemini-v0.3.8-linux-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-linux-arm64.zip"
         }
       }
     }

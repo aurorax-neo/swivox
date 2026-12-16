@@ -25,8 +25,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
-    REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW,
-    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyW, RegDeleteKeyW,
+    RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
@@ -290,7 +290,7 @@ pub fn read_current_user_binary_value(subkey: &str, name: &str) -> anyhow::Resul
     }
     let _guard = RegistryKeyGuard(key);
     let name_w = wide_null(name);
-    let mut value_type = 0u32;
+    let mut value_type = REG_VALUE_TYPE::default();
     let mut data_len = 0u32;
     if unsafe {
         RegQueryValueExW(
@@ -306,7 +306,7 @@ pub fn read_current_user_binary_value(subkey: &str, name: &str) -> anyhow::Resul
     {
         return Ok(None);
     }
-    if value_type != REG_BINARY.0 || data_len == 0 || data_len > 4096 {
+    if value_type != REG_BINARY || data_len == 0 || data_len > 4096 {
         return Ok(None);
     }
     let mut buf = vec![0u8; data_len as usize];
@@ -348,7 +348,7 @@ pub fn read_current_user_dword_value(subkey: &str, name: &str) -> anyhow::Result
     }
     let _guard = RegistryKeyGuard(key);
     let name_w = wide_null(name);
-    let mut value_type = 0u32;
+    let mut value_type = REG_VALUE_TYPE::default();
     let mut data: u32 = 0;
     let mut data_len = std::mem::size_of::<u32>() as u32;
     if unsafe {
@@ -365,7 +365,7 @@ pub fn read_current_user_dword_value(subkey: &str, name: &str) -> anyhow::Result
     {
         return Ok(None);
     }
-    if value_type != REG_DWORD.0 || data_len != std::mem::size_of::<u32>() as u32 {
+    if value_type != REG_DWORD || data_len != std::mem::size_of::<u32>() as u32 {
         return Ok(None);
     }
     Ok(Some(data))

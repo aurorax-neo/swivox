@@ -1,6 +1,8 @@
 use swivox_backend::commands;
 use swivox_backend::i18n::t;
-use swivox_backend::phase4_rules::{MCP_PRESETS, matches_management_query};
+use swivox_backend::phase4_rules::{
+    MCP_PRESETS, format_cli_args_line, matches_management_query, parse_cli_args_line,
+};
 use swivox_core::mcp_config::{McpServerForm, McpTransport};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -111,7 +113,7 @@ impl McpView {
             self.command_input
                 .update(cx, |inp, cx| inp.set_value(parsed.command, window, cx));
             self.args_input.update(cx, |inp, cx| {
-                inp.set_value(parsed.args.join(" "), window, cx)
+                inp.set_value(format_cli_args_line(&parsed.args), window, cx)
             });
             self.cwd_input
                 .update(cx, |inp, cx| inp.set_value(parsed.cwd, window, cx));
@@ -133,14 +135,7 @@ impl McpView {
         match self.transport {
             McpTransport::Stdio => {
                 base_form.command = self.command_input.read(cx).value().trim().to_string();
-                base_form.args = self
-                    .args_input
-                    .read(cx)
-                    .value()
-                    .split_whitespace()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                base_form.args = parse_cli_args_line(&self.args_input.read(cx).value());
                 base_form.cwd = self.cwd_input.read(cx).value().trim().to_string();
                 base_form.url.clear();
             }

@@ -71,12 +71,12 @@ function createTempRepoFixture() {
   return root;
 }
 
-test("decoupled repository versions: host is 0.3.0 while official plugins version independently", () => {
+test("decoupled repository versions: host and official plugins version independently", () => {
   const out = execFileSync(process.execPath, [PLUGIN_VERSION_SCRIPT, "list", "--json"], {
     encoding: "utf8",
   });
   const info = JSON.parse(out);
-  assert.equal(info.hostVersion, "0.3.0");
+  assert.equal(info.hostVersion, "0.3.1");
   assert.equal(info.plugins.length, 3);
   for (const p of info.plugins) {
     const manifest = JSON.parse(

@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -719,7 +720,7 @@ fn read_local_probed_ops_cache() -> BTreeMap<String, Vec<GeminiCachedMcpOperatio
 fn write_local_probed_ops_cache(cache: &BTreeMap<String, Vec<GeminiCachedMcpOperation>>) {
     let path = local_probed_ops_cache_path();
     if let Ok(bytes) = serde_json::to_vec_pretty(cache) {
-        let _ = swivox_core::settings::atomic_write(&path, &bytes);
+        let _ = swivox_core::settings::atomic_write_private(&path, &bytes);
     }
 }
 
@@ -787,10 +788,11 @@ fn swiftdata_row_matches_entry_spec(
             return false;
         }
     }
-    if entry.transport == McpTransport::Http && entry.headers.is_empty() {
-        if actual_env.contains_key(MCP_BRIDGE_HEADERS_ENV_KEY) {
-            return false;
-        }
+    if entry.transport == McpTransport::Http
+        && entry.headers.is_empty()
+        && actual_env.contains_key(MCP_BRIDGE_HEADERS_ENV_KEY)
+    {
+        return false;
     }
     true
 }
@@ -954,14 +956,25 @@ pub fn upsert_swiftdata_mcp_operations_at(
             ],
         )?;
     } else {
-        let (z_ent, z_max_pk): (i64, i64) = tx
+        let ent_and_max: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT Z_ENT, COALESCE(Z_MAX, 0) FROM Z_PRIMARYKEY WHERE Z_NAME = 'PersistentCustomLocalMcpServer' LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .unwrap_or((1, 0));
+            .optional()?;
+        let Some((z_ent, z_max_pk)) = (match ent_and_max {
+            Some(pair) => Some(pair),
+            None => tx
+                .query_row(
+                    "SELECT Z_ENT FROM ZPERSISTENTCUSTOMLOCALMCPSERVER LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, 0i64)),
+                )
+                .optional()?,
+        }) else {
+            return Ok(false);
+        };
         let max_table_pk: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(Z_PK), 0) FROM ZPERSISTENTCUSTOMLOCALMCPSERVER",
@@ -1214,10 +1227,20 @@ pub fn parse_mcp_http_rpc_body(raw_body: &str, expected_id: u64) -> anyhow::Resu
     parse_mcp_http_rpc_body_for_id(raw_body, Some(&id_val))
 }
 
-async fn write_single_line_jsonrpc<W: tokio::io::AsyncWrite + Unpin>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdioRpcFraming {
+    Newline,
+    ContentLength,
+}
+
+const MAX_STDIO_JSONRPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+async fn write_stdio_jsonrpc_with_framing<W: tokio::io::AsyncWrite + Unpin>(
     output: &mut W,
     val: &Value,
+    _framing: StdioRpcFraming,
 ) -> anyhow::Result<()> {
+    // MCP 2024-11-05 / 2025-03-26 Stdio Transport 规范规定 stdout 统一采用无内嵌换行的单行 JSON + '\n' 分帧。
     let mut line = serde_json::to_vec(val)?;
     line.push(b'\n');
     output.write_all(&line).await?;
@@ -1225,18 +1248,51 @@ async fn write_single_line_jsonrpc<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// 从 Stdio 输入流读取下一条 JSON-RPC 消息（同时兼容标准换行分隔 JSON 与 `Content-Length:` 帧头格式）。
-async fn read_next_stdio_jsonrpc_message<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-) -> anyhow::Result<Option<Value>> {
-    let mut line = String::new();
+/// 读取单行字节流并限制最大长度（32 MiB），防止无换行畸形输入引发内存膨胀。
+async fn read_bounded_line_bytes<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if total.saturating_add(take) > MAX_STDIO_JSONRPC_FRAME_BYTES {
+                reader.consume(take);
+                bail!("MCP stdio 单行超过 32 MiB 安全上限");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let chunk_len = available.len();
+        if total.saturating_add(chunk_len) > MAX_STDIO_JSONRPC_FRAME_BYTES {
+            reader.consume(chunk_len);
+            bail!("MCP stdio 单行超过 32 MiB 安全上限");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+        total += chunk_len;
+    }
+}
+
+/// 从 Stdio 输入流读取下一条 JSON-RPC 消息及其原始分帧方式（同时兼容换行分隔 JSON 与 `Content-Length:` 帧头格式）。
+async fn read_next_stdio_jsonrpc_framed_message<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> anyhow::Result<Option<(Result<Value, String>, StdioRpcFraming)>> {
+    let mut line_bytes = Vec::new();
+    loop {
+        let n = read_bounded_line_bytes(reader, &mut line_bytes).await?;
         if n == 0 {
             return Ok(None);
         }
-        let trimmed = line.trim();
+        let line_str = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line_str.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1244,33 +1300,45 @@ async fn read_next_stdio_jsonrpc_message<R: tokio::io::AsyncRead + Unpin>(
             && hdr_k.trim().eq_ignore_ascii_case("content-length")
             && let Ok(content_len) = hdr_v.trim().parse::<usize>()
         {
-            if content_len > 32 * 1024 * 1024 {
+            if content_len > MAX_STDIO_JSONRPC_FRAME_BYTES {
                 bail!("MCP stdio Content-Length 超过 32 MiB 安全上限");
             }
             loop {
-                line.clear();
-                let hn = reader.read_line(&mut line).await?;
-                if hn == 0 || line.trim().is_empty() {
+                let hn = read_bounded_line_bytes(reader, &mut line_bytes).await?;
+                if hn == 0 || String::from_utf8_lossy(&line_bytes).trim().is_empty() {
                     break;
                 }
             }
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body).await?;
-            let val: Value =
-                serde_json::from_slice(&body).context("解析 Content-Length JSON-RPC 失败")?;
-            return Ok(Some(val));
+            let parsed = serde_json::from_slice::<Value>(&body)
+                .map_err(|e| format!("解析 Content-Length JSON-RPC 失败: {e}"));
+            return Ok(Some((parsed, StdioRpcFraming::ContentLength)));
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let parsed = serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("解析单行 JSON-RPC 失败: {e}"));
+        return Ok(Some((parsed, StdioRpcFraming::Newline)));
+    }
+}
+
+/// 从 Stdio 输入流读取下一条有效 JSON-RPC 消息（供本地 Stdio 子进程握手探测复用）。
+async fn read_next_stdio_jsonrpc_message<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> anyhow::Result<Option<Value>> {
+    while let Some((res, _framing)) = read_next_stdio_jsonrpc_framed_message(reader).await? {
+        if let Ok(val) = res {
             return Ok(Some(val));
         }
     }
+    Ok(None)
 }
 
 /// 内置 MCP Stdio ↔ Streamable HTTP / SSE 协议桥接核心（支持任意异步读写流，便于单元测试全链路验证）。
 ///
 /// 协议特性：
 /// - 自动维护 `Mcp-Session-Id` 会话头，并在退出时尽力发送 `DELETE` 释放远端会话；
-/// - 正确处理通知帧（如 `notifications/initialized` 返回 `202 Accepted` 空体时不向 stdout 输出伪响应）；
+/// - 正确处理通知帧与客户端响应帧（如 `notifications/initialized` 或 `sampling`/`roots` 客户端响应返回 `202 Accepted` 空体时不向 stdout 输出伪错误）；
+/// - 自动保持输入/输出分帧一致（换行分隔 JSON 或 `Content-Length:`），单帧畸形返回 `-32700` 不崩溃；
 /// - 同时兼容 `application/json` 单次响应与 `text/event-stream` 流式事件（含中间服务端通知实时透传）；
 /// - 当本地 HTTP MCP 服务重启导致旧 `Mcp-Session-Id` 返回 `404` 时，自动重放 `initialize` 自愈会话；
 /// - 网络故障或非 2xx 错误时返回标准 JSON-RPC `error` 对象，绝不挂死 `Gemini.app` 调用协程。
@@ -1303,6 +1371,33 @@ where
         .timeout(Duration::from_secs(300));
     if is_loopback {
         builder = builder.no_proxy();
+    } else {
+        let has_env_proxy = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .any(|k| {
+            std::env::var_os(k)
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        });
+        if !has_env_proxy
+            && let Some(px_spec) =
+                swivox_core::network_proxies::resolve_client_proxy_spec("gemini_app")
+        {
+            let trimmed_px = px_spec.trim();
+            if trimmed_px.eq_ignore_ascii_case("direct") {
+                builder = builder.no_proxy();
+            } else if !trimmed_px.is_empty()
+                && let Ok(px) = reqwest::Proxy::all(trimmed_px)
+            {
+                builder = builder.proxy(px);
+            }
+        }
     }
     let client = builder.build().context("构建 MCP HTTP 桥接客户端失败")?;
 
@@ -1327,9 +1422,29 @@ where
     let mut session_id: Option<String> = None;
     let mut last_init_request: Option<Value> = None;
 
-    while let Some(msg) = read_next_stdio_jsonrpc_message(&mut reader).await? {
+    while let Some((msg_res, framing)) = read_next_stdio_jsonrpc_framed_message(&mut reader).await? {
+        let msg = match msg_res {
+            Ok(m) => m,
+            Err(parse_err) => {
+                let err_obj = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": parse_err
+                    }
+                });
+                write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
+                continue;
+            }
+        };
+
         let req_id = msg.get("id").filter(|v| !v.is_null()).cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let has_method = !method.trim().is_empty();
+        // 仅标准 JSON-RPC Request（同时含 method 与非 null id）需要服务端返回对应响应；
+        // Notification（无 id）与 Client-to-Server Response（无 method，服务端常回 202 空体）不应伪造错误响应。
+        let expects_reply = has_method && req_id.is_some();
         let is_init = method == "initialize";
         if is_init {
             last_init_request = Some(msg.clone());
@@ -1338,7 +1453,9 @@ where
         let payload_bytes = match serde_json::to_vec(&msg) {
             Ok(b) => b,
             Err(err) => {
-                if let Some(id) = req_id {
+                if expects_reply
+                    && let Some(id) = req_id
+                {
                     let err_obj = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -1347,7 +1464,7 @@ where
                             "message": format!("Serialize MCP request failed: {err}")
                         }
                     });
-                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                 }
                 continue;
             }
@@ -1403,7 +1520,9 @@ where
         let mut resp = match resp_res {
             Ok(r) => r,
             Err(err) => {
-                if let Some(id) = req_id {
+                if expects_reply
+                    && let Some(id) = req_id
+                {
                     let err_obj = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -1412,7 +1531,7 @@ where
                             "message": format!("MCP HTTP connection failed ({clean_url}): {err}")
                         }
                     });
-                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                 }
                 continue;
             }
@@ -1437,14 +1556,16 @@ where
 
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            if let Some(id) = req_id {
+            if expects_reply
+                && let Some(id) = req_id
+            {
                 if let Ok(mut rpc_err) = parse_mcp_http_rpc_body_for_id(&err_body, Some(&id))
                     && rpc_err.get("error").is_some()
                 {
                     if let Some(obj) = rpc_err.as_object_mut() {
                         obj.insert("id".to_string(), id);
                     }
-                    write_single_line_jsonrpc(&mut output, &rpc_err).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &rpc_err, framing).await?;
                 } else {
                     let snippet: String = err_body.trim().chars().take(280).collect();
                     let err_obj = json!({
@@ -1459,7 +1580,7 @@ where
                             }
                         }
                     });
-                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                 }
             }
             continue;
@@ -1470,6 +1591,7 @@ where
             let mut data_lines: Vec<String> = Vec::new();
             let mut matched = false;
             let mut fallback_val: Option<Value> = None;
+            let mut stream_err_msg: Option<String> = None;
 
             let flush_event = |data_lines: &mut Vec<String>,
                                fallback_val: &mut Option<Value>|
@@ -1482,43 +1604,60 @@ where
                 let Ok(val) = serde_json::from_str::<Value>(&joined) else {
                     return None;
                 };
-                if let Some(ref exp_id) = req_id
+                if expects_reply
+                    && let Some(ref exp_id) = req_id
                     && val.get("id") == Some(exp_id)
                 {
                     return Some(val);
                 }
-                if val.get("method").is_some() && val.get("id").is_none() {
+                if val.get("method").is_some() {
                     return Some(val);
                 }
-                if val.get("result").is_some() || val.get("error").is_some() {
+                if expects_reply
+                    && (val.get("result").is_some() || val.get("error").is_some())
+                    && (val.get("id").is_none() || val.get("id") == req_id.as_ref())
+                {
                     *fallback_val = Some(val);
                 }
                 None
             };
 
-            'sse_chunks: while let Ok(Some(chunk)) = resp.chunk().await {
-                for &b in chunk.as_ref() {
-                    if b == b'\n' {
-                        let line_str = String::from_utf8_lossy(&line_buf)
-                            .trim_end_matches('\r')
-                            .to_string();
-                        line_buf.clear();
-                        if let Some(rest) = line_str.strip_prefix("data:") {
-                            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-                        } else if line_str.trim().is_empty()
-                            && let Some(ev_val) = flush_event(&mut data_lines, &mut fallback_val)
-                        {
-                            let is_final = req_id
-                                .as_ref()
-                                .is_some_and(|exp| ev_val.get("id") == Some(exp));
-                            write_single_line_jsonrpc(&mut output, &ev_val).await?;
-                            if is_final {
-                                matched = true;
-                                break 'sse_chunks;
+            'sse_chunks: loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        for &b in chunk.as_ref() {
+                            if b == b'\n' {
+                                let line_str = String::from_utf8_lossy(&line_buf)
+                                    .trim_end_matches('\r')
+                                    .to_string();
+                                line_buf.clear();
+                                if let Some(rest) = line_str.strip_prefix("data:") {
+                                    data_lines
+                                        .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                                } else if line_str.trim().is_empty()
+                                    && let Some(ev_val) =
+                                        flush_event(&mut data_lines, &mut fallback_val)
+                                {
+                                    let is_final = expects_reply
+                                        && req_id
+                                            .as_ref()
+                                            .is_some_and(|exp| ev_val.get("id") == Some(exp));
+                                    write_stdio_jsonrpc_with_framing(&mut output, &ev_val, framing)
+                                        .await?;
+                                    if is_final {
+                                        matched = true;
+                                        break 'sse_chunks;
+                                    }
+                                }
+                            } else {
+                                line_buf.push(b);
                             }
                         }
-                    } else {
-                        line_buf.push(b);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        stream_err_msg = Some(err.to_string());
+                        break;
                     }
                 }
             }
@@ -1533,35 +1672,42 @@ where
                     }
                 }
                 if let Some(ev_val) = flush_event(&mut data_lines, &mut fallback_val) {
-                    let is_final = req_id
-                        .as_ref()
-                        .is_some_and(|exp| ev_val.get("id") == Some(exp));
-                    write_single_line_jsonrpc(&mut output, &ev_val).await?;
+                    let is_final = expects_reply
+                        && req_id
+                            .as_ref()
+                            .is_some_and(|exp| ev_val.get("id") == Some(exp));
+                    write_stdio_jsonrpc_with_framing(&mut output, &ev_val, framing).await?;
                     if is_final {
                         matched = true;
                     }
                 }
             }
 
-            if !matched {
+            if !matched && expects_reply {
                 if let Some(fb) = fallback_val {
-                    write_single_line_jsonrpc(&mut output, &fb).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &fb, framing).await?;
                 } else if let Some(id) = req_id {
+                    let msg_txt = match stream_err_msg {
+                        Some(e) => format!("MCP SSE stream read error: {e}"),
+                        None => "MCP SSE stream closed without returning a response".to_string(),
+                    };
                     let err_obj = json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": {
                             "code": -32000,
-                            "message": "MCP SSE stream closed without returning a response"
+                            "message": msg_txt
                         }
                     });
-                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                 }
             }
         } else {
             let body = resp.text().await.unwrap_or_default();
             if body.trim().is_empty() {
-                if let Some(id) = req_id {
+                if expects_reply
+                    && let Some(id) = req_id
+                {
                     let err_obj = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -1570,18 +1716,20 @@ where
                             "message": "MCP HTTP server returned an empty response body"
                         }
                     });
-                    write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                    write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                 }
                 continue;
             }
-            match parse_mcp_http_rpc_body_for_id(&body, req_id.as_ref()) {
+            match parse_mcp_http_rpc_body_for_id(&body, if expects_reply { req_id.as_ref() } else { None }) {
                 Ok(val) => {
-                    if req_id.is_some() || val.get("method").is_some() {
-                        write_single_line_jsonrpc(&mut output, &val).await?;
+                    if expects_reply || val.get("method").is_some() {
+                        write_stdio_jsonrpc_with_framing(&mut output, &val, framing).await?;
                     }
                 }
                 Err(err) => {
-                    if let Some(id) = req_id {
+                    if expects_reply
+                        && let Some(id) = req_id
+                    {
                         let err_obj = json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -1590,7 +1738,7 @@ where
                                 "message": format!("Invalid MCP JSON-RPC response: {err}")
                             }
                         });
-                        write_single_line_jsonrpc(&mut output, &err_obj).await?;
+                        write_stdio_jsonrpc_with_framing(&mut output, &err_obj, framing).await?;
                     }
                 }
             }
@@ -1817,24 +1965,38 @@ async fn read_stdio_rpc_response<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     expected_id: u64,
 ) -> anyhow::Result<Value> {
-    let mut line = String::new();
     for _ in 0..128 {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(val) = read_next_stdio_jsonrpc_message(reader).await? else {
             bail!("MCP 子进程提前关闭了 stdout");
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-            && val.get("id").and_then(Value::as_u64) == Some(expected_id)
-        {
+        };
+        if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
             return Ok(val);
         }
     }
     bail!("未能在 MCP 子进程输出中读取到 id={expected_id} 的 JSON-RPC 响应")
+}
+
+async fn terminate_probed_stdio_child(child: &mut tokio::process::Child, child_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        // 向整个独立进程组（-pgid）发送 SIGKILL，杜绝 npx / uvx / shell 包装器遗留孙进程。
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child_pid {
+        use std::os::windows::process::CommandExt as _;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(swivox_core::windows_create_no_window())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill().await;
 }
 
 async fn probe_stdio_mcp_operations(
@@ -1851,6 +2013,10 @@ async fn probe_stdio_mcp_operations(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(swivox_core::windows_create_no_window());
@@ -1871,6 +2037,7 @@ async fn probe_stdio_mcp_operations(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("启动 MCP 子进程 `{resolved_cmd}` 失败"))?;
+    let child_pid = child.id();
     let mut stdin = child
         .stdin
         .take()
@@ -1912,42 +2079,63 @@ async fn probe_stdio_mcp_operations(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let notif_and_list = format!(
-            "{}\n{}\n",
+        let notif_line = format!(
+            "{}\n",
             serde_json::to_string(&json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized"
-            }))?,
-            serde_json::to_string(&json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
             }))?
         );
-        stdin.write_all(notif_and_list.as_bytes()).await?;
+        stdin.write_all(notif_line.as_bytes()).await?;
         stdin.flush().await?;
 
-        let list_val = read_stdio_rpc_response(&mut reader, 2).await?;
-        if let Some(err) = list_val.get("error") {
-            bail!("tools/list 返回错误: {err}");
+        let mut all_tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for req_id in (2u64..).take(16) {
+            let params_obj = match cursor.as_deref() {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_line = format!(
+                "{}\n",
+                serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/list",
+                    "params": params_obj
+                }))?
+            );
+            stdin.write_all(list_line.as_bytes()).await?;
+            stdin.flush().await?;
+
+            let list_val = read_stdio_rpc_response(&mut reader, req_id).await?;
+            if let Some(err) = list_val.get("error") {
+                bail!("tools/list 返回错误: {err}");
+            }
+            if let Some(tools) = list_val.pointer("/result/tools").and_then(Value::as_array) {
+                all_tools.extend(tools.iter().cloned());
+            }
+            cursor = list_val
+                .pointer("/result/nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
         }
-        let tools = list_val
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+
         Ok::<(Vec<GeminiCachedMcpOperation>, Option<String>), anyhow::Error>((
-            convert_mcp_tools_json_to_operations(&tools),
+            convert_mcp_tools_json_to_operations(&all_tools),
             instructions,
         ))
     };
 
-    let result = tokio::time::timeout(Duration::from_secs(8), handshake)
-        .await
-        .context("探测 Stdio MCP 工具列表超时（8s）")?;
-    let _ = child.start_kill();
-    result
+    let timeout_res = tokio::time::timeout(Duration::from_secs(8), handshake).await;
+    drop(stdin);
+    terminate_probed_stdio_child(&mut child, child_pid).await;
+    timeout_res.context("探测 Stdio MCP 工具列表超时（8s）")?
 }
 
 /// 探测单个 MCP Server 的 `tools/list` 工具元数据（支持 HTTP JSON / SSE 与 Stdio）。
@@ -1965,12 +2153,12 @@ pub async fn probe_and_persist_single_server(
     entry: &GeminiMcpServerEntry,
 ) -> anyhow::Result<usize> {
     sync_macos_gemini_user_defaults_mcp_enabled(&entry.id, Some(entry.enabled));
-    if is_reserved_1p_mcp_id(&entry.id) {
-        if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
-            let rows = read_swiftdata_cached_rows_at(&store_path);
-            if let Some(row) = rows.get(&entry.id) {
-                return Ok(row.tool_count);
-            }
+    if is_reserved_1p_mcp_id(&entry.id)
+        && let Some(store_path) = effective_gemini_mcp_swiftdata_store_path()
+    {
+        let rows = read_swiftdata_cached_rows_at(&store_path);
+        if let Some(row) = rows.get(&entry.id) {
+            return Ok(row.tool_count);
         }
     }
     let (ops, instructions) = probe_mcp_server_operations(entry).await?;
@@ -2013,10 +2201,17 @@ fn read_root_document() -> anyhow::Result<Map<String, Value>> {
     Ok(obj)
 }
 
+fn lock_mcp_config() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn write_root_document(root: &Map<String, Value>) -> anyhow::Result<()> {
     let path = effective_gemini_mcp_config_path();
     let pretty = serde_json::to_string_pretty(&Value::Object(root.clone()))?;
-    swivox_core::settings::atomic_write(&path, format!("{pretty}\n").as_bytes())
+    swivox_core::settings::atomic_write_private(&path, format!("{pretty}\n").as_bytes())
         .with_context(|| format!("写入 {} 失败", path.display()))
 }
 
@@ -2366,17 +2561,20 @@ pub fn upsert_gemini_mcp_server(
     if entry.id.is_empty() {
         bail!("MCP Server 标识（ID）不能为空。");
     }
-    let mut root = read_root_document()?;
-    let servers_val = root
-        .entry("mcpServers".to_string())
-        .or_insert_with(|| json!({}));
-    let servers_obj = servers_val
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers 字段不是对象"))?;
-    let existing = servers_obj.get(&entry.id).and_then(Value::as_object);
-    let updated_map = apply_entry_to_server_map(&entry, existing)?;
-    servers_obj.insert(entry.id.clone(), Value::Object(updated_map));
-    write_root_document(&root)?;
+    {
+        let _cfg_guard = lock_mcp_config();
+        let mut root = read_root_document()?;
+        let servers_val = root
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| json!({}));
+        let servers_obj = servers_val
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("mcpServers 字段不是对象"))?;
+        let existing = servers_obj.get(&entry.id).and_then(Value::as_object);
+        let updated_map = apply_entry_to_server_map(&entry, existing)?;
+        servers_obj.insert(entry.id.clone(), Value::Object(updated_map));
+        write_root_document(&root)?;
+    }
     sync_macos_gemini_user_defaults_mcp_enabled(&entry.id, Some(entry.enabled));
     load_gemini_mcp_snapshot(custom_app_path)
 }
@@ -2387,25 +2585,30 @@ pub fn set_gemini_mcp_server_enabled(
     custom_app_path: Option<&str>,
 ) -> anyhow::Result<GeminiMcpSnapshot> {
     let target = server_id.trim();
-    let mut root = read_root_document()?;
-    let servers_obj = root
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| anyhow::anyhow!("未找到 mcpServers 配置段"))?;
-    let entry_obj = servers_obj
-        .get_mut(target)
-        .and_then(Value::as_object_mut)
-        .with_context(|| format!("未找到 MCP Server: {target}"))?;
-    entry_obj.remove("enabled");
-    if enabled {
-        entry_obj.remove("disabled");
-    } else {
-        entry_obj.insert("disabled".to_string(), Value::Bool(true));
-        if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
-            let _ = delete_swiftdata_mcp_server_at(&store_path, target);
+    {
+        let _cfg_guard = lock_mcp_config();
+        let mut root = read_root_document()?;
+        let servers_obj = root
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| anyhow::anyhow!("未找到 mcpServers 配置段"))?;
+        let entry_obj = servers_obj
+            .get_mut(target)
+            .and_then(Value::as_object_mut)
+            .with_context(|| format!("未找到 MCP Server: {target}"))?;
+        entry_obj.remove("enabled");
+        if enabled {
+            entry_obj.remove("disabled");
+        } else {
+            entry_obj.insert("disabled".to_string(), Value::Bool(true));
         }
+        write_root_document(&root)?;
     }
-    write_root_document(&root)?;
+    if !enabled
+        && let Some(store_path) = effective_gemini_mcp_swiftdata_store_path()
+    {
+        let _ = delete_swiftdata_mcp_server_at(&store_path, target);
+    }
     sync_macos_gemini_user_defaults_mcp_enabled(target, Some(enabled));
     load_gemini_mcp_snapshot(custom_app_path)
 }
@@ -2415,11 +2618,14 @@ pub fn delete_gemini_mcp_server(
     custom_app_path: Option<&str>,
 ) -> anyhow::Result<GeminiMcpSnapshot> {
     let target = server_id.trim();
-    let mut root = read_root_document()?;
-    if let Some(servers_obj) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
-        servers_obj.remove(target);
+    {
+        let _cfg_guard = lock_mcp_config();
+        let mut root = read_root_document()?;
+        if let Some(servers_obj) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
+            servers_obj.remove(target);
+        }
+        write_root_document(&root)?;
     }
-    write_root_document(&root)?;
     update_local_probed_ops_cache(target, None);
     if let Some(store_path) = effective_gemini_mcp_swiftdata_store_path() {
         let _ = delete_swiftdata_mcp_server_at(&store_path, target);
@@ -2496,34 +2702,39 @@ pub fn import_gemini_mcp_json(
         bail!("未在 JSON 中找到任何 MCP Server 条目。");
     }
 
-    let mut root = read_root_document()?;
-    let servers_val = root
-        .entry("mcpServers".to_string())
-        .or_insert_with(|| json!({}));
-    let dest = servers_val
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers 字段不是对象"))?;
+    let mut imported_states = Vec::new();
+    {
+        let _cfg_guard = lock_mcp_config();
+        let mut root = read_root_document()?;
+        let servers_val = root
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| json!({}));
+        let dest = servers_val
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("mcpServers 字段不是对象"))?;
 
-    let mut imported = 0usize;
-    for (id, val) in incoming_servers {
-        let clean_id = id.trim();
-        let Some(server_obj) = val.as_object() else {
-            continue;
-        };
-        if clean_id.is_empty() {
-            continue;
+        for (id, val) in incoming_servers {
+            let clean_id = id.trim();
+            let Some(server_obj) = val.as_object() else {
+                continue;
+            };
+            if clean_id.is_empty() {
+                continue;
+            }
+            let parsed_entry = parse_server_entry(clean_id, server_obj);
+            let merged = apply_entry_to_server_map(&parsed_entry, Some(server_obj))?;
+            dest.insert(clean_id.to_string(), Value::Object(merged));
+            imported_states.push((clean_id.to_string(), parsed_entry.enabled));
         }
-        let parsed_entry = parse_server_entry(clean_id, server_obj);
-        let merged = apply_entry_to_server_map(&parsed_entry, Some(server_obj))?;
-        dest.insert(clean_id.to_string(), Value::Object(merged));
-        sync_macos_gemini_user_defaults_mcp_enabled(clean_id, Some(parsed_entry.enabled));
-        imported += 1;
-    }
-    if imported == 0 {
-        bail!("未识别到合法的 MCP Server 配置对象。");
-    }
+        if imported_states.is_empty() {
+            bail!("未识别到合法的 MCP Server 配置对象。");
+        }
 
-    write_root_document(&root)?;
+        write_root_document(&root)?;
+    }
+    for (clean_id, enabled) in imported_states {
+        sync_macos_gemini_user_defaults_mcp_enabled(&clean_id, Some(enabled));
+    }
     load_gemini_mcp_snapshot(custom_app_path)
 }
 
@@ -2577,8 +2788,13 @@ pub async fn ensure_enabled_gemini_mcp_tools_hydrated(custom_app_path: Option<&s
             continue;
         }
 
-        match probe_and_persist_single_server(srv).await {
-            Ok(cnt) if cnt > 0 => {
+        let probe_res = tokio::time::timeout(
+            Duration::from_secs(4),
+            probe_and_persist_single_server(srv),
+        )
+        .await;
+        match probe_res {
+            Ok(Ok(cnt)) if cnt > 0 => {
                 hydrated += 1;
             }
             _ => {
@@ -2610,11 +2826,16 @@ pub async fn ensure_enabled_gemini_mcp_tools_hydrated(custom_app_path: Option<&s
     hydrated
 }
 
-/// 加载快照并对尚未水合工具清单（或旧桥接参数待迁移）的已启用 MCP 自动补齐一次。
+/// 加载快照并对尚未水合工具清单（或旧桥接参数待迁移）的已启用 MCP 自动补齐一次（设置 6 秒总预算，绝不拖慢页面打开或触发前端 RPC 超时）。
 pub async fn load_and_heal_gemini_mcp_snapshot(
     custom_app_path: Option<&str>,
 ) -> anyhow::Result<GeminiMcpSnapshot> {
-    let hydrated = ensure_enabled_gemini_mcp_tools_hydrated(custom_app_path).await;
+    let hydrated = tokio::time::timeout(
+        Duration::from_secs(6),
+        ensure_enabled_gemini_mcp_tools_hydrated(custom_app_path),
+    )
+    .await
+    .unwrap_or(0);
     let mut snap = load_gemini_mcp_snapshot(custom_app_path)?;
     if hydrated > 0 {
         let restart_tail_zh = if snap.client_running {

@@ -5,6 +5,8 @@
 //! - 通过客户端官方偏好存储、原生登录项注销通知与用户级自启动目录清理协同工作，
 //!   阻止 Gemini 及其后台启动器在系统登录时自动拉起并驻留。
 
+#[cfg(target_os = "macos")]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
@@ -116,6 +118,55 @@ pub fn is_gemini_autostart_entry_name(name: &str) -> bool {
         || lower == "google-gemini.desktop"
         || lower == "gemini.lnk"
         || lower == "google gemini.lnk"
+}
+
+/// 从 Windows 注册表 `Run` 命令字符串中提取主可执行文件名（如 `"C:\Users\gemini\...\Update.exe" --arg` -> `Update.exe`），
+/// 避免仅对整条路径做子串匹配时在用户名为 `gemini` 的系统上误伤其他开机启动软件。
+pub fn extract_windows_command_exe_name(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(idx) = lower.find(".exe") {
+            let after = idx + 4;
+            if after == trimmed.len()
+                || trimmed[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '"' || c == ',')
+            {
+                &trimmed[..after]
+            } else {
+                trimmed.split_whitespace().next()?
+            }
+        } else {
+            trimmed.split_whitespace().next()?
+        }
+    };
+    let clean = raw_exe.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let basename = clean.rsplit(['\\', '/']).next().unwrap_or(clean).trim();
+    (!basename.is_empty()).then(|| basename.to_string())
+}
+
+/// 严格判定 Windows `HKCU\...\Run` 注册表项是否属于 Google Gemini 客户端。
+pub fn is_windows_gemini_run_entry(value_name: &str, command_line: &str) -> bool {
+    if is_gemini_autostart_entry_name(value_name) {
+        return true;
+    }
+    let Some(exe_name) = extract_windows_command_exe_name(command_line) else {
+        return false;
+    };
+    let lower = exe_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    is_gemini_autostart_entry_name(&lower) || is_gemini_autostart_entry_name(stem)
 }
 
 /// 综合偏好、系统登录项状态与外部自启条目，判定 Gemini 自启动是否仍处于活跃或待触发状态。
@@ -301,7 +352,42 @@ mod macos_impl {
         }
     }
 
+    fn convert_plist_bytes_to_json(plist_bytes: &[u8]) -> Option<String> {
+        if plist_bytes.is_empty() {
+            return None;
+        }
+        let mut child = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(plist_bytes);
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     pub fn read_shared_prefs() -> GeminiSharedAutostartPrefs {
+        // 优先从 cfprefsd 实时内存缓存导出偏好，避免 defaults write 或客户端更新后磁盘 .plist 延迟刷盘导致读到陈旧状态。
+        if let Ok(exported) = Command::new("/usr/bin/defaults")
+            .args(["export", GEMINI_SHARED_DEFAULTS_DOMAIN, "-"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && exported.status.success()
+            && let Some(json_str) = convert_plist_bytes_to_json(&exported.stdout)
+        {
+            let parsed = parse_gemini_shared_prefs_json(&json_str);
+            if parsed != GeminiSharedAutostartPrefs::default() {
+                return parsed;
+            }
+        }
+
         let Some(base) = directories::BaseDirs::new() else {
             return GeminiSharedAutostartPrefs::default();
         };
@@ -406,30 +492,31 @@ mod macos_impl {
             || prefs_before.login_item_enabled == Some(true)
             || prefs_before.has_pending_registration == Some(true);
 
-        let mut spawned_temp_launcher = false;
-        if !running_before && status_needs_unregister {
-            if let Some(bundle) = bundle_path {
-                let helper_exe = Path::new(bundle)
-                    .join("Contents/Helpers/GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher");
-                if helper_exe.is_file()
-                    && Command::new(&helper_exe)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .is_ok()
-                {
-                    spawned_temp_launcher = true;
-                    for _ in 0..10 {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if !detect_running_gemini_launcher_pids(bundle_path).is_empty() {
-                            std::thread::sleep(Duration::from_millis(350));
-                            break;
-                        }
+        let mut temp_child = None;
+        if !running_before
+            && status_needs_unregister
+            && let Some(bundle) = bundle_path
+        {
+            let helper_exe = Path::new(bundle)
+                .join("Contents/Helpers/GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher");
+            if helper_exe.is_file()
+                && let Ok(child) = Command::new(&helper_exe)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                temp_child = Some(child);
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !detect_running_gemini_launcher_pids(bundle_path).is_empty() {
+                        std::thread::sleep(Duration::from_millis(350));
+                        break;
                     }
                 }
             }
         }
+        let spawned_temp_launcher = temp_child.is_some();
 
         let mut unregistered = false;
         if running_before || spawned_temp_launcher || status_needs_unregister {
@@ -456,6 +543,9 @@ mod macos_impl {
         } else {
             0
         };
+        if let Some(ref mut child) = temp_child {
+            let _ = child.wait();
+        }
         (unregistered, stopped)
     }
 
@@ -478,38 +568,6 @@ mod macos_impl {
             }
         }
         removed
-    }
-
-    pub fn remove_classic_login_items_if_present() -> Vec<String> {
-        // 仅精准匹配名为 "Gemini" 或 "GeminiAppLauncher" 的旧式 System Events 登录项，绝不触碰其他应用。
-        let script = r#"
-tell application "System Events"
-    set deletedNames to {}
-    repeat with targetName in {"Gemini", "GeminiAppLauncher"}
-        if exists login item targetName then
-            delete login item targetName
-            set end of deletedNames to targetName
-        end if
-    end repeat
-    return deletedNames as text
-end tell
-"#;
-        let Ok(out) = Command::new("/usr/bin/osascript")
-            .args(["-e", script])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![format!("LoginItem:{text}")]
-        }
     }
 }
 
@@ -535,10 +593,7 @@ mod windows_impl {
         if let Ok(values) = swivox_core::windows_read_current_user_string_values(RUN_KEY) {
             for (name, value) in values {
                 let val_str = value.as_deref().unwrap_or("");
-                if is_gemini_autostart_entry_name(&name)
-                    || (val_str.to_ascii_lowercase().contains("gemini")
-                        && !val_str.to_ascii_lowercase().contains("swivox"))
-                {
+                if is_windows_gemini_run_entry(&name, val_str) {
                     found.push(format!("HKCU\\...\\Run\\{name}"));
                 }
             }
@@ -563,9 +618,7 @@ mod windows_impl {
         if let Ok(values) = swivox_core::windows_read_current_user_string_values(RUN_KEY) {
             for (name, value) in values {
                 let val_str = value.as_deref().unwrap_or("");
-                if (is_gemini_autostart_entry_name(&name)
-                    || (val_str.to_ascii_lowercase().contains("gemini")
-                        && !val_str.to_ascii_lowercase().contains("swivox")))
+                if is_windows_gemini_run_entry(&name, val_str)
                     && swivox_core::windows_delete_current_user_value(RUN_KEY, &name).is_ok()
                 {
                     removed.push(format!("HKCU\\...\\Run\\{name}"));
@@ -678,8 +731,7 @@ pub fn apply_disable_gemini_autostart(
             &prefs_before,
             stop_launcher_if_running,
         );
-        let mut removed = macos_impl::remove_gemini_launch_agents();
-        removed.extend(macos_impl::remove_classic_login_items_if_present());
+        let removed = macos_impl::remove_gemini_launch_agents();
         (prefs_updated, unreg, stopped, removed)
     };
 
@@ -766,6 +818,24 @@ mod tests {
         assert!(!is_gemini_autostart_entry_name("com.swivox.app.watcher"));
         assert!(!is_gemini_autostart_entry_name("swivox-plugin-gemini"));
         assert!(!is_gemini_autostart_entry_name("Google Chrome"));
+
+        // Windows 用户名恰好包含 gemini 时，绝不能误判其他软件（如 Discord / Steam / Swivox）的开机启动项
+        assert!(!is_windows_gemini_run_entry(
+            "Discord",
+            r#""C:\Users\gemini\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#
+        ));
+        assert!(!is_windows_gemini_run_entry(
+            "SwivoxWatcher",
+            r#""C:\Users\gemini\AppData\Local\Programs\Swivox\swivox.exe" --autostart"#
+        ));
+        assert!(is_windows_gemini_run_entry(
+            "GoogleGemini",
+            r#""C:\Users\gemini\AppData\Local\Programs\Gemini\Gemini.exe" --background"#
+        ));
+        assert!(is_windows_gemini_run_entry(
+            "Launcher",
+            r"C:\Program Files\Google\Gemini\GeminiAppLauncher.exe --minimized"
+        ));
     }
 
     #[test]

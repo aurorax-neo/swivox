@@ -745,9 +745,13 @@ pub struct StandardCustomCard {
     /// `(label, tone)`
     #[serde(default)]
     pub badges: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges_en: Vec<(String, String)>,
     /// `(label, value)`
     #[serde(default)]
     pub info_rows: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub info_rows_en: Vec<(String, String)>,
     #[serde(default)]
     pub actions: Vec<StandardCustomActionSpec>,
 }

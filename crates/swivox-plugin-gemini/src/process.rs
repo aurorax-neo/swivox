@@ -196,7 +196,7 @@ pub fn detect_running_gemini_pids(expected_bundle: Option<&str>) -> (Vec<u32>, V
     #[cfg(unix)]
     {
         let Ok(out) = Command::new("ps")
-            .args(["-axo", "pid=,args="])
+            .args(["-axo", "pid=,state=,args="])
             .output()
         else {
             return (Vec::new(), Vec::new());
@@ -219,7 +219,7 @@ pub fn detect_running_gemini_pids(expected_bundle: Option<&str>) -> (Vec<u32>, V
             if trimmed.is_empty() {
                 continue;
             }
-            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let mut parts = trimmed.splitn(3, char::is_whitespace);
             let Some(pid_str) = parts.next() else {
                 continue;
             };
@@ -229,7 +229,14 @@ pub fn detect_running_gemini_pids(expected_bundle: Option<&str>) -> (Vec<u32>, V
             if pid == self_pid {
                 continue;
             }
-            let args = parts.next().unwrap_or("").trim();
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            let rest_trimmed = rest.trim_start();
+            let mut state_and_args = rest_trimmed.splitn(2, char::is_whitespace);
+            let state = state_and_args.next().unwrap_or("").trim();
+            if state.starts_with('Z') {
+                continue;
+            }
+            let args = state_and_args.next().unwrap_or("").trim();
             if args.contains("Contents/MacOS/Gemini")
                 && (args.contains(bundle_prefix) || args.contains("/Gemini.app/Contents/MacOS/Gemini"))
                 && !args.contains("GeminiAppLauncher.app")
@@ -282,13 +289,14 @@ pub fn validate_proxy_url(raw: &str) -> anyhow::Result<String> {
     if trimmed.eq_ignore_ascii_case("direct") {
         return Ok("direct".to_string());
     }
-    let parsed = Url::parse(trimmed).with_context(|| format!("代理 URL 格式无效: {trimmed}"))?;
+    let redacted = crate::proxy_bridge::redact_proxy_url_for_display(trimmed);
+    let parsed = Url::parse(trimmed).with_context(|| format!("代理 URL 格式无效: {redacted}"))?;
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => {}
         other => bail!("不支持的代理协议 `{other}`（支持 http / https / socks5 / socks5h）"),
     }
     if parsed.host_str().unwrap_or("").is_empty() {
-        bail!("代理 URL 缺少主机名: {trimmed}");
+        bail!("代理 URL 缺少主机名: {redacted}");
     }
     Ok(trimmed.trim_end_matches('/').to_string())
 }
@@ -334,7 +342,10 @@ pub fn detect_running_gemini_launcher_pids(expected_bundle: Option<&str>) -> Vec
     }
     #[cfg(unix)]
     {
-        let Ok(out) = Command::new("ps").args(["-axo", "pid=,args="]).output() else {
+        let Ok(out) = Command::new("ps")
+            .args(["-axo", "pid=,state=,args="])
+            .output()
+        else {
             return Vec::new();
         };
         if !out.status.success() {
@@ -359,7 +370,13 @@ pub fn detect_running_gemini_launcher_pids(expected_bundle: Option<&str>) -> Vec
             if pid == self_pid {
                 continue;
             }
-            let args = parts.next().unwrap_or("").trim();
+            let rest = parts.next().unwrap_or("").trim_start();
+            let mut state_and_args = rest.splitn(2, char::is_whitespace);
+            let state = state_and_args.next().unwrap_or("").trim();
+            if state.starts_with('Z') {
+                continue;
+            }
+            let args = state_and_args.next().unwrap_or("").trim();
             if args.contains("GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher")
                 && (args.contains(bundle_prefix) || args.contains("/Gemini.app/Contents/Helpers/"))
             {

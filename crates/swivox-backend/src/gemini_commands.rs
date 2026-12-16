@@ -92,8 +92,15 @@ fn pick_lang_msg(zh: &str, en: &str) -> String {
 pub async fn fetch_standard_plugin_workspace(
     plugin_id: &str,
 ) -> anyhow::Result<StandardPluginWorkspaceSnapshot> {
-    let manifest = installed_plugin_manifest(plugin_id)
-        .ok_or_else(|| anyhow::anyhow!("插件 `{plugin_id}` 尚未安装"))?;
+    let manifest = installed_plugin_manifest(plugin_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            pick_lang_msg(
+                &format!("插件 `{plugin_id}` 尚未安装"),
+                &format!("Plugin `{plugin_id}` is not installed"),
+            )
+        )
+    })?;
     let detect: HostClientDetection = call_plugin_rpc(
         plugin_id,
         "host.detect",
@@ -187,7 +194,7 @@ pub async fn load_standard_plugin_snapshot(
 ) -> CommandResult<StandardPluginSnapshotPayload> {
     match fetch_standard_plugin_workspace(&plugin_id).await {
         Ok(snapshot) => ok(
-            "已加载插件工作区状态。",
+            pick_lang_msg("已加载插件工作区状态。", "Loaded plugin workspace status."),
             StandardPluginSnapshotPayload { snapshot },
         ),
         Err(err) => failed(
@@ -273,7 +280,10 @@ pub async fn start_standard_plugin_oauth(
     .await;
     match res {
         Ok(session) => ok(
-            "已生成 OAuth 授权地址，请在浏览器中完成登录。",
+            pick_lang_msg(
+                "已生成 OAuth 授权地址，请在浏览器中完成登录。",
+                "Generated OAuth sign-in URL. Complete authorization in your browser.",
+            ),
             StandardOAuthStartPayload {
                 session: Some(session),
             },
@@ -377,8 +387,14 @@ pub async fn export_standard_plugin_accounts(
     match res {
         Ok(out) => {
             let msg = match target_path {
-                Some(p) => format!("已导出 {} 个账号至 {}。", out.count, p.display()),
-                None => format!("已导出 {} 个账号 JSON。", out.count),
+                Some(p) => pick_lang_msg(
+                    &format!("已导出 {} 个账号至 {}。", out.count, p.display()),
+                    &format!("Exported {} account(s) to {}.", out.count, p.display()),
+                ),
+                None => pick_lang_msg(
+                    &format!("已导出 {} 个账号 JSON。", out.count),
+                    &format!("Exported {} account(s) JSON.", out.count),
+                ),
             };
             ok(
                 msg,
@@ -732,7 +748,10 @@ pub async fn load_standard_plugin_skills(
     )
     .await
     {
-        Ok(skills) => ok("已加载 Skills 清单。", StandardSkillsPayload { skills }),
+        Ok(skills) => ok(
+            pick_lang_msg("已加载 Skills 清单。", "Loaded Skills list."),
+            StandardSkillsPayload { skills },
+        ),
         Err(err) => failed(
             format!("{err:#}"),
             StandardSkillsPayload {
@@ -761,7 +780,10 @@ pub async fn install_standard_plugin_skill(
     .await
     {
         Ok(skills) => ok(
-            format!("已安装并启用 Skill：{id}"),
+            pick_lang_msg(
+                &format!("已安装并启用 Skill：{id}"),
+                &format!("Installed and enabled Skill: {id}"),
+            ),
             StandardSkillsPayload { skills },
         ),
         Err(err) => failed(
@@ -788,9 +810,15 @@ pub async fn toggle_standard_plugin_skill(
     {
         Ok(skills) => ok(
             if enabled {
-                format!("已启用 Skill：{id}")
+                pick_lang_msg(
+                    &format!("已启用 Skill：{id}"),
+                    &format!("Enabled Skill: {id}"),
+                )
             } else {
-                format!("已停用 Skill：{id}")
+                pick_lang_msg(
+                    &format!("已停用 Skill：{id}"),
+                    &format!("Disabled Skill: {id}"),
+                )
             },
             StandardSkillsPayload { skills },
         ),
@@ -816,7 +844,10 @@ pub async fn uninstall_standard_plugin_skill(
     .await
     {
         Ok(skills) => ok(
-            format!("已卸载 Skill 并归档至备份目录：{id}"),
+            pick_lang_msg(
+                &format!("已卸载 Skill 并归档至备份目录：{id}"),
+                &format!("Uninstalled Skill and archived to backup: {id}"),
+            ),
             StandardSkillsPayload { skills },
         ),
         Err(err) => failed(
@@ -840,7 +871,10 @@ pub async fn restore_standard_plugin_skill_backup(
     )
     .await
     {
-        Ok(skills) => ok("已从备份恢复 Skill。", StandardSkillsPayload { skills }),
+        Ok(skills) => ok(
+            pick_lang_msg("已从备份恢复 Skill。", "Restored Skill from backup."),
+            StandardSkillsPayload { skills },
+        ),
         Err(err) => failed(
             format!("{err:#}"),
             StandardSkillsPayload {
@@ -862,7 +896,10 @@ pub async fn delete_standard_plugin_skill_backup(
     )
     .await
     {
-        Ok(skills) => ok("已删除 Skill 备份。", StandardSkillsPayload { skills }),
+        Ok(skills) => ok(
+            pick_lang_msg("已删除 Skill 备份。", "Deleted Skill backup."),
+            StandardSkillsPayload { skills },
+        ),
         Err(err) => failed(
             format!("{err:#}"),
             StandardSkillsPayload {
@@ -884,7 +921,10 @@ pub async fn upsert_standard_plugin_skill_repo(
     )
     .await
     {
-        Ok(skills) => ok("已保存 Skill 仓库源。", StandardSkillsPayload { skills }),
+        Ok(skills) => ok(
+            pick_lang_msg("已保存 Skill 仓库源。", "Saved Skill repository source."),
+            StandardSkillsPayload { skills },
+        ),
         Err(err) => failed(
             format!("{err:#}"),
             StandardSkillsPayload {
@@ -906,7 +946,10 @@ pub async fn delete_standard_plugin_skill_repo(
     )
     .await
     {
-        Ok(skills) => ok("已移除 Skill 仓库源。", StandardSkillsPayload { skills }),
+        Ok(skills) => ok(
+            pick_lang_msg("已移除 Skill 仓库源。", "Removed Skill repository source."),
+            StandardSkillsPayload { skills },
+        ),
         Err(err) => failed(
             format!("{err:#}"),
             StandardSkillsPayload {

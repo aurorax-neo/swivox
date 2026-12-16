@@ -439,23 +439,32 @@ pub fn build_standard_antigravity_accounts_snapshot() -> StandardAccountsSnapsho
     custom_paths_by_target.insert("ide".to_string(), snap.custom_ide_path.clone());
 
     let mut fp_rows = Vec::new();
+    let mut fp_rows_en = Vec::new();
     if let Some(ref prof) = snap.current_device_profile {
         fp_rows.push(("machineId".to_string(), prof.machine_id.clone()));
         fp_rows.push(("macMachineId".to_string(), prof.mac_machine_id.clone()));
         fp_rows.push(("devDeviceId".to_string(), prof.dev_device_id.clone()));
         fp_rows.push(("sqmId".to_string(), prof.sqm_id.clone()));
+        fp_rows_en = fp_rows.clone();
     } else {
         fp_rows.push((
             "状态".to_string(),
             "尚未读取到 storage.json 指纹记录（首次切号或点击重生成时自动创建）".to_string(),
         ));
+        fp_rows_en.push((
+            "Status".to_string(),
+            "No storage.json fingerprint found yet (created automatically on first switch or regeneration)".to_string(),
+        ));
     }
 
     let mut fp_badges = Vec::new();
+    let mut fp_badges_en = Vec::new();
     if snap.has_device_baseline {
         fp_badges.push(("原始基线已备份".to_string(), "good".to_string()));
+        fp_badges_en.push(("Baseline Backed Up".to_string(), "good".to_string()));
     } else {
         fp_badges.push(("待备份基线".to_string(), "secondary".to_string()));
+        fp_badges_en.push(("Baseline Pending".to_string(), "secondary".to_string()));
     }
 
     let mut fp_actions = vec![StandardCustomActionSpec {
@@ -494,7 +503,9 @@ pub fn build_standard_antigravity_accounts_snapshot() -> StandardAccountsSnapsho
         subtitle_zh: "为每个 Google 账号绑定独立的 machineId / macMachineId / devDeviceId / sqmId，切号时自动同步写入，降低多账号关联风控。".to_string(),
         subtitle_en: "Binds independent machineId / macMachineId / devDeviceId / sqmId per Google account on switch.".to_string(),
         badges: fp_badges,
+        badges_en: fp_badges_en,
         info_rows: fp_rows,
+        info_rows_en: fp_rows_en,
         actions: fp_actions,
     }];
 
@@ -535,7 +546,9 @@ pub fn build_standard_antigravity_accounts_snapshot() -> StandardAccountsSnapsho
                 subtitle_zh: "当前运行中的实例由系统外部直接拉起，未注入免 TUN 隔离代理参数；点击下方按钮可一键清理并以受管隔离代理重启。".to_string(),
                 subtitle_en: "The running instance was launched outside Swivox without isolated proxy flags.".to_string(),
                 badges: vec![("代理未接管".to_string(), "warn".to_string())],
+                badges_en: vec![("Unmanaged Proxy".to_string(), "warn".to_string())],
                 info_rows: Vec::new(),
+                info_rows_en: Vec::new(),
                 actions: conflict_actions,
             },
         );

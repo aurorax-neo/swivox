@@ -909,7 +909,6 @@ impl AppStore {
         self.std_import_open = false;
         self.std_mcp_editor_open = false;
         self.std_mcp_import_open = false;
-        self.std_mcp_syncing = false;
         self.std_skills_repos_open = false;
         self.plugin_3p_modal_open = false;
         self.pending_3p_plugin_trust = None;
@@ -5014,7 +5013,7 @@ impl AppStore {
                 if store.active_tool == expected_id && res.payload.mcp.is_some() {
                     store.std_mcp_snapshot = res.payload.mcp;
                 }
-                if restart_client {
+                if restart_client && store.active_tool == expected_id {
                     store.refresh_standard_plugin_workspace(cx);
                 }
                 store.set_notice(t("MCP 服务器"), res.message, &res.status, cx);

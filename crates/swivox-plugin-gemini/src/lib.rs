@@ -3,8 +3,8 @@
 //! 能力矩阵：
 //! - `Gemini.app` 原生 Google OAuth PKCE (`S256`) 多账号登录、重新授权（需二次确认）、弹窗编辑、多选导出（文件 `0600` / 剪贴板）
 //! - `Gemini.app` 独立 5h / 7d 额度与 AI 积分查询（`RobinService/GetUsageInfo`，与 Antigravity `cloudcode-pa` 物理独立）及点灯人（Lamplighter）`gemini` 实时监控
-//! - `/Applications/Gemini.app` 原生 `--refresh_token` 一键账号切换 + 免 TUN 隔离代理启动 / 停止 / 重启
-//! - `~/.gemini/config/mcp_config.json` 可视化 CRUD 与 5 个内置官方 `Contents/Helpers/*_mcp_server` 一键挂载
+//! - `/Applications/Gemini.app` 原生加密凭据热切与会话保险库 + 免 TUN 隔离代理启动 / 停止 / 重启 + 禁止开机自启动守护
+//! - `~/.gemini/config/mcp_config.json` 可视化 CRUD、5 个内置官方 `Contents/Helpers/*_mcp_server` 一键挂载与内置 HTTP/SSE 转 Stdio 协议桥接
 //! - `~/.gemini/config/skills/` 技能仓库安装、启停软链与备份恢复
 
 pub mod accounts;
@@ -60,11 +60,11 @@ use crate::proxy_bridge::{
     PROXY_BRIDGE_RELEASES_URL, ProxyBridgeStartOutcome, ProxyBridgeStatus,
     build_macos_gemini_process_pattern, build_win_linux_gemini_process_pattern,
     current_platform_download_hint_zh, current_platform_engine_label,
-    download_and_launch_proxy_bridge_installer, ensure_proxy_bridge_for_gemini,
-    inspect_proxy_bridge_status, open_macos_system_extension_settings,
-    open_proxy_bridge_releases_in_browser, probe_gemini_oauth_connectivity,
-    purge_proxy_bridge_artifacts, quit_proxy_bridge_gui, redact_proxy_url_for_display,
-    stop_managed_proxy_bridge,
+    current_platform_engine_label_en, download_and_launch_proxy_bridge_installer,
+    ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status,
+    open_macos_system_extension_settings, open_proxy_bridge_releases_in_browser,
+    probe_gemini_oauth_connectivity, purge_proxy_bridge_artifacts, quit_proxy_bridge_gui,
+    redact_proxy_url_for_display, stop_managed_proxy_bridge,
 };
 use crate::quota::{GeminiQuotaSnapshot, fetch_native_gemini_quota, format_gemini_tier_badge};
 use crate::session_vault::{
@@ -95,14 +95,15 @@ impl ProviderPlugin for GeminiProviderPlugin {
             name: "Gemini",
             vendor: "Google",
             version: env!("CARGO_PKG_VERSION"),
-            summary_zh: "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、内置 MCP 与 Skills 管理。",
-            summary_en: "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, MCP & Skills.",
+            summary_zh: "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、禁止开机自启守护、MCP（Stdio + HTTP/SSE 桥接）与 Skills 管理。",
+            summary_en: "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, autostart blocker, MCP (Stdio + HTTP/SSE bridge) & Skills.",
             capabilities_zh: &[
                 "Gemini 原生 OAuth PKCE 多账号",
                 "Gemini 独立 5h / 7d 额度监控",
                 "原生加密凭据热切与 ~/.gemini 同步",
                 "ProxyBridge 免 TUN 按进程代理",
-                "5 个内置官方 MCP 一键挂载",
+                "禁止 Gemini 开机自启动守护",
+                "内置 MCP 挂载与 HTTP/SSE 协议桥接",
                 "~/.gemini/config/skills 管理",
             ],
             capabilities_en: &[
@@ -110,7 +111,8 @@ impl ProviderPlugin for GeminiProviderPlugin {
                 "Independent 5h / 7d Gemini Quota",
                 "Encrypted Session Hot-Switch & ~/.gemini Sync",
                 "ProxyBridge No-TUN Process Proxy",
-                "5 Bundled Official MCP Servers",
+                "Gemini Login Autostart Blocker",
+                "Bundled MCP & HTTP/SSE Protocol Bridge",
                 "~/.gemini/config/skills Manager",
             ],
             supported_platforms: &["macOS", "Windows", "Linux"],
@@ -705,37 +707,57 @@ fn build_gemini_proxy_bridge_custom_card(
     };
 
     let mut badges = Vec::new();
+    let mut badges_en = Vec::new();
     if pb.managed_running {
         if pb.awaiting_approval {
             badges.push(("待系统扩展授权".to_string(), "warn".to_string()));
+            badges_en.push(("Awaiting Extension Approval".to_string(), "warn".to_string()));
         } else {
             badges.push(("免 TUN 接管中".to_string(), "good".to_string()));
+            badges_en.push(("No-TUN Active".to_string(), "good".to_string()));
         }
     } else if pb.installed {
-        let ver = if pb.bundled {
-            pb.version
-                .as_deref()
-                .map(|v| format!("内置 ProxyBridge v{v}"))
-                .unwrap_or_else(|| "内置免外挂引擎就绪".to_string())
+        let (ver_zh, ver_en) = if pb.bundled {
+            (
+                pb.version
+                    .as_deref()
+                    .map(|v| format!("内置 ProxyBridge v{v}"))
+                    .unwrap_or_else(|| "内置免外挂引擎就绪".to_string()),
+                pb.version
+                    .as_deref()
+                    .map(|v| format!("Bundled ProxyBridge v{v}"))
+                    .unwrap_or_else(|| "Bundled Engine Ready".to_string()),
+            )
         } else {
-            pb.version
-                .as_deref()
-                .map(|v| format!("ProxyBridge v{v}"))
-                .unwrap_or_else(|| "引擎已就绪".to_string())
+            (
+                pb.version
+                    .as_deref()
+                    .map(|v| format!("ProxyBridge v{v}"))
+                    .unwrap_or_else(|| "引擎已就绪".to_string()),
+                pb.version
+                    .as_deref()
+                    .map(|v| format!("ProxyBridge v{v}"))
+                    .unwrap_or_else(|| "Engine Ready".to_string()),
+            )
         };
-        badges.push((ver, "info".to_string()));
+        badges.push((ver_zh, "info".to_string()));
+        badges_en.push((ver_en, "info".to_string()));
     } else {
         badges.push(("需安装 ProxyBridge".to_string(), "warn".to_string()));
+        badges_en.push(("ProxyBridge Required".to_string(), "warn".to_string()));
     }
 
     if active_session_bound {
         badges.push(("客户端会话已绑定".to_string(), "good".to_string()));
+        badges_en.push(("Client Session Bound".to_string(), "good".to_string()));
     } else if active_acc.is_some() {
         badges.push(("待客户端首次登录".to_string(), "warn".to_string()));
+        badges_en.push(("Initial Sign-In Pending".to_string(), "warn".to_string()));
     }
 
     if pb.gui_running {
         badges.push(("GUI 运行中".to_string(), "warn".to_string()));
+        badges_en.push(("GUI Running".to_string(), "warn".to_string()));
     }
 
     let step1_val = if has_proxy {
@@ -852,6 +874,90 @@ fn build_gemini_proxy_bridge_custom_card(
         }
     };
 
+    let step1_val_en = if has_proxy {
+        format!("✓ {}", redact_proxy_url_for_display(eff_proxy))
+    } else {
+        "Unassigned (Direct) · Select an upstream proxy node below if Google is blocked".to_string()
+    };
+    let step2_val_en = if pb.managed_running {
+        let active_px = pb
+            .active_proxy_display
+            .as_deref()
+            .map(redact_proxy_url_for_display)
+            .unwrap_or_else(|| redact_proxy_url_for_display(eff_proxy));
+        if pb.awaiting_approval {
+            format!(
+                "⏳ Awaiting approval (PID {} -> {active_px}) · Enable ProxyBridge in System Settings -> Login Items & Extensions -> Network Extensions",
+                pb.managed_pid.unwrap_or(0)
+            )
+        } else if cfg!(target_os = "macos") {
+            format!(
+                "✓ Running (PID {} -> {active_px} · DNS Proxy: {})",
+                pb.managed_pid.unwrap_or(0),
+                if state.proxy_bridge_dns_enabled {
+                    "On"
+                } else {
+                    "Off"
+                }
+            )
+        } else {
+            format!("✓ Running (PID {} -> {active_px})", pb.managed_pid.unwrap_or(0))
+        }
+    } else if pb.installed {
+        let ver = pb
+            .version
+            .as_deref()
+            .map(|v| format!("v{v} · "))
+            .unwrap_or_default();
+        if auto_enabled {
+            format!("✓ Ready ({ver}auto-starts on Gemini launch or account switch)")
+        } else {
+            format!("Installed ({ver}auto-link disabled)")
+        }
+    } else if let Some(ref cached) = pb.cached_installer_path {
+        let fname = Path::new(cached)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("installer");
+        format!("Downloaded ({fname}) · Click 'Open Downloaded Installer' below")
+    } else {
+        "Not installed · Click 'Download & Install ProxyBridge' below".to_string()
+    };
+    let step3_val_en = match active_acc {
+        None => "No Gemini account added in Accounts & Quota yet".to_string(),
+        Some(acc) if active_session_bound => {
+            if live_owner_id == Some(acc.id.as_str()) {
+                format!("✓ Bound & currently signed into {} (1-click switching ready)", acc.email)
+            } else if let Some(ref other_email) = live_owner_email {
+                format!(
+                    "✓ Bound to {} (client currently signed into {other_email}; click Switch & Restart to apply)",
+                    acc.email
+                )
+            } else {
+                format!("✓ Bound to {} (1-click sign-in-free switching ready)", acc.email)
+            }
+        }
+        Some(acc) if live_logged_in && live_is_different_account => {
+            if let Some(ref other_email) = live_owner_email {
+                format!(
+                    "⚠ Client is signed into {other_email} (archived), not {} · Click Launch to Sign In and select {}",
+                    acc.email, acc.email
+                )
+            } else {
+                format!(
+                    "⚠ Client is signed into an unlisted Google account · Add it or click Launch to Sign In as {}",
+                    acc.email
+                )
+            }
+        }
+        Some(acc) if live_logged_in => {
+            format!("Client signed in · Click Sync Client Session to bind to {}", acc.email)
+        }
+        Some(acc) => {
+            format!("Ready to bind {} on next launch / switch", acc.email)
+        }
+    };
+
     let mut info_rows = vec![
         ("① 上游代理节点".to_string(), step1_val),
         ("② 免 TUN 代理引擎".to_string(), step2_val),
@@ -861,13 +967,28 @@ fn build_gemini_proxy_bridge_custom_card(
             format!("{} · 仅接管 {}", current_platform_engine_label(), target_pattern),
         ),
     ];
+    let mut info_rows_en = vec![
+        ("1. Upstream Proxy".to_string(), step1_val_en),
+        ("2. No-TUN Engine".to_string(), step2_val_en),
+        ("3. Client Session".to_string(), step3_val_en),
+        (
+            "Engine & Process Rule".to_string(),
+            format!(
+                "{} · Scoped to {}",
+                current_platform_engine_label_en(),
+                target_pattern
+            ),
+        ),
+    ];
 
     if let Some(ref err) = pb.last_error {
         info_rows.push(("最近异常".to_string(), err.clone()));
+        info_rows_en.push(("Last Error".to_string(), err.clone()));
     } else if let Some(ref line) = pb.last_log_line
         && pb.managed_running
     {
         info_rows.push(("引擎日志".to_string(), line.clone()));
+        info_rows_en.push(("Engine Log".to_string(), line.clone()));
     }
 
     let mut actions = Vec::new();
@@ -1110,7 +1231,9 @@ fn build_gemini_proxy_bridge_custom_card(
         subtitle_zh: "官方 Gemini.app 内置 ArgoLib 会忽略代理环境变量。按下方 3 步完成免 TUN 代理与客户端首次登录绑定，后续切号与启动即可免登录直达。".to_string(),
         subtitle_en: "Official Gemini.app ignores proxy env vars (CURLOPT_NOPROXY=*). Complete the 3 steps below once for automatic no-TUN routing and 1-click account switching.".to_string(),
         badges,
+        badges_en,
         info_rows,
+        info_rows_en,
         actions,
     }
 }
@@ -1121,65 +1244,98 @@ fn build_gemini_autostart_guard_custom_card(state: &GeminiPluginState) -> Standa
         Some(&state.custom_app_path),
     );
     let mut badges = Vec::new();
+    let mut badges_en = Vec::new();
     if state.disable_gemini_autostart {
         if status.autostart_active {
             badges.push(("守护已开 · 待清理残留".to_string(), "warn".to_string()));
+            badges_en.push(("Guard On · Pending Cleanup".to_string(), "warn".to_string()));
         } else {
             badges.push(("已禁止自启动".to_string(), "good".to_string()));
+            badges_en.push(("Autostart Blocked".to_string(), "good".to_string()));
         }
     } else if status.autostart_active {
         badges.push(("系统自启动活跃".to_string(), "warn".to_string()));
+        badges_en.push(("Autostart Active".to_string(), "warn".to_string()));
     } else {
         badges.push(("未开启守护".to_string(), "secondary".to_string()));
+        badges_en.push(("Guard Disabled".to_string(), "secondary".to_string()));
     }
     if status.launcher_running {
         badges.push(("后台启动器运行中".to_string(), "info".to_string()));
+        badges_en.push(("Launcher Running".to_string(), "info".to_string()));
     }
 
-    let login_item_desc = match status.system_login_item_status.as_deref() {
+    let (login_item_desc, login_item_desc_en) = match status.system_login_item_status.as_deref() {
         Some(raw) => match raw.trim().to_ascii_uppercase().as_str() {
-            "ENABLED" => "已注册开机自启 (ENABLED)".to_string(),
-            "REQUIRES_APPROVAL" => "待系统设置审批 (REQUIRES_APPROVAL)".to_string(),
-            "NOT_REGISTERED" => "已注销 (NOT_REGISTERED)".to_string(),
-            "NOT_FOUND" => "未注册 (NOT_FOUND)".to_string(),
-            other => other.to_string(),
+            "ENABLED" => (
+                "已注册开机自启 (ENABLED)".to_string(),
+                "Registered at login (ENABLED)".to_string(),
+            ),
+            "REQUIRES_APPROVAL" => (
+                "待系统设置审批 (REQUIRES_APPROVAL)".to_string(),
+                "Awaiting approval (REQUIRES_APPROVAL)".to_string(),
+            ),
+            "NOT_REGISTERED" => (
+                "已注销 (NOT_REGISTERED)".to_string(),
+                "Unregistered (NOT_REGISTERED)".to_string(),
+            ),
+            "NOT_FOUND" => (
+                "未注册 (NOT_FOUND)".to_string(),
+                "Not registered (NOT_FOUND)".to_string(),
+            ),
+            other => (other.to_string(), other.to_string()),
         },
         None => {
             if status.external_autostart_entries.is_empty() {
-                "未检测到活跃开机启动项".to_string()
+                (
+                    "未检测到活跃开机启动项".to_string(),
+                    "No active login startup entry detected".to_string(),
+                )
             } else {
-                format!(
-                    "检测到 {} 项外部自启动条目",
-                    status.external_autostart_entries.len()
+                let n = status.external_autostart_entries.len();
+                (
+                    format!("检测到 {n} 项外部自启动条目"),
+                    format!("{n} external autostart entry(s) detected"),
                 )
             }
         }
     };
 
-    let pref_desc = match (
+    let (pref_desc, pref_desc_en) = match (
         status.pref_login_item_enabled,
         status.pref_pending_registration,
         status.pref_completed_initial_registration,
     ) {
-        (Some(false), Some(false) | None, Some(true)) => {
-            "✓ 已锁止（loginItemEnabled=false，禁止首次自动注册）".to_string()
-        }
+        (Some(false), Some(false) | None, Some(true)) => (
+            "✓ 已锁止（loginItemEnabled=false，禁止首次自动注册）".to_string(),
+            "✓ Locked (loginItemEnabled=false, prevents automatic registration)".to_string(),
+        ),
         (None, None, None) => {
             if cfg!(target_os = "macos") {
-                "未初始化（开启后将写入防自动注册锁止偏好）".to_string()
+                (
+                    "未初始化（开启后将写入防自动注册锁止偏好）".to_string(),
+                    "Uninitialized (enabling writes anti-registration preference locks)"
+                        .to_string(),
+                )
             } else {
-                "通过用户级系统启动项检测与清理生效".to_string()
+                (
+                    "通过用户级系统启动项检测与清理生效".to_string(),
+                    "Enforced via user-level startup entry detection and cleanup".to_string(),
+                )
             }
         }
-        (en, pend, init) => format!(
-            "loginItemEnabled={} · pending={} · initialDone={}",
-            en.map(|b| if b { "true" } else { "false" })
-                .unwrap_or("unset"),
-            pend.map(|b| if b { "true" } else { "false" })
-                .unwrap_or("false"),
-            init.map(|b| if b { "true" } else { "false" })
-                .unwrap_or("false"),
-        ),
+        (en, pend, init) => {
+            let s = format!(
+                "loginItemEnabled={} · pending={} · initialDone={}",
+                en.map(|b| if b { "true" } else { "false" })
+                    .unwrap_or("unset"),
+                pend.map(|b| if b { "true" } else { "false" })
+                    .unwrap_or("false"),
+                init.map(|b| if b { "true" } else { "false" })
+                    .unwrap_or("false"),
+            );
+            (s.clone(), s)
+        }
     };
 
     let mut info_rows = vec![
@@ -1202,11 +1358,31 @@ fn build_gemini_autostart_guard_custom_card(state: &GeminiPluginState) -> Standa
             },
         ),
     ];
+    let mut info_rows_en = vec![
+        (
+            "Autostart Blocker Guard".to_string(),
+            if state.disable_gemini_autostart {
+                "✓ Enabled (locks preferences & blocks re-registration on launch / switch / stop)"
+                    .to_string()
+            } else {
+                "Disabled (allows Gemini client to manage its own login startup item)".to_string()
+            },
+        ),
+        ("System Login Item".to_string(), login_item_desc_en),
+        ("Client Startup Prefs".to_string(), pref_desc_en),
+        (
+            "Background Launcher".to_string(),
+            if status.launcher_running {
+                "Running (GeminiAppLauncher background helper)".to_string()
+            } else {
+                "Not running".to_string()
+            },
+        ),
+    ];
     if !status.external_autostart_entries.is_empty() {
-        info_rows.push((
-            "外部自启动条目".to_string(),
-            status.external_autostart_entries.join(" · "),
-        ));
+        let joined = status.external_autostart_entries.join(" · ");
+        info_rows.push(("外部自启动条目".to_string(), joined.clone()));
+        info_rows_en.push(("External Startup Entries".to_string(), joined));
     }
 
     let actions = vec![
@@ -1251,7 +1427,9 @@ fn build_gemini_autostart_guard_custom_card(state: &GeminiPluginState) -> Standa
         subtitle_zh: "无需修改安装包签名，通过原生登录项注销通知、共享偏好锁止与用户级自启动目录清理，彻底阻止 Gemini 及其后台启动器在系统登录时自动拉起。".to_string(),
         subtitle_en: "Blocks Gemini and its background launcher from auto-starting at login without altering signed app bundles, combining native login-item unregistration, preference locking, and user autostart cleanup.".to_string(),
         badges,
+        badges_en,
         info_rows,
+        info_rows_en,
         actions,
     }
 }
@@ -1456,7 +1634,11 @@ fn gemini_lifecycle_op_lock() -> &'static tokio::sync::Mutex<()> {
 
 fn is_mutating_lifecycle_rpc(method: &str, params: &Value) -> bool {
     match method {
-        "host.launch" | "host.stop" | "lifecycle.purge_data" | "accounts.switch" => true,
+        "host.launch"
+        | "host.stop"
+        | "lifecycle.purge_data"
+        | "accounts.switch"
+        | "enhance.save_settings" => true,
         "mcp.sync_tools" => params
             .get("restartClient")
             .and_then(Value::as_bool)
@@ -1552,7 +1734,10 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                 };
                 Ok(serde_json::to_value(StandardLaunchOutcome {
                     restarted: out.restarted,
-                    proxy_applied: out.proxy_applied,
+                    proxy_applied: out
+                        .proxy_applied
+                        .as_deref()
+                        .map(redact_proxy_url_for_display),
                     message_zh: msg_zh,
                     message_en: msg_en,
                 })?)
@@ -1859,11 +2044,14 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                     .or_else(|| params.get("customAppPath").and_then(Value::as_str))
                     .unwrap_or_default()
                     .to_string();
-                crate::accounts::update_gemini_launch_settings(
-                    custom_app_path,
-                    proxy_mode,
-                    proxy_url,
-                )?;
+                tokio::task::spawn_blocking(move || {
+                    crate::accounts::update_gemini_launch_settings(
+                        custom_app_path,
+                        proxy_mode,
+                        proxy_url,
+                    )
+                })
+                .await??;
                 Ok(serde_json::to_value(StandardActionResult {
                     message_zh: "已保存 Gemini.app 启动路径与免 TUN 隔离代理设置。".to_string(),
                     message_en: "Saved Gemini.app launch path and proxy settings.".to_string(),
@@ -2247,11 +2435,16 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                             {
                                 let install =
                                     discover_gemini_installation(Some(&state_after.custom_app_path));
+                                let target_path = if cfg!(target_os = "macos") {
+                                    install.bundle_path
+                                } else {
+                                    install.executable_path
+                                };
                                 let _ = tokio::task::spawn_blocking(move || {
                                     ensure_proxy_bridge_for_gemini(
                                         "enabled",
                                         eff_proxy.as_deref(),
-                                        install.bundle_path.as_deref(),
+                                        target_path.as_deref(),
                                         next_dns,
                                         true,
                                     )
@@ -2320,18 +2513,32 @@ impl StdioPluginHandler for GeminiStdioRpcHandler {
                         } else {
                             "直连受阻（Gemini.app 的 CURLOPT_NOPROXY=* 会超时），建议安装开源 ProxyBridge 免 TUN 代理，或在代理软件开启 TUN。"
                         };
+                        let advice_en = if probe.direct_ok {
+                            "Direct/TUN access to Google OAuth is reachable; official Gemini.app can sign in directly."
+                        } else if pb.managed_running {
+                            "Direct access is blocked, but ProxyBridge no-TUN proxy is active and will route Gemini.app OAuth traffic."
+                        } else if pb.installed {
+                            "Direct access is blocked (Gemini.app sets CURLOPT_NOPROXY=*); click 'Start No-TUN Proxy' before signing in."
+                        } else {
+                            "Direct access is blocked (Gemini.app sets CURLOPT_NOPROXY=*); install ProxyBridge or enable TUN in your proxy client."
+                        };
                         let proxy_part = probe
                             .proxy_detail
                             .as_deref()
                             .map(|d| format!("；{d}"))
+                            .unwrap_or_default();
+                        let proxy_part_en = probe
+                            .proxy_detail_en
+                            .as_deref()
+                            .map(|d| format!("; {d}"))
                             .unwrap_or_default();
                         let msg_zh = format!(
                             "OAuth 连通性检测：{}{proxy_part}。{advice_zh}",
                             probe.direct_detail
                         );
                         let msg_en = format!(
-                            "OAuth connectivity: direct={} ({})",
-                            probe.direct_ok, probe.direct_detail
+                            "OAuth connectivity: {}{proxy_part_en}. {advice_en}",
+                            probe.direct_detail_en
                         );
                         Ok(serde_json::to_value(StandardActionResult {
                             message_zh: msg_zh,
@@ -3055,7 +3262,7 @@ mod tests {
 
             // 校验 SwiftData 表已写入 Z_PK=9 的 html1 行且 ZCOMMAND 指向桥接二进制、ZSANDBOXCONFIGDATA 为 NULL、敏感 Header 仅存于环境变量
             let conn = Connection::open(&store_path).unwrap();
-            let (pk, is_bundled, zcmd, zargs, zenv, zsbx, desc, ops_raw): (
+            type StoredRowTuple = (
                 i64,
                 i64,
                 String,
@@ -3064,7 +3271,8 @@ mod tests {
                 Option<Vec<u8>>,
                 String,
                 Vec<u8>,
-            ) = conn
+            );
+            let (pk, is_bundled, zcmd, zargs, zenv, zsbx, desc, ops_raw): StoredRowTuple = conn
                 .query_row(
                     "SELECT Z_PK, ZISBUNDLED, ZCOMMAND, ZARGUMENTS, ZENVIRONMENTVARIABLES, ZSANDBOXCONFIGDATA, ZSERVERDESCRIPTION, ZSUPPORTEDOPERATIONSDATA FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZID = 'html1'",
                     [],
@@ -3475,5 +3683,77 @@ mod tests {
         );
 
         crate::accounts::set_gemini_accounts_path_for_tests(prev);
+    }
+
+    #[test]
+    fn mcp_http_stdio_bridge_ignores_202_empty_body_for_client_responses_and_recovers_from_bad_json() {
+        use crate::mcp::run_mcp_http_stdio_bridge_io;
+        use serde_json::Value;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                for idx in 0..2usize {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = match idx {
+                        // 0: 客户端回传 sampling/roots JSON-RPC Response -> 202 Accepted 空响应体
+                        0 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        // 1: 正常 ping 请求
+                        _ => {
+                            let body = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let (mut client_to_bridge, bridge_stdin) = tokio::io::duplex(32_768);
+            let (bridge_stdout, bridge_to_client) = tokio::io::duplex(32_768);
+            let url = format!("http://{addr}/mcp");
+            let bridge_task = tokio::spawn(async move {
+                run_mcp_http_stdio_bridge_io(&url, &[], bridge_stdin, bridge_stdout).await
+            });
+
+            let mut out_reader = BufReader::new(bridge_to_client);
+            // 发送 1 条客户端响应帧（无 method，不应产生伪 -32000 错误）+ 1 条畸形帧（返回 -32700 但桥接不退出）+ 1 条正常请求
+            client_to_bridge
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":\"srv-req-1\",\"result\":{\"roots\":[]}}\n{not-valid-json}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n",
+                )
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v_parse_err: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v_parse_err["error"]["code"], -32700);
+
+            line.clear();
+            out_reader.read_line(&mut line).await.unwrap();
+            let v_ping: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v_ping["id"], 7);
+            assert!(v_ping.get("result").is_some());
+
+            drop(client_to_bridge);
+            bridge_task.await.unwrap().expect("bridge exited cleanly");
+            server_task.abort();
+        });
     }
 }

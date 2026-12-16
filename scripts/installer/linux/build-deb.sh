@@ -125,7 +125,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: aurorax-neo <https://github.com/aurorax-neo/swivox>
 Installed-Size: ${installed_size}
-Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libayatana-appindicator3-1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libxcb1, libfontconfig1, libfreetype6, libssl3t64 (>= 3.0.0), libz3-4, libasound2t64
+Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 12), libdbus-1-3, libglib2.0-0t64 | libglib2.0-0, libgtk-3-0t64 | libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libxcb1, libfontconfig1, libfreetype6, libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0), libz3-4, libasound2t64 | libasound2
 
 Description: Modular native AI client and quota control center built with Rust + GPUI.
  Swivox provides an independent stdio-rpc Plugin Center, Lamplighter multi-service

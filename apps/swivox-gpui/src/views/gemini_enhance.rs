@@ -180,22 +180,44 @@ impl GeminiEnhanceView {
             card.subtitle_zh.clone()
         };
 
-        let badges: Vec<AnyElement> = card
-            .badges
+        let badge_source = if lang == Language::En && !card.badges_en.is_empty() {
+            &card.badges_en
+        } else {
+            &card.badges
+        };
+        let badges: Vec<AnyElement> = badge_source
             .iter()
-            .map(|(lbl, tone)| match tone.as_str() {
-                "good" => AppBadge::good(lbl.clone()).into_any_element(),
-                "warn" => AppBadge::warn(lbl.clone()).into_any_element(),
-                "bad" => AppBadge::bad(lbl.clone()).into_any_element(),
-                "info" => AppBadge::info(lbl.clone()).into_any_element(),
-                _ => AppBadge::secondary(lbl.clone()).into_any_element(),
+            .map(|(lbl, tone)| {
+                let display_lbl = if lang == Language::En && card.badges_en.is_empty() {
+                    t(lbl)
+                } else {
+                    lbl.clone()
+                };
+                match tone.as_str() {
+                    "good" => AppBadge::good(display_lbl).into_any_element(),
+                    "warn" => AppBadge::warn(display_lbl).into_any_element(),
+                    "bad" => AppBadge::bad(display_lbl).into_any_element(),
+                    "info" => AppBadge::info(display_lbl).into_any_element(),
+                    _ => AppBadge::secondary(display_lbl).into_any_element(),
+                }
             })
             .collect();
 
-        let rows: Vec<AnyElement> = card
-            .info_rows
+        let row_source = if lang == Language::En && !card.info_rows_en.is_empty() {
+            &card.info_rows_en
+        } else {
+            &card.info_rows
+        };
+        let rows: Vec<AnyElement> = row_source
             .iter()
-            .map(|(k, v)| Self::kv_row(cx, k.clone(), v.clone()).into_any_element())
+            .map(|(k, v)| {
+                let (dk, dv) = if lang == Language::En && card.info_rows_en.is_empty() {
+                    (t(k), t(v))
+                } else {
+                    (k.clone(), v.clone())
+                };
+                Self::kv_row(cx, dk, dv).into_any_element()
+            })
             .collect();
 
         let busy = self.store.read(cx).std_plugin_launch_pending;

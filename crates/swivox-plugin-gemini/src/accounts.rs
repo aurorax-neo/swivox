@@ -1,4 +1,4 @@
-//! `/Applications/Gemini.app` 多 Google 账号原生 OAuth PKCE、独立 5h/7d 配额刷新、原生 `--refresh_token` 切号、账号弹窗编辑、多选导出与 `~/.gemini/` Code Mode 凭据同步。
+//! Gemini 原生客户端多 Google 账号 OAuth PKCE、独立 5h/7d 配额刷新、原生加密会话热切、账号弹窗编辑、多选导出与 `~/.gemini/` Code Mode 凭据同步。
 //!
 //! 隔离持久化于 `~/.swivox/plugins/gemini/accounts.json`（与 Antigravity 账号池物理隔离）。
 
@@ -47,6 +47,12 @@ fn state_lock() -> &'static Mutex<()> {
     GEMINI_STATE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn lock_state() -> std::sync::MutexGuard<'static, ()> {
+    state_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn runtime_dirs_slot() -> &'static Mutex<Option<(PathBuf, PathBuf)>> {
     RUNTIME_GEMINI_DIRS.get_or_init(|| Mutex::new(None))
 }
@@ -81,19 +87,21 @@ pub fn bind_runtime_data_dirs(data_dir: &Path, swivox_dir: &Path) {
                 .and_then(|v| v.get("accounts").and_then(Value::as_array).map(|a| !a.is_empty()))
                 .unwrap_or(false)
         {
-            let _ = swivox_core::settings::atomic_write(&target_accounts, &bytes);
+            let _ = swivox_core::settings::atomic_write_private(&target_accounts, &bytes);
         }
     }
-    if let Ok(mut guard) = runtime_dirs_slot().lock() {
-        *guard = Some((data_dir.to_path_buf(), swivox_dir.to_path_buf()));
-    }
+    let mut guard = runtime_dirs_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some((data_dir.to_path_buf(), swivox_dir.to_path_buf()));
 }
 
 pub fn current_runtime_data_dir() -> Option<PathBuf> {
     runtime_dirs_slot()
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(d, _)| d.clone()))
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|(d, _)| d.clone())
 }
 
 /// 绑定独立插件子进程的安装根目录（`~/.swivox/plugins/installed/gemini`），
@@ -102,9 +110,10 @@ pub fn bind_runtime_plugin_dir(plugin_dir: &Path) {
     if plugin_dir.as_os_str().is_empty() {
         return;
     }
-    if let Ok(mut guard) = runtime_plugin_dir_slot().lock() {
-        *guard = Some(plugin_dir.to_path_buf());
-    }
+    let mut guard = runtime_plugin_dir_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(plugin_dir.to_path_buf());
 }
 
 pub fn current_runtime_plugin_dir() -> Option<PathBuf> {
@@ -113,8 +122,8 @@ pub fn current_runtime_plugin_dir() -> Option<PathBuf> {
     }
     runtime_plugin_dir_slot()
         .lock()
-        .ok()
-        .and_then(|g| g.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 thread_local! {
@@ -314,7 +323,7 @@ fn default_client_key() -> String {
 }
 
 pub fn load_gemini_state() -> GeminiPluginState {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     load_state_unlocked()
 }
 
@@ -327,14 +336,14 @@ fn load_state_unlocked() -> GeminiPluginState {
 }
 
 pub fn save_gemini_state(state: &GeminiPluginState) -> anyhow::Result<()> {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     save_state_unlocked(state)
 }
 
 fn save_state_unlocked(state: &GeminiPluginState) -> anyhow::Result<()> {
     let path = effective_gemini_accounts_path();
     let json = serde_json::to_string_pretty(state)?;
-    swivox_core::settings::atomic_write(&path, json.as_bytes())
+    swivox_core::settings::atomic_write_private(&path, json.as_bytes())
         .with_context(|| format!("保存 Gemini 账号状态失败: {}", path.display()))
 }
 
@@ -488,7 +497,7 @@ async fn finalize_oauth_exchange(
     };
 
     let (saved, is_active) = {
-        let _guard = state_lock().lock().ok();
+        let _guard = lock_state();
         let mut state = load_state_unlocked();
         let saved = upsert_account_unlocked(
             &mut state,
@@ -569,7 +578,7 @@ async fn import_single_refresh_token(
         is_gcp_tos: false,
     };
 
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     let saved = upsert_account_unlocked(&mut state, email, None, token, quota);
     save_state_unlocked(&state)?;
@@ -757,7 +766,7 @@ pub async fn ensure_fresh_gemini_account_token(
         refresh_native_gemini_access_token(&acc.token.refresh_token, resolved_proxy.as_deref())
             .await?;
 
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     let slot = state
         .accounts
@@ -791,7 +800,7 @@ pub async fn refresh_gemini_account_quota(
     }
     let snap = snap_res?;
 
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == account_id) {
         slot.quota = Some(snap.clone());
@@ -826,7 +835,7 @@ pub async fn refresh_all_gemini_quotas() -> Vec<(String, Result<GeminiQuotaSnaps
 }
 
 pub fn update_cached_quota_from_lamplighter(account_id: &str, snap: GeminiQuotaSnapshot) {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     if let Some(slot) = state.accounts.iter_mut().find(|a| a.id == account_id) {
         slot.quota = Some(snap);
@@ -850,7 +859,7 @@ pub fn update_gemini_account(input: GeminiAccountEditInput) -> anyhow::Result<Ge
         bail!("已选择自定义账号代理，请填写合法的代理地址（如 http://127.0.0.1:7890）。");
     }
 
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     let slot = state
         .accounts
@@ -873,7 +882,7 @@ pub fn update_gemini_account(input: GeminiAccountEditInput) -> anyhow::Result<Ge
 }
 
 pub fn delete_gemini_account(account_id: &str) -> anyhow::Result<()> {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     let before = state.accounts.len();
     state.accounts.retain(|a| a.id != account_id);
@@ -892,7 +901,7 @@ pub fn delete_gemini_account(account_id: &str) -> anyhow::Result<()> {
 
 /// 将本机当前已登录的 `Gemini.app` 原生会话非破坏性同步归档至所属账号保险库。
 pub fn capture_live_gemini_app_session_now(include_http_storages: bool) {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     if sync_live_session_to_vault_non_destructive(&mut state, include_http_storages) {
         let _ = save_state_unlocked(&state);
@@ -920,14 +929,17 @@ pub fn update_gemini_launch_settings(
         bail!("自定义启动代理模式下请填写合法的代理地址。");
     }
 
-    let _guard = state_lock().lock().ok();
-    let mut state = load_state_unlocked();
-    state.custom_app_path = custom_app_path.trim().to_string();
-    state.launch_proxy_mode = mode;
-    state.launch_proxy_url = clean_url;
-    save_state_unlocked(&state)?;
+    let state = {
+        let _guard = lock_state();
+        let mut state = load_state_unlocked();
+        state.custom_app_path = custom_app_path.trim().to_string();
+        state.launch_proxy_mode = mode;
+        state.launch_proxy_url = clean_url;
+        save_state_unlocked(&state)?;
+        state
+    };
 
-    // 若 Swivox 当前已托管运行 ProxyBridge，则随代理配置变更即时同步（直连则停止，换节点则重载）
+    // 若 Swivox 当前已托管运行 ProxyBridge，在释放 GEMINI_STATE_LOCK 后即时同步（直连则停止，换节点则重载）
     let pb = inspect_proxy_bridge_status();
     if pb.managed_running {
         let active_acc = state
@@ -936,10 +948,15 @@ pub fn update_gemini_launch_settings(
             .and_then(|id| state.accounts.iter().find(|a| a.id == id));
         if let Ok(eff_proxy) = effective_proxy_for_gemini_account(active_acc, &state) {
             let install = discover_gemini_installation(Some(&state.custom_app_path));
+            let target_path = if cfg!(target_os = "macos") {
+                install.bundle_path
+            } else {
+                install.executable_path
+            };
             let _ = ensure_proxy_bridge_for_gemini(
                 &state.proxy_bridge_mode,
                 eff_proxy.as_deref(),
-                install.bundle_path.as_deref(),
+                target_path.as_deref(),
                 state.proxy_bridge_dns_enabled,
                 false,
             );
@@ -954,10 +971,13 @@ pub fn set_gemini_proxy_bridge_mode(mode: &str) -> anyhow::Result<GeminiPluginSt
         "disabled" => "disabled".to_string(),
         _ => "auto".to_string(),
     };
-    let _guard = state_lock().lock().ok();
-    let mut state = load_state_unlocked();
-    state.proxy_bridge_mode = clean.clone();
-    save_state_unlocked(&state)?;
+    let state = {
+        let _guard = lock_state();
+        let mut state = load_state_unlocked();
+        state.proxy_bridge_mode = clean.clone();
+        save_state_unlocked(&state)?;
+        state
+    };
     if clean == "disabled" {
         let _ = stop_managed_proxy_bridge();
     }
@@ -965,7 +985,7 @@ pub fn set_gemini_proxy_bridge_mode(mode: &str) -> anyhow::Result<GeminiPluginSt
 }
 
 pub fn set_gemini_proxy_bridge_dns_enabled(enabled: bool) -> anyhow::Result<GeminiPluginState> {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     state.proxy_bridge_dns_enabled = enabled;
     save_state_unlocked(&state)?;
@@ -973,7 +993,7 @@ pub fn set_gemini_proxy_bridge_dns_enabled(enabled: bool) -> anyhow::Result<Gemi
 }
 
 pub fn set_gemini_disable_autostart(enabled: bool) -> anyhow::Result<GeminiPluginState> {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     state.disable_gemini_autostart = enabled;
     save_state_unlocked(&state)?;
@@ -1025,7 +1045,7 @@ pub fn sync_running_proxy_bridge_for_current_state(
     clear_plugin_override: bool,
 ) -> anyhow::Result<Option<ProxyBridgeStartOutcome>> {
     let state = {
-        let _guard = state_lock().lock().ok();
+        let _guard = lock_state();
         let mut st = load_state_unlocked();
         if clear_plugin_override && st.launch_proxy_mode != "inherit" {
             st.launch_proxy_mode = "inherit".to_string();
@@ -1072,7 +1092,7 @@ pub struct LiveSessionSyncReport {
 /// 立即扫描、按 GAIA ID 核验并同步本机 `Gemini.app` 当前已登录的原生会话至真实所属账号保险库，
 /// 返回详细的同步与归属比对报告（可准确识别“客户端登录了另一个账号”的场景）。
 pub fn sync_or_capture_live_gemini_session_detailed() -> LiveSessionSyncReport {
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     let live_auth = live_app_has_authenticated_session();
     if sync_live_session_to_vault_non_destructive(&mut state, true) {
@@ -1137,7 +1157,7 @@ pub async fn reset_active_account_session_vault() -> anyhow::Result<String> {
             .context("停止运行中的 Gemini.app 失败")??;
     }
 
-    let _guard = state_lock().lock().ok();
+    let _guard = lock_state();
     let mut state = load_state_unlocked();
     // 若磁盘上实际登录的是另一账号，先无损归档至其真实保险库，再仅清除当前激活账号的绑定与 live 残留
     let _ = sync_live_session_to_vault_non_destructive(&mut state, true);
@@ -1269,7 +1289,7 @@ pub async fn launch_active_gemini_client(
     }
     let active_acc_id_for_prep = active_acc.as_ref().map(|a| a.id.clone());
     let prep_task = move || {
-        let _guard = state_lock().lock().ok();
+        let _guard = lock_state();
         let mut state_mut = load_state_unlocked();
         let mut injected = false;
         let mut prep_out = SessionPrepareOutcome::NeedsInitialAppSignIn;
@@ -1400,7 +1420,7 @@ pub async fn switch_gemini_account(
         .await;
     }
     let switch_prep_task = move || {
-        let _guard = state_lock().lock().ok();
+        let _guard = lock_state();
         let mut state = load_state_unlocked();
         let (outcome, note) = if app_is_stopped {
             prepare_live_session_for_stopped_app_with_note(
@@ -1441,13 +1461,17 @@ pub async fn switch_gemini_account(
     if restart_app && install.found {
         let bridge_mode = state_after.proxy_bridge_mode.clone();
         let bridge_dns = state_after.proxy_bridge_dns_enabled;
-        let bundle_for_bridge = install.bundle_path.clone();
+        let target_for_bridge = if cfg!(target_os = "macos") {
+            install.bundle_path.clone()
+        } else {
+            install.executable_path.clone()
+        };
         let proxy_for_bridge = proxy.clone();
         let bridge_res = tokio::task::spawn_blocking(move || {
             ensure_proxy_bridge_for_gemini(
                 &bridge_mode,
                 proxy_for_bridge.as_deref(),
-                bundle_for_bridge.as_deref(),
+                target_for_bridge.as_deref(),
                 bridge_dns,
                 false,
             )
@@ -1534,7 +1558,9 @@ pub async fn switch_gemini_account(
         synced_dot_gemini_dir: synced_dir.display().to_string(),
         restarted_app,
         app_session_restored,
-        proxy_applied: proxy,
+        proxy_applied: proxy
+            .as_deref()
+            .map(crate::proxy_bridge::redact_proxy_url_for_display),
         main_window_sso_note,
     })
 }

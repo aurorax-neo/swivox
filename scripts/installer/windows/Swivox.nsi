@@ -134,13 +134,15 @@ Section "Install"
   WriteRegStr HKCU "Software\Classes\swivox" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\swivox\shell\open\command" "" '"$INSTDIR\swivox.exe" "%1"'
   ; 仅迁移已经存在的自有开机项；不补建未启用的项，也不改 watcher.disabled。
-  ; 新参数只打开界面，并由主程序检查禁用标记，旧 --debug-port 参数不再承担启动职责。
+  ; 统一收敛到单一 Run 注册表键并移除旧版 Startup 快捷方式，避免开机双实例竞态。
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SwivoxWatcher"
-  StrCmp $0 "" watcher_run_done 0
+  StrCmp $0 "" watcher_check_legacy_shortcut 0
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SwivoxWatcher" '"$INSTDIR\swivox.exe" --autostart'
-  watcher_run_done:
+  watcher_check_legacy_shortcut:
   IfFileExists "$SMSTARTUP\SwivoxWatcher.lnk" 0 watcher_shortcut_done
-  CreateShortcut "$SMSTARTUP\SwivoxWatcher.lnk" "$INSTDIR\swivox.exe" "--autostart" "$INSTDIR\swivox.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SwivoxWatcher" '"$INSTDIR\swivox.exe" --autostart'
+  Delete "$SMSTARTUP\SwivoxWatcher.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" "SwivoxWatcher.lnk"
   watcher_shortcut_done:
 SectionEnd
 
@@ -179,9 +181,11 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Swivox"
   DeleteRegKey HKCU "Software\Swivox"
 
-  ; 清理开机自启项，避免卸载后残留指向已删除程序的启动项。
+  ; 清理开机自启项与任务管理器禁用状态缓存，避免卸载后残留指向已删除程序的启动项。
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SwivoxWatcher"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "SwivoxWatcher"
   Delete "$SMSTARTUP\SwivoxWatcher.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder" "SwivoxWatcher.lnk"
 
   ; 清理安装器注册的 URL 协议（与 install::windows::uninstall_shortcuts 行为一致）。
   ; 仅删除本产品自有键，不影响用户其他协议注册。

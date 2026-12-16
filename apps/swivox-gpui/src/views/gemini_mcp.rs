@@ -8,7 +8,9 @@ use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use swivox_backend::i18n::{Language, t};
-use swivox_backend::phase4_rules::matches_management_query;
+use swivox_backend::phase4_rules::{
+    format_cli_args_line, matches_management_query, parse_cli_args_line,
+};
 use swivox_plugin_api::{StandardMcpKeyValue, StandardMcpServerEntry};
 
 use crate::store::{AppStore, PendingActionConfirm};
@@ -50,7 +52,7 @@ impl GeminiMcpView {
         });
         let cwd_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("可选工作目录")));
         let env_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("KEY=VALUE（每行一条环境变量，可选）")
+            TextareaState::new(window, cx).placeholder(t("KEY=VALUE（每行一条环境变量，可选）"))
         });
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -58,7 +60,7 @@ impl GeminiMcpView {
         });
         let headers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Authorization=Bearer xxx（每行一条请求头，可选）")
+                .placeholder(t("Authorization=Bearer xxx（每行一条请求头，可选）"))
         });
 
         let st_search = store.clone();
@@ -113,7 +115,7 @@ impl GeminiMcpView {
         self.command_input
             .update(cx, |st, cx| st.set_value(entry.command, window, cx));
         self.args_input.update(cx, |st, cx| {
-            st.set_value(entry.args.join(" "), window, cx);
+            st.set_value(format_cli_args_line(&entry.args), window, cx);
         });
         self.cwd_input.update(cx, |st, cx| {
             st.set_value(entry.cwd.unwrap_or_default(), window, cx)
@@ -161,13 +163,7 @@ impl GeminiMcpView {
     fn collect_entry(&self, cx: &App) -> StandardMcpServerEntry {
         let id = self.id_input.read(cx).value().trim().to_string();
         let command = self.command_input.read(cx).value().trim().to_string();
-        let args = self
-            .args_input
-            .read(cx)
-            .value()
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
+        let args = parse_cli_args_line(&self.args_input.read(cx).value());
         let cwd_raw = self.cwd_input.read(cx).value().trim().to_string();
         let env = Self::parse_kv_lines(&self.env_input.read(cx).value());
         let url = self.url_input.read(cx).value().trim().to_string();
@@ -251,7 +247,7 @@ impl GeminiMcpView {
                             }),
                     ),
             )
-            .child(Input::new(&self.id_input))
+            .child(Input::new(&self.id_input).disabled(!self.editor_is_new))
             .when(is_stdio, |col| {
                 col.child(Input::new(&self.command_input))
                     .child(Input::new(&self.args_input))

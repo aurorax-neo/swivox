@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3 - 2026-12-17
+
+- **修复 Codex 供应商视图启动/切换仍自动登录官方账号的问题**：
+  - 彻底隔离「供应商配置」与「官方账号」两条切换和启动入口：从「供应商配置」页切换、重新应用或独立多开纯 API 供应商时，自动净化持久化配置与实时 `auth.json` / `config.toml`（剥离残留官方 OAuth `tokens`、归一化 `auth_mode: "apikey"`、写入 `requires_openai_auth = false` 并清零当前激活官方号与钥匙串残留），即使有官方账号绑定了同一供应商，后续重启或重新应用也绝不会再次复活官登态；
+  - 精简「供应商配置」视图界面：移除供应商卡片上的 `绑定: <email>` 徽章与编辑器内的官方账号绑定下拉框；当任意官方账号处于激活态时，供应商卡片不再误标「当前生效」，改为显示「切换使用」以清晰切入纯 API 模式；
+  - 同步发布 `swivox-plugin-codex v0.3.2`，配套主体 `v0.3.3` 完整生效。
+- **修复官方账号绑定第三方供应商且官方额度耗尽时无法对话的问题**：
+  - 修复桥接 `/settings/get` 与渲染层额度门控策略判定：识别 `upstreamBaseUrl`、`activeRelayHasExternalApi` 与当前激活官方号绑定状态（`activeRelayBoundOfficialAccount`），解决 `RelayMode::PureApi` 协议转换供应商因 `apiKey`/`baseUrl` 留空而漏触发零额度解锁的问题；
+  - 适配新版 ChatGPT / Codex 桌面端（`v26.1212+`）的 `rate-limit-status-pending` 查询键与 `premium_exhausted_at` 阻断字段，在官方额度归零但请求走绑定第三方 API 时准确放行发送并隐藏官方限额告警，同时保持 `spend_control` 与 `credits` 原样不被破坏。
+
 ## 0.3.2 - 2026-12-17
 
 - **被拉起客户端与辅助进程系统权限独立归属（TCC 责任链解耦）与防僵尸回收**：

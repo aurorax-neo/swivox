@@ -1,6 +1,14 @@
 {
-  "generated_at": "2026-12-17T03:25:06.067Z",
+  "generated_at": "2026-12-17T07:12:11.615Z",
   "releases": [
+    {
+      "version": "0.3.3",
+      "date": "2026-12-17",
+      "items": [
+        "**修复 Codex 供应商视图启动/切换仍自动登录官方账号的问题**： - 彻底隔离「供应商配置」与「官方账号」两条切换和启动入口：从「供应商配置」页切换、重新应用或独立多开纯 API 供应商时，自动净化持久化配置与实时 `auth.json` / `config.tom…",
+        "**修复官方账号绑定第三方供应商且官方额度耗尽时无法对话的问题**： - 修复桥接 `/settings/get` 与渲染层额度门控策略判定：识别 `upstreamBaseUrl`、`activeRelayHasExternalApi` 与当前激活官方号绑定状态（`act…"
+      ]
+    },
     {
       "version": "0.3.2",
       "date": "2026-12-17",
@@ -26,16 +34,6 @@
         "**插件化架构重构与独立「插件中心」**： - 主体应用解耦为轻量宿主壳层，所有具体服务商能力抽离为基于行分隔 JSON-RPC 2.0（`--stdio-rpc`，Plugin API v1）的独立跨进程插件（`swivox-plugin-codex`、`swivox-p…",
         "**全新 Google `Gemini` 官方服务商插件（`swivox-plugin-gemini`）**： - 支持原生客户端与内置 Code Mode 多账号 OAuth PKCE `S256` 登录、二次确认重新授权、弹窗编辑、多选安全导出（`0600` 权限 / …",
         "**Lamplighter（点灯人）配额误报治理与全局体验打磨**： - 修复配额告警状态机：新增套餐降级连续采样与时间跨度防抖、上游副本回退（`hit_ended_reset` / `backward_reset_jump`）抑制、空闲滚动窗口识别与阈值容差，消除额度误报…"
-      ]
-    },
-    {
-      "version": "0.2.5",
-      "date": "2026-12-07",
-      "items": [
-        "**全平台账号管理升级（Codex 官方账号 & Antigravity）**： - 新增账号「重新授权」能力：自动预填 `login_hint`、继承目标账号独立出口代理并回传刷新令牌，发起前增加二次确认弹窗，防止误覆盖当前凭据； - 账号编辑由内联下拉改为居中模态弹窗（…",
-        "**Lamplighter（点灯人）动态模型发现与配额准确性深度优化**： - 点火模型改由实时拉取各账号当前可用模型动态决策与自动容错切换（不再锁死固定模型 ID）； - Antigravity 配额端点锁定单一环境 `daily-cloudcode-pa.googlea…",
-        "**macOS 切号静默化、Antigravity 精简与界面修复**： - 进一步消除切号时的 macOS 钥匙串密码弹窗； - 移除 Antigravity CDP 界面汉化与上下文监控圆环（官方已原生支持），同时保留启动期一次性历史注入 DOM 清理并移除遗留汉化词典…",
-        "**代码质量与工程健康度清理**： - 清理全仓僵尸代码与遗留孤立模块（累计净删近 5,000 行代码/废弃资源），清零全仓 `cargo clippy --workspace --all-targets -- -D warnings` 全部报错与警告。"
       ]
     }
   ]

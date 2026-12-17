@@ -470,6 +470,17 @@ mod macos_impl {
                 break;
             }
         }
+        let stubborn = detect_running_gemini_launcher_pids(bundle_path);
+        if !stubborn.is_empty() {
+            for pid in &stubborn {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         pids.len()
     }
 
@@ -544,7 +555,18 @@ mod macos_impl {
             0
         };
         if let Some(ref mut child) = temp_child {
-            let _ = child.wait();
+            let mut exited = false;
+            for _ in 0..10 {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         (unregistered, stopped)
     }

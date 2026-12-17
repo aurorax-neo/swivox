@@ -509,7 +509,7 @@ pub fn launch_gemini_app(
 ) -> anyhow::Result<GeminiLaunchOutcome> {
     let info = discover_gemini_installation(custom_app_path);
     if !info.found {
-        bail!("未检测到 /Applications/Gemini.app，请确认已安装 Google Gemini macOS 客户端或在启动增强页指定 .app 路径。");
+        bail!("未检测到 /Applications/Gemini.app，请确认已安装 Google Gemini macOS 客户端或在「Gemini 增强」中指定 .app 路径。");
     }
     let bundle_path = info
         .bundle_path
@@ -612,8 +612,10 @@ pub fn launch_gemini_app(
             None => {}
         }
 
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .with_context(|| format!("启动 Gemini.app 失败: {exe_path}"))?;
+        swivox_core::macos_spawn::spawn_detached_reaper(child);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -655,8 +657,20 @@ pub fn launch_gemini_app(
             None => {}
         }
 
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .with_context(|| format!("启动 Gemini.app 失败: {exe_path}"))?;
+        #[cfg(unix)]
+        {
+            let _ = std::thread::Builder::new()
+                .name("swivox-gemini-reaper".to_string())
+                .spawn(move || {
+                    let mut c = child;
+                    let _ = c.wait();
+                });
+        }
+        #[cfg(not(unix))]
+        let _ = child;
     }
 
     Ok(GeminiLaunchOutcome {

@@ -43,8 +43,7 @@ use crate::accounts::{
     GeminiAccount, GeminiAccountEditInput, GeminiPluginState, bind_runtime_data_dirs,
     bind_runtime_plugin_dir, capture_live_gemini_app_session_now, effective_dot_gemini_dir,
     effective_gemini_accounts_path, effective_proxy_for_gemini_account,
-    effective_quota_proxy_for_gemini_account, ensure_fresh_gemini_account_token, load_gemini_state,
-    reset_active_account_session_vault, set_gemini_disable_autostart,
+    ensure_fresh_gemini_account_token, load_gemini_state, reset_active_account_session_vault, set_gemini_disable_autostart,
     set_gemini_proxy_bridge_dns_enabled, set_gemini_proxy_bridge_mode,
     sync_or_capture_live_gemini_session_detailed, sync_running_proxy_bridge_for_current_state,
     update_cached_quota_from_lamplighter,
@@ -379,7 +378,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
             if acc.disabled || !acc.is_native_gemini_oauth() {
                 continue;
             }
-            let proxy_spec = effective_quota_proxy_for_gemini_account(Some(acc), &state)
+            let proxy_spec = crate::accounts::resolve_account_explicit_proxy(Some(acc))
                 .ok()
                 .flatten();
             out.push(PluginLamplighterAccount {

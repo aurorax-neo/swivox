@@ -1381,9 +1381,27 @@ impl Render for LamplighterView {
         }
 
         if self.last_client_id != client_id {
+            let prev_cid = self.last_client_id.clone();
+            if !prev_cid.is_empty() {
+                let prev_cig = self.draft_cfg.ignition_for_client_mut(&prev_cid);
+                if let Ok(v) = self.start_hour_input.read(cx).value().trim().parse::<u8>() {
+                    prev_cig.start_hour = v;
+                }
+                if let Ok(v) = self.end_hour_input.read(cx).value().trim().parse::<u8>() {
+                    prev_cig.end_hour = v;
+                }
+                if let Ok(v) = self.end_grace_input.read(cx).value().trim().parse::<u16>() {
+                    prev_cig.end_grace_minutes = v;
+                }
+            }
             self.last_client_id = client_id.clone();
             if let Some(ref sp) = snap {
-                self.draft_cfg = sp.config.clone();
+                for (k, v) in &sp.config.client_ignition {
+                    self.draft_cfg
+                        .client_ignition
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
             }
             let cig = self.draft_cfg.ignition_for_client(&client_id).clone();
             self.start_hour_input.update(cx, |inp, cx| {

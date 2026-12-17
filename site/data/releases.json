@@ -1,6 +1,16 @@
 {
-  "generated_at": "2026-12-16T18:49:54.003Z",
+  "generated_at": "2026-12-17T03:25:06.067Z",
   "releases": [
+    {
+      "version": "0.3.2",
+      "date": "2026-12-17",
+      "items": [
+        "**被拉起客户端与辅助进程系统权限独立归属（TCC 责任链解耦）与防僵尸回收**： - 新增原生进程责任解耦模块（`responsibility_spawnattrs_setdisclaim` + LaunchServices `--env` 隔离环境变量透传）：由 Swi…",
+        "**各插件增强页导航对齐、全链路代理凭据脱敏与英文国际化补齐**： - 所有标准服务商插件原「启动与免 TUN 代理」统一对齐至 Codex 同级**「扩展 → `<客户端> 增强` / `<Client> Enhance`」**分区与动态命名； - 代理节点池、客户端生效…",
+        "**Lamplighter（点灯人）深度修复与准确性加固**： - **多窗口与长周期精准适配**：动态识别 Codex Free 等账号 30 天（`720h` / `30d`）配额窗口并在趋势图按实际存在窗口动态生成筛选按钮；修复夜间休眠时段对次日早晨后重置的活跃 5h…",
+        "**三款官方独立服务商插件同步发版与 RPC 安全加固**： - `swivox-plugin-gemini v0.3.10`：修复慢速/挂起外部 Stdio MCP 探测缺少 `O_NONBLOCK` 阻塞 Tokio 线程问题，新增超时进程组强杀守卫、按条目自定义 `P…"
+      ]
+    },
     {
       "version": "0.3.1",
       "date": "2026-12-17",
@@ -26,14 +36,6 @@
         "**Lamplighter（点灯人）动态模型发现与配额准确性深度优化**： - 点火模型改由实时拉取各账号当前可用模型动态决策与自动容错切换（不再锁死固定模型 ID）； - Antigravity 配额端点锁定单一环境 `daily-cloudcode-pa.googlea…",
         "**macOS 切号静默化、Antigravity 精简与界面修复**： - 进一步消除切号时的 macOS 钥匙串密码弹窗； - 移除 Antigravity CDP 界面汉化与上下文监控圆环（官方已原生支持），同时保留启动期一次性历史注入 DOM 清理并移除遗留汉化词典…",
         "**代码质量与工程健康度清理**： - 清理全仓僵尸代码与遗留孤立模块（累计净删近 5,000 行代码/废弃资源），清零全仓 `cargo clippy --workspace --all-targets -- -D warnings` 全部报错与警告。"
-      ]
-    },
-    {
-      "version": "0.2.4",
-      "date": "2026-11-24",
-      "items": [
-        "**修复 Antigravity（反重力）`2.34.0+` 上下文监控圆环展示异常**： - 适配 Antigravity `2.34.0+` 移除 `language_server` 命令行 `--csrf_token` 参数的变化，Hub 页面改为同源携带 Sessi…",
-        "**大幅提速 Lamplighter（点灯人）手动点火与多账号配额刷新**： - 重构候选模型低延迟分档排序（优先选用 `flash-lite`、`haiku`、`sonnet-*-low` 等低首包延迟模型，规避慢速 `tiered` / `thinking` 模型）； …"
       ]
     }
   ]

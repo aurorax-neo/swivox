@@ -670,7 +670,7 @@ impl PluginCenterView {
                                 r.child(AppBadge::good(t("运行中")))
                             })
                             .when_some(item.host_client.extra_badge.clone(), |r, extra| {
-                                r.child(AppBadge::info(extra))
+                                r.child(AppBadge::info(t(&extra)))
                             })
                             .child(state_badge),
                     ),

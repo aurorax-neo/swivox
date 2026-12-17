@@ -21,8 +21,9 @@ use swivox_plugin_api::{
     HostClientDetection, JsonRpcRequest, JsonRpcResponse, PluginCacheRootSpec,
     PluginLamplighterAccount, PluginRuntimeSummary, StandardLamplighterIgniteResult,
     StandardLamplighterQuotaGroup, current_platform_target,
+    rpc_server::{MAX_STDIO_RPC_LINE_BYTES, read_bounded_rpc_line},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
@@ -137,8 +138,22 @@ async fn spawn_plugin_worker(plugin_id: &str) -> anyhow::Result<Arc<ActivePlugin
     let alive_reader = Arc::clone(&alive);
     let pid_for_log = plugin_id.to_string();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let line = match read_bounded_rpc_line(&mut reader, MAX_STDIO_RPC_LINE_BYTES).await {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(err) => {
+                    append_plugin_stderr_log(
+                        &pid_for_log,
+                        &format!("[host-rpc-warn] dropped oversized/invalid stdout line: {err}"),
+                    );
+                    if err.kind() == std::io::ErrorKind::InvalidData {
+                        continue;
+                    }
+                    break;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -179,8 +194,8 @@ async fn spawn_plugin_worker(plugin_id: &str) -> anyhow::Result<Arc<ActivePlugin
 
     let stderr_id = plugin_id.to_string();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stderr);
+        while let Ok(Some(line)) = read_bounded_rpc_line(&mut reader, 64 * 1024).await {
             append_plugin_stderr_log(&stderr_id, &line);
         }
     });
@@ -207,10 +222,12 @@ async fn get_or_spawn_worker(
         let mut child_guard = existing.child.lock().await;
         let still_running = existing.alive.load(Ordering::SeqCst)
             && matches!(child_guard.try_wait(), Ok(None));
-        drop(child_guard);
         if still_running {
+            drop(child_guard);
             return Ok(existing);
         }
+        let _ = child_guard.kill().await;
+        drop(child_guard);
         guard.remove(plugin_id);
     }
 
@@ -288,6 +305,23 @@ pub(crate) async fn call_plugin_rpc_allow_disabled<T: DeserializeOwned>(
     call_plugin_rpc_internal(plugin_id, method, params, timeout, true).await
 }
 
+fn is_idempotent_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "plugin.ping"
+            | "host.detect"
+            | "host.runtime_summary"
+            | "host.cache_roots"
+            | "accounts.snapshot"
+            | "accounts.export"
+            | "mcp.snapshot"
+            | "skills.snapshot"
+            | "lamplighter.accounts"
+            | "lamplighter.refresh_token"
+            | "lamplighter.fetch_quota"
+    )
+}
+
 async fn call_plugin_rpc_internal<T: DeserializeOwned>(
     plugin_id: &str,
     method: &str,
@@ -300,10 +334,17 @@ async fn call_plugin_rpc_internal<T: DeserializeOwned>(
     let val = match first {
         Ok(v) => v,
         Err(err) if !worker.alive.load(Ordering::SeqCst) => {
-            // 子进程在本次调用瞬间崩溃退出，自动清理并重拉起重试一次
+            // 子进程在本次调用瞬间崩溃退出：显式终止并从池中驱逐；仅对只读/幂等方法自动重拉起重试一次
+            {
+                let mut child_guard = worker.child.lock().await;
+                let _ = child_guard.kill().await;
+            }
             {
                 let mut guard = worker_pool().lock().await;
                 guard.remove(plugin_id);
+            }
+            if !is_idempotent_rpc_method(method) {
+                return Err(err);
             }
             let respawned = get_or_spawn_worker(plugin_id, allow_disabled).await?;
             send_rpc_on_worker(&respawned, method, params, timeout)

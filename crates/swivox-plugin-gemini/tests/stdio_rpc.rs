@@ -17,7 +17,6 @@ fn gemini_plugin_json_manifest_is_valid_and_declares_standard_ui_features() {
     manifest.validate().expect("validate gemini plugin.json");
     assert_eq!(manifest.id, "gemini");
     assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest.version, "0.3.9");
     assert!(manifest.features.accounts.is_some());
     assert!(manifest.features.mcp);
     assert!(manifest.features.skills);

@@ -6,13 +6,13 @@
       "id": "codex",
       "name": "Codex",
       "vendor": "OpenAI",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.3.0",
-      "releaseTag": "plugin-codex-v0.3.0",
-      "changelogZh": "支持插件独立发版、冒烟自检与一键回退上一版本。",
-      "changelogEn": "Independent plugin release with smoke-test verification and 1-click rollback.",
+      "releaseTag": "plugin-codex-v0.3.1",
+      "changelogZh": "对齐单号显式代理与点灯人监控槽位优先级，加固 macOS 进程 TCC 责任隔离与子进程退出回收。",
+      "changelogEn": "Align per-account explicit proxy precedence with Lamplighter slots and harden macOS TCC process responsibility isolation and child reaping.",
       "summaryZh": "OpenAI Codex / ChatGPT Desktop 多官方账号与配额、第三方 API 供应商切换、每模型上下文窗口、多开、会话、MCP 与 Skills 管理。",
       "summaryEn": "OpenAI Codex / ChatGPT Desktop multi-account & quota, API relay profiles, per-model context limits, multi-instance, sessions, MCP & Skills.",
       "capabilitiesZh": [
@@ -37,13 +37,13 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.1/swivox-plugin-codex-v0.3.1-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.1/swivox-plugin-codex-v0.3.1-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.0/swivox-plugin-codex-v0.3.0-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-codex-v0.3.1/swivox-plugin-codex-v0.3.1-windows-x64.zip"
         }
       }
     },
@@ -51,13 +51,13 @@
       "id": "antigravity",
       "name": "Antigravity",
       "vendor": "Google DeepMind",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.3.0",
-      "releaseTag": "plugin-antigravity-v0.3.0",
-      "changelogZh": "支持插件独立发版、冒烟自检与一键回退上一版本。",
-      "changelogEn": "Independent plugin release with smoke-test verification and 1-click rollback.",
+      "releaseTag": "plugin-antigravity-v0.3.1",
+      "changelogZh": "支持 macOS 进程 TCC 权限独立归属与「Antigravity 增强」统一导航，修复新实例 CDP 端口探测、Auto 重启竞争、并发状态锁与英文国际化。",
+      "changelogEn": "Add macOS TCC process responsibility isolation and unified Antigravity Enhance navigation; fix new-instance CDP port probing, Auto-restart target resolution, concurrent state locking, and English i18n.",
       "summaryZh": "Google Antigravity 桌面版与 IDE 多账号 OAuth、三端点 5h/7d 配额、state.vscdb + Keyring 热切号、设备指纹隔离与免 TUN 代理启动。",
       "summaryEn": "Google Antigravity Desktop & IDE multi-account OAuth, 5h/7d quota, state.vscdb + Keyring hot switch, device fingerprint isolation & proxy launch.",
       "capabilitiesZh": [
@@ -82,13 +82,13 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.1/swivox-plugin-antigravity-v0.3.1-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.1/swivox-plugin-antigravity-v0.3.1-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.0/swivox-plugin-antigravity-v0.3.0-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-antigravity-v0.3.1/swivox-plugin-antigravity-v0.3.1-windows-x64.zip"
         }
       }
     },
@@ -96,13 +96,13 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.9",
+      "version": "0.3.10",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.3.0",
-      "releaseTag": "plugin-gemini-v0.3.9",
-      "changelogZh": "新增禁止 Gemini 开机自启动守护；修复 MCP 工具参数 Base64 编码与代理日志空字节，内置 HTTP/SSE 转 Stdio 协议桥接与自动工具探测同步。",
-      "changelogEn": "Add Gemini autostart blocker guard; fix MCP Base64 inputSchemaJSON encoding and log NUL padding, with built-in HTTP/SSE-to-Stdio bridge and automatic tool schema sync.",
+      "releaseTag": "plugin-gemini-v0.3.10",
+      "changelogZh": "支持 macOS 外部进程与 MCP 探测 TCC 责任隔离，对齐「Gemini 增强」导航；修复慢速 Stdio MCP 探测非阻塞管道、自定义 PATH/cwd 解析与自启守护有界等待。",
+      "changelogEn": "Add macOS TCC process responsibility isolation and unified Gemini Enhance navigation; fix non-blocking Stdio MCP pipe probing, custom PATH/cwd resolution, and bounded autostart helper shutdown.",
       "summaryZh": "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、禁止开机自启守护、MCP（Stdio + HTTP/SSE 桥接）与 Skills 管理。",
       "summaryEn": "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, autostart blocker, MCP (Stdio + HTTP/SSE bridge) & Skills.",
       "capabilitiesZh": [
@@ -130,19 +130,19 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-windows-x64.zip"
         },
         "linux-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-linux-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-linux-x64.zip"
         },
         "linux-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.9/swivox-plugin-gemini-v0.3.9-linux-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-linux-arm64.zip"
         }
       }
     }

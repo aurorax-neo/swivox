@@ -323,7 +323,12 @@ pub fn build_account_http_client(
             .build()?),
         Some(spec) => {
             let proxy = reqwest::Proxy::all(spec)
-                .with_context(|| format!("账号或客户端专属代理无效: {spec}"))?
+                .with_context(|| {
+                    format!(
+                        "账号或客户端专属代理无效: {}",
+                        crate::network_proxies::redact_proxy_url_for_display(spec)
+                    )
+                })?
                 .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
             Ok(reqwest::Client::builder()
                 .proxy(proxy)

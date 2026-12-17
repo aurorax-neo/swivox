@@ -395,6 +395,9 @@ impl LamplighterConfig {
 
         self.ignition.start_hour = self.ignition.start_hour.min(23);
         self.ignition.end_hour = self.ignition.end_hour.min(23);
+        if self.ignition.end_hour < self.ignition.start_hour {
+            self.ignition.end_hour = self.ignition.start_hour;
+        }
         self.ignition.end_grace_minutes = self.ignition.end_grace_minutes.min(180);
         self.ignition.failure_retry_seconds = self.ignition.failure_retry_seconds.max(60);
         self.ignition.failure_backoff_multiplier =
@@ -407,6 +410,9 @@ impl LamplighterConfig {
             let cid = normalize_client_id(&raw_cid).to_string();
             icfg.start_hour = icfg.start_hour.min(23);
             icfg.end_hour = icfg.end_hour.min(23);
+            if icfg.end_hour < icfg.start_hour {
+                icfg.end_hour = icfg.start_hour;
+            }
             icfg.end_grace_minutes = icfg.end_grace_minutes.min(180);
             icfg.failure_retry_seconds = icfg.failure_retry_seconds.max(60);
             icfg.failure_backoff_multiplier = icfg.failure_backoff_multiplier.clamp(1, 10);
@@ -559,10 +565,12 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
             "free" => ("Free".to_string(), 0.1),
             "go" => ("Go".to_string(), 0.1),
             "plus" => ("Plus".to_string(), 1.0),
-            "prolite" => ("Pro $100".to_string(), 5.0),
-            "pro" => ("Pro $200".to_string(), 10.0),
-            "promax" => ("Pro $500".to_string(), 25.0),
-            "self_serve_business_prolite" => ("Business Premium".to_string(), 5.0),
+            "prolite" | "pro $100" => ("Pro $100".to_string(), 5.0),
+            "pro" | "pro $200" => ("Pro $200".to_string(), 10.0),
+            "promax" | "pro $500" => ("Pro $500".to_string(), 25.0),
+            "self_serve_business_prolite" | "business premium" => {
+                ("Business Premium".to_string(), 5.0)
+            }
             "team" | "self_serve_business_usage_based" => ("Business".to_string(), 1.0),
             "business"
             | "enterprise"
@@ -570,8 +578,8 @@ pub fn plan_display_and_default_weight(provider_id: &str, raw_plan: Option<&str>
             | "enterprise_cbp_automation"
             | "enterprise_cbp_usage_based" => ("Enterprise".to_string(), 1.0),
             "edu" => ("Edu".to_string(), 1.0),
-            "edu_plus" => ("Edu Plus".to_string(), 1.0),
-            "edu_pro" => ("Edu Pro".to_string(), 1.0),
+            "edu_plus" | "edu plus" => ("Edu Plus".to_string(), 1.0),
+            "edu_pro" | "edu pro" => ("Edu Pro".to_string(), 1.0),
             _ => (raw.to_string(), 1.0),
         },
         "antigravity" => {

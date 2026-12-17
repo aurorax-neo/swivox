@@ -582,29 +582,57 @@ fn build_augmented_search_paths() -> Vec<PathBuf> {
     dirs
 }
 
-/// 将裸命令名（如 `npx`、`uvx`、`python3`）解析为磁盘绝对路径（若存在），并返回增强后的 `PATH` 字符串，
-/// 避免 Finder / LaunchServices 启动的 GUI 进程因默认 `PATH` 过窄而找不到工具链。
-pub fn resolve_stdio_command_and_default_path(raw_cmd: &str) -> (String, String) {
-    let trimmed = raw_cmd.trim();
-    let search_dirs = build_augmented_search_paths();
+/// 按单个 MCP 条目的自定义 `env["PATH"]`、`cwd` 与系统增强目录解析 Stdio 命令绝对路径与最终 `PATH`。
+pub fn resolve_stdio_command_for_entry(entry: &GeminiMcpServerEntry) -> (String, String) {
+    let raw_cmd = entry.command.trim();
+    let custom_env_path = entry
+        .env
+        .iter()
+        .find(|kv| kv.key.trim() == "PATH")
+        .map(|kv| kv.value.trim())
+        .filter(|v| !v.is_empty());
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(custom_p) = custom_env_path {
+        for dir in std::env::split_paths(custom_p) {
+            if !dir.as_os_str().is_empty() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    for dir in build_augmented_search_paths() {
+        if !search_dirs.contains(&dir) {
+            search_dirs.push(dir);
+        }
+    }
+
     let joined_path = std::env::join_paths(&search_dirs)
         .ok()
         .and_then(|os| os.into_string().ok())
         .unwrap_or_default();
 
-    if trimmed.is_empty() {
+    if raw_cmd.is_empty() {
         return (String::new(), joined_path);
     }
 
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+    let expanded = if let Some(rest) = raw_cmd.strip_prefix("~/")
         && let Some(base) = directories::BaseDirs::new()
     {
         base.home_dir().join(rest).display().to_string()
     } else {
-        trimmed.to_string()
+        raw_cmd.to_string()
     };
 
     if expanded.contains('/') || expanded.contains('\\') {
+        let exp_path = Path::new(&expanded);
+        let cwd_trimmed = entry.cwd.trim();
+        if exp_path.is_relative() && !cwd_trimmed.is_empty() {
+            let clean_rel = exp_path.strip_prefix("./").unwrap_or(exp_path);
+            let cwd_joined = Path::new(cwd_trimmed).join(clean_rel);
+            if cwd_joined.is_file() {
+                return (cwd_joined.display().to_string(), joined_path);
+            }
+        }
         return (expanded, joined_path);
     }
 
@@ -613,9 +641,22 @@ pub fn resolve_stdio_command_and_default_path(raw_cmd: &str) -> (String, String)
     #[cfg(not(windows))]
     let exts: &[&str] = &[""];
 
+    let cwd_opt = {
+        let c = entry.cwd.trim();
+        (!c.is_empty()).then(|| Path::new(c))
+    };
+
     for dir in &search_dirs {
+        let base_dir = if dir.is_relative() {
+            match cwd_opt {
+                Some(cwd) => cwd.join(dir),
+                None => dir.clone(),
+            }
+        } else {
+            dir.clone()
+        };
         for ext in exts {
-            let cand = dir.join(format!("{expanded}{ext}"));
+            let cand = base_dir.join(format!("{expanded}{ext}"));
             if cand.is_file() {
                 return (cand.display().to_string(), joined_path);
             }
@@ -623,6 +664,16 @@ pub fn resolve_stdio_command_and_default_path(raw_cmd: &str) -> (String, String)
     }
 
     (expanded, joined_path)
+}
+
+/// 将裸命令名（如 `npx`、`uvx`、`python3`）解析为磁盘绝对路径（若存在），并返回增强后的 `PATH` 字符串，
+/// 避免 Finder / LaunchServices 启动的 GUI 进程因默认 `PATH` 过窄而找不到工具链。
+pub fn resolve_stdio_command_and_default_path(raw_cmd: &str) -> (String, String) {
+    let dummy = GeminiMcpServerEntry {
+        command: raw_cmd.to_string(),
+        ..Default::default()
+    };
+    resolve_stdio_command_for_entry(&dummy)
 }
 
 fn serialize_bridge_headers_json(headers: &[McpKeyValue]) -> Option<String> {
@@ -675,8 +726,7 @@ fn compute_swiftdata_launch_spec(
             )
         }
         McpTransport::Stdio => {
-            let (resolved_cmd, augmented_path) =
-                resolve_stdio_command_and_default_path(entry.command.trim());
+            let (resolved_cmd, augmented_path) = resolve_stdio_command_for_entry(entry);
             let clean_args: Vec<String> = entry
                 .args
                 .iter()
@@ -1385,17 +1435,28 @@ where
             std::env::var_os(k)
                 .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
         });
-        if !has_env_proxy
-            && let Some(px_spec) =
-                swivox_core::network_proxies::resolve_client_proxy_spec("gemini_app")
-        {
-            let trimmed_px = px_spec.trim();
-            if trimmed_px.eq_ignore_ascii_case("direct") {
-                builder = builder.no_proxy();
-            } else if !trimmed_px.is_empty()
-                && let Ok(px) = reqwest::Proxy::all(trimmed_px)
-            {
-                builder = builder.proxy(px);
+        if !has_env_proxy {
+            let state = crate::accounts::load_gemini_state();
+            let active_acc = state
+                .active_account_id
+                .as_deref()
+                .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+            let resolved_px =
+                crate::accounts::effective_proxy_for_gemini_account(active_acc, &state)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        swivox_core::network_proxies::resolve_client_proxy_spec("gemini_app")
+                    });
+            if let Some(px_spec) = resolved_px {
+                let trimmed_px = px_spec.trim();
+                if trimmed_px.eq_ignore_ascii_case("direct") {
+                    builder = builder.no_proxy();
+                } else if !trimmed_px.is_empty()
+                    && let Ok(px) = reqwest::Proxy::all(trimmed_px)
+                {
+                    builder = builder.proxy(px);
+                }
             }
         }
     }
@@ -1847,6 +1908,27 @@ async fn probe_http_mcp_operations(
         .timeout(Duration::from_secs(8));
     if is_loopback {
         builder = builder.no_proxy();
+    } else {
+        let state = crate::accounts::load_gemini_state();
+        let active_acc = state
+            .active_account_id
+            .as_deref()
+            .and_then(|id| state.accounts.iter().find(|a| a.id == id));
+        let resolved_px =
+            crate::accounts::effective_proxy_for_gemini_account(active_acc, &state)
+                .ok()
+                .flatten()
+                .or_else(|| swivox_core::network_proxies::resolve_client_proxy_spec("gemini_app"));
+        if let Some(px_spec) = resolved_px {
+            let trimmed_px = px_spec.trim();
+            if trimmed_px.eq_ignore_ascii_case("direct") {
+                builder = builder.no_proxy();
+            } else if !trimmed_px.is_empty()
+                && let Ok(px) = reqwest::Proxy::all(trimmed_px)
+            {
+                builder = builder.proxy(px);
+            }
+        }
     }
     let client = builder.build().context("初始化 MCP HTTP 探测客户端失败")?;
 
@@ -1956,6 +2038,14 @@ async fn probe_http_mcp_operations(
         if cursor.is_none() {
             break;
         }
+    }
+
+    if let Some(ref sid) = session_id {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1200),
+            apply_headers(client.delete(target_url), Some(sid)).send(),
+        )
+        .await;
     }
 
     Ok((convert_mcp_tools_json_to_operations(&all_tools), instructions))
@@ -2095,10 +2185,22 @@ async fn probe_stdio_mcp_operations(
     if cmd_raw.is_empty() {
         bail!("Stdio MCP command 为空");
     }
-    let (resolved_cmd, augmented_path) = resolve_stdio_command_and_default_path(cmd_raw);
+    let (resolved_cmd, augmented_path) = resolve_stdio_command_for_entry(entry);
 
     #[cfg(target_os = "macos")]
     {
+        struct ScopedMcpChildGuard(Option<swivox_core::macos_spawn::DisclaimedChild>);
+
+        impl Drop for ScopedMcpChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill_process_group(9);
+                    let _ = c.kill();
+                    swivox_core::macos_spawn::spawn_detached_reaper(c);
+                }
+            }
+        }
+
         // macOS 上探测任意第三方 Stdio MCP（如 apple_apps_mcp_server / npx / uvx）时，
         // 必须通过带 responsibility_spawnattrs_setdisclaim 的 posix_spawn 启动，
         // 防止外部 MCP 进程在初始化阶段申请通讯录/日历/提醒/辅助功能权限时归因到 Swivox.app。
@@ -2131,9 +2233,14 @@ async fn probe_stdio_mcp_operations(
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdout"))?;
-        let mut stdin = tokio::net::unix::pipe::Sender::from_file_unchecked(stdin_file)
+        let mut child_guard = ScopedMcpChildGuard(Some(child));
+
+        // 必须使用 `from_file`（而非 `from_file_unchecked`）为父进程侧管道设置 `O_NONBLOCK`：
+        // `pipe(2)` 的父子两端拥有独立的内核 open file description，父端设为非阻塞不会影响子进程标准流，
+        // 同时防止慢速/挂起的外部 MCP 子进程在 Tokio PollEvented 中同步阻塞 OS 工作线程。
+        let mut stdin = tokio::net::unix::pipe::Sender::from_file(stdin_file)
             .context("包装 MCP 子进程异步 stdin 失败")?;
-        let stdout = tokio::net::unix::pipe::Receiver::from_file_unchecked(stdout_file)
+        let stdout = tokio::net::unix::pipe::Receiver::from_file(stdout_file)
             .context("包装 MCP 子进程异步 stdout 失败")?;
         let mut reader = BufReader::new(stdout);
 
@@ -2144,13 +2251,15 @@ async fn probe_stdio_mcp_operations(
         .await;
         drop(stdin);
         drop(reader);
-        // 向整个独立进程组发送 SIGKILL 并回收子进程，杜绝 npx / uvx 遗留孙进程与僵尸进程
-        let _ = child.kill_process_group(9);
-        let _ = child.kill();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = child.wait();
-        })
-        .await;
+        if let Some(mut c) = child_guard.0.take() {
+            // 向整个独立进程组发送 SIGKILL 并回收子进程，杜绝 npx / uvx 遗留孙进程与僵尸进程
+            let _ = c.kill_process_group(9);
+            let _ = c.kill();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = c.wait();
+            })
+            .await;
+        }
         timeout_res.context("探测 Stdio MCP 工具列表超时（8s）")?
     }
 
@@ -3151,4 +3260,80 @@ pub async fn sync_gemini_mcp_tools(
     snap.last_sync_note_zh = Some(note_zh);
     snap.last_sync_note_en = Some(note_en);
     Ok(snap)
+}
+
+#[cfg(test)]
+mod mcp_unit_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_stdio_command_for_entry_respects_entry_env_path_and_cwd() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let custom_bin = tmp.path().join("bin");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let tool_file = custom_bin.join("my_mcp_bin");
+        std::fs::write(&tool_file, "#!/bin/sh\n").unwrap();
+        let rel_file = work_dir.join("local_mcp.sh");
+        std::fs::write(&rel_file, "#!/bin/sh\n").unwrap();
+
+        let entry_env = GeminiMcpServerEntry {
+            id: "test1".to_string(),
+            transport: McpTransport::Stdio,
+            command: "my_mcp_bin".to_string(),
+            env: vec![McpKeyValue {
+                key: "PATH".to_string(),
+                value: custom_bin.display().to_string(),
+            }],
+            ..Default::default()
+        };
+        let (resolved1, _) = resolve_stdio_command_for_entry(&entry_env);
+        assert_eq!(resolved1, tool_file.display().to_string());
+
+        let entry_rel = GeminiMcpServerEntry {
+            id: "test2".to_string(),
+            transport: McpTransport::Stdio,
+            command: "./local_mcp.sh".to_string(),
+            cwd: work_dir.display().to_string(),
+            ..Default::default()
+        };
+        let (resolved2, _) = resolve_stdio_command_for_entry(&entry_rel);
+        assert_eq!(resolved2, rel_file.display().to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hung_stdio_mcp_probe_does_not_block_single_thread_tokio() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let entry = GeminiMcpServerEntry {
+                id: "hung-sleep".to_string(),
+                transport: McpTransport::Stdio,
+                command: "/bin/sleep".to_string(),
+                args: vec!["30".to_string()],
+                enabled: true,
+                ..Default::default()
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(250),
+                probe_stdio_mcp_operations(&entry),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "hung stdio MCP probe must yield to Tokio timer instead of blocking OS thread"
+            );
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "single-threaded Tokio runtime was blocked for {:?}",
+            started.elapsed()
+        );
+    }
 }

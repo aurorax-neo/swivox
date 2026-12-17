@@ -347,7 +347,9 @@ fn save_state_unlocked(state: &GeminiPluginState) -> anyhow::Result<()> {
         .with_context(|| format!("保存 Gemini 账号状态失败: {}", path.display()))
 }
 
-fn resolve_account_explicit_proxy(account: Option<&GeminiAccount>) -> anyhow::Result<Option<String>> {
+pub(crate) fn resolve_account_explicit_proxy(
+    account: Option<&GeminiAccount>,
+) -> anyhow::Result<Option<String>> {
     if let Some(acc) = account {
         let trimmed_acc_mode = acc.proxy_mode.trim();
         match trimmed_acc_mode.to_ascii_lowercase().as_str() {

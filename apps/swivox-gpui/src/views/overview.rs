@@ -133,7 +133,7 @@ fn build_standard_plugin_health_items(
             );
             HealthCardData {
                 title,
-                detail: c.detail.clone(),
+                detail: t(&c.detail),
                 status: c.status.clone(),
                 ok,
             }
@@ -183,7 +183,7 @@ fn build_standard_plugin_health_items(
             ws.accounts
                 .effective_proxy_by_target
                 .iter()
-                .map(|(k, v)| format!("{k}: {v}"))
+                .map(|(k, v)| format!("{k}: {}", t(v)))
                 .collect::<Vec<_>>()
                 .join(" · ")
         };

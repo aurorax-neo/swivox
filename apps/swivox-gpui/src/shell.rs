@@ -559,7 +559,7 @@ impl ManagerShell {
                             && let Some(ref extra) = tgt.extra_badge
                             && !extra.is_empty()
                         {
-                            capsule = capsule.child(AppBadge::info(extra.clone()));
+                            capsule = capsule.child(AppBadge::info(t(extra)));
                         }
 
                         capsule = capsule.child(

@@ -129,26 +129,30 @@ pub fn observe_five_hour_reset(
     }
 }
 
+fn local_hour_or_fallback(dt: chrono::DateTime<Local>, hour: u8) -> chrono::DateTime<Local> {
+    let h = u32::from(hour.min(23));
+    Local
+        .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), h, 0, 0)
+        .earliest()
+        .or_else(|| {
+            Local
+                .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), (h + 1).min(23), 0, 0)
+                .earliest()
+        })
+        .unwrap_or(dt)
+}
+
 pub fn next_morning_start_epoch_for(ig_cfg: &IgnitionConfig, after_epoch: i64) -> i64 {
     let dt = Local
         .timestamp_opt(after_epoch, 0)
         .single()
         .unwrap_or_else(Local::now);
-    let today_start = Local
-        .with_ymd_and_hms(
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            u32::from(ig_cfg.start_hour),
-            0,
-            0,
-        )
-        .single()
-        .unwrap_or(dt);
+    let today_start = local_hour_or_fallback(dt, ig_cfg.start_hour);
     if dt < today_start {
         today_start.timestamp()
     } else {
-        (today_start + chrono::Duration::days(1)).timestamp()
+        let next_day = dt + chrono::Duration::days(1);
+        local_hour_or_fallback(next_day, ig_cfg.start_hour).timestamp()
     }
 }
 
@@ -157,28 +161,9 @@ fn day_window_bounds_for(ig_cfg: &IgnitionConfig, epoch: i64) -> (i64, i64) {
         .timestamp_opt(epoch, 0)
         .single()
         .unwrap_or_else(Local::now);
-    let start = Local
-        .with_ymd_and_hms(
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            u32::from(ig_cfg.start_hour),
-            0,
-            0,
-        )
-        .single()
-        .unwrap_or(dt);
-    let end_base = Local
-        .with_ymd_and_hms(
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            u32::from(ig_cfg.end_hour),
-            0,
-            0,
-        )
-        .single()
-        .unwrap_or(dt);
+    let eff_end_hour = ig_cfg.end_hour.max(ig_cfg.start_hour);
+    let start = local_hour_or_fallback(dt, ig_cfg.start_hour);
+    let end_base = local_hour_or_fallback(dt, eff_end_hour);
     let end = end_base + chrono::Duration::minutes(i64::from(ig_cfg.end_grace_minutes));
     (start.timestamp(), end.timestamp())
 }

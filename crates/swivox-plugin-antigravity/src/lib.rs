@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::bail;
 use async_trait::async_trait;
@@ -66,7 +66,7 @@ impl ProviderPlugin for AntigravityProviderPlugin {
                 "Proxy-Free Isolated Launch",
                 "5h Group Auto-Ignition",
             ],
-            supported_platforms: &["macOS", "Windows", "Linux"],
+            supported_platforms: &["macOS", "Windows"],
             proxy_slots: &[
                 "antigravity_oauth",
                 "antigravity_desktop",
@@ -643,6 +643,58 @@ fn map_raw_groups_to_standard(groups: Vec<RawQuotaGroup>) -> Vec<StandardLamplig
         .collect()
 }
 
+fn antigravity_lifecycle_op_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn translate_ag_core_message_en(zh: &str) -> String {
+    match zh {
+        "已聚焦运行中的受管 Antigravity 实例。" => {
+            return "Focused the running managed Antigravity instance.".to_string();
+        }
+        "已启动 Antigravity（免 TUN 代理与本地 CDP 增强已就绪）。" => {
+            return "Launched Antigravity (isolated proxy and local CDP enhance ready).".to_string();
+        }
+        _ => {}
+    }
+    if let Some(rest) = zh.strip_prefix("已将 ") {
+        if let Some(email) = rest.strip_suffix(" 写入本机 Antigravity 凭据与设备指纹（重启客户端后生效）。")
+        {
+            return format!(
+                "Wrote {email} to local Antigravity credentials & device fingerprint (takes effect after restart)."
+            );
+        }
+        if let Some(email) =
+            rest.strip_suffix(" 写入本机 Antigravity 凭据与设备指纹，下次启动立即生效。")
+        {
+            return format!(
+                "Wrote {email} to local Antigravity credentials & device fingerprint (effective on next launch)."
+            );
+        }
+    }
+    if let Some(rest) = zh.strip_prefix("已无感热切换至 ")
+        && let Some(email) =
+            rest.strip_suffix("（主窗口保持运行，语言服务已重载新凭据）。")
+    {
+        return format!(
+            "Hot-switched to {email} (window kept open, language server reloaded with new credentials)."
+        );
+    }
+    if let Some(rest) = zh.strip_prefix("已切换至 ") {
+        if let Some(email) = rest.strip_suffix(" 并启动/重启 Antigravity IDE 生效。") {
+            return format!("Switched to {email} and launched/restarted Antigravity IDE.");
+        }
+        if let Some(email) = rest.strip_suffix(" 并重启 Antigravity 桌面版生效。") {
+            return format!("Switched to {email} and restarted Antigravity Desktop.");
+        }
+        if let Some(email) = rest.strip_suffix(" 并拉起 Antigravity 桌面版生效。") {
+            return format!("Switched to {email} and launched Antigravity Desktop.");
+        }
+    }
+    zh.to_string()
+}
+
 pub struct AntigravityStdioRpcHandler;
 
 #[async_trait]
@@ -660,6 +712,7 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
             "host.runtime_summary" => Ok(serde_json::to_value(provider.runtime_summary())?),
             "host.cache_roots" => Ok(serde_json::to_value(provider.cache_roots())?),
             "host.launch" => {
+                let _op_guard = antigravity_lifecycle_op_lock().lock().await;
                 let target_raw = params
                     .get("target")
                     .and_then(Value::as_str)
@@ -679,13 +732,6 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                     "desktop" | "antigravity_desktop" => AntigravityClientKind::Desktop,
                     _ => state.preferred_target,
                 };
-                if restart {
-                    let is_ide = matches!(kind, AntigravityClientKind::Ide);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        antigravity::stop_antigravity_target(is_ide)
-                    })
-                    .await;
-                }
                 let out = tokio::task::spawn_blocking(move || {
                     antigravity::launch_antigravity_instance(
                         kind,
@@ -701,14 +747,19 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                 if out.conflict {
                     bail!("{}", out.message);
                 }
+                let msg_en = translate_ag_core_message_en(&out.message);
                 Ok(serde_json::to_value(StandardLaunchOutcome {
                     restarted: restart,
-                    proxy_applied: out.effective_proxy,
-                    message_zh: out.message.clone(),
-                    message_en: out.message,
+                    proxy_applied: out
+                        .effective_proxy
+                        .as_deref()
+                        .map(swivox_core::network_proxies::redact_proxy_url_for_display),
+                    message_zh: out.message,
+                    message_en: msg_en,
                 })?)
             }
             "host.stop" => {
+                let _op_guard = antigravity_lifecycle_op_lock().lock().await;
                 let target_raw = params
                     .get("target")
                     .and_then(Value::as_str)
@@ -939,6 +990,7 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                 }
             }
             "accounts.switch" => {
+                let _op_guard = antigravity_lifecycle_op_lock().lock().await;
                 let account_id = params
                     .get("accountId")
                     .and_then(Value::as_str)
@@ -955,9 +1007,10 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                 };
                 let msg =
                     antigravity::switch_active_account_with_mode(account_id, mapped_mode).await?;
+                let msg_en = translate_ag_core_message_en(&msg);
                 Ok(serde_json::to_value(StandardActionResult {
-                    message_zh: msg.clone(),
-                    message_en: msg,
+                    message_zh: msg,
+                    message_en: msg_en,
                     accounts_snapshot: Some(build_standard_antigravity_accounts_snapshot()),
                     detect: Some(provider.detect_host_installation()),
                 })?)
@@ -1107,6 +1160,7 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                         })?)
                     }
                     "clean_relaunch_desktop" | "clean_relaunch_ide" => {
+                        let _op_guard = antigravity_lifecycle_op_lock().lock().await;
                         let kind = if action_id == "clean_relaunch_ide" {
                             AntigravityClientKind::Ide
                         } else {
@@ -1125,9 +1179,10 @@ impl StdioPluginHandler for AntigravityStdioRpcHandler {
                             )
                         })
                         .await??;
+                        let msg_en = translate_ag_core_message_en(&out.message);
                         Ok(serde_json::to_value(StandardActionResult {
-                            message_zh: out.message.clone(),
-                            message_en: out.message,
+                            message_zh: out.message,
+                            message_en: msg_en,
                             accounts_snapshot: Some(build_standard_antigravity_accounts_snapshot()),
                             detect: Some(provider.detect_host_installation()),
                         })?)

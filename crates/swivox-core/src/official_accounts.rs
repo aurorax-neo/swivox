@@ -272,7 +272,7 @@ impl CodexLaunchProxy {
         match self {
             Self::Inherit => "inherit".to_string(),
             Self::Direct => "direct".to_string(),
-            Self::Proxy(url) => url.clone(),
+            Self::Proxy(url) => crate::network_proxies::redact_proxy_url_for_display(url),
         }
     }
 }
@@ -2135,7 +2135,12 @@ fn build_http_client_with_optional_proxy(
         } else {
             let normalized = normalize_proxy_url_input(raw)?;
             let proxy = reqwest::Proxy::all(&normalized)
-                .with_context(|| format!("无效的代理地址 {normalized}"))?
+                .with_context(|| {
+                    format!(
+                        "无效的代理地址 {}",
+                        crate::network_proxies::redact_proxy_url_for_display(&normalized)
+                    )
+                })?
                 .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
             builder = builder.proxy(proxy);
         }

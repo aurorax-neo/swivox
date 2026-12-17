@@ -124,7 +124,7 @@ fn collect_codex_lamplighter_accounts() -> Vec<PluginLamplighterAccount> {
         {
             continue;
         }
-        let proxy_spec = swivox_core::official_accounts::effective_proxy_for_account(Some(acc));
+        let proxy_spec = swivox_core::official_accounts::explicit_proxy_for_account(Some(acc));
         out.push(PluginLamplighterAccount {
             client_id: "codex".to_string(),
             account_key: format!("swivox_codex:{}", acc.id),
@@ -192,7 +192,7 @@ impl ProviderPlugin for CodexProviderPlugin {
                 "MCP / Skills / Sessions",
                 "5h Auto-Ignition",
             ],
-            supported_platforms: &["macOS", "Windows", "Linux"],
+            supported_platforms: &["macOS", "Windows"],
             proxy_slots: &["codex_official", "codex_ignition"],
             lamplighter_client_id: Some("codex"),
         }

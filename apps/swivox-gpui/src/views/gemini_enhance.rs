@@ -425,7 +425,7 @@ impl Render for GeminiEnhanceView {
                                             AppBadge::bad(t("未检测到"))
                                         })
                                         .when_some(tgt.extra_badge.clone(), |r, b| {
-                                            r.child(AppBadge::info(b))
+                                            r.child(AppBadge::info(t(&b)))
                                         }),
                                 )
                                 .child(
@@ -516,7 +516,7 @@ impl Render for GeminiEnhanceView {
                             t("客户端版本"),
                             tgt.version.clone().unwrap_or_else(|| "-".to_string()),
                         ))
-                        .child(Self::kv_row(cx, t("当前生效免 TUN 代理"), eff_px)),
+                        .child(Self::kv_row(cx, t("当前生效免 TUN 代理"), t(&eff_px))),
                 )
                 .into_any_element()
             })

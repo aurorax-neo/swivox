@@ -770,7 +770,7 @@ pub fn launch_antigravity_instance(
         let _ = stop_antigravity_target(is_ide);
     }
 
-    let selected_port = if crate::ports::can_bind_loopback_port(cdp_port) || cdp_port_responding(cdp_port) {
+    let selected_port = if crate::ports::can_bind_loopback_port(cdp_port) {
         cdp_port
     } else {
         crate::ports::find_available_loopback_port()
@@ -865,8 +865,10 @@ pub fn launch_antigravity_instance(
                 .stdin(crate::macos_spawn::DisclaimedStdio::Null)
                 .stdout(crate::macos_spawn::DisclaimedStdio::Null)
                 .stderr(crate::macos_spawn::DisclaimedStdio::Null);
-            dcmd.spawn()
+            let child = dcmd
+                .spawn()
                 .with_context(|| format!("启动 Antigravity 失败: {exe_str}"))?;
+            crate::macos_spawn::spawn_detached_reaper(child);
         }
     }
 
@@ -893,8 +895,20 @@ pub fn launch_antigravity_instance(
             cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
         }
 
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .with_context(|| format!("启动 Antigravity 失败: {exe_str}"))?;
+        #[cfg(unix)]
+        {
+            let _ = std::thread::Builder::new()
+                .name("swivox-ag-reaper".to_string())
+                .spawn(move || {
+                    let mut c = child;
+                    let _ = c.wait();
+                });
+        }
+        #[cfg(not(unix))]
+        let _ = child;
     }
 
     Ok(AntigravityLaunchOutcome {

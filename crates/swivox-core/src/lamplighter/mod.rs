@@ -161,6 +161,11 @@ fn reproject_cached_group_with_config(
     {
         g.weight = custom;
         g.custom_weight = true;
+    } else {
+        let (_, default_w) =
+            config::plan_display_and_default_weight(&g.provider, Some(&g.plan_name));
+        g.weight = default_w;
+        g.custom_weight = false;
     }
 }
 
@@ -655,7 +660,7 @@ fn apply_post_ignition_window_refresh(
 
 fn describe_cred_effective_proxy(cred: &providers::UnifiedCredential) -> String {
     match providers::resolve_effective_ignition_proxy_spec(cred) {
-        Some(s) => s,
+        Some(s) => crate::network_proxies::redact_proxy_url_for_display(&s),
         None => "system (direct)".to_string(),
     }
 }
@@ -1239,18 +1244,29 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
                     });
                 }
 
-                if let Ok(mut cache) = runtime_cache().lock()
-                    && let Some(prev) = cache.groups_by_client.get(&client_id)
-                    && !prev.is_empty()
-                {
-                    // 原位替换该账号的额度组卡片，保持 UI 顺序稳定不跳到底部
-                    let insert_pos = prev
+                let cold_seed = runtime_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.groups_by_client.get(&client_id).cloned())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        get_lamplighter_snapshot_for_client(Some(&client_id), 24).groups
+                    });
+
+                if let Ok(mut cache) = runtime_cache().lock() {
+                    let base = cache
+                        .groups_by_client
+                        .get(&client_id)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&cold_seed);
+                    // 原位替换该账号的额度组卡片，保持 UI 顺序稳定不跳到底部；冷启动时一并注入内存缓存
+                    let insert_pos = base
                         .iter()
                         .position(|v| v.account_key == target_cred.account_key)
-                        .unwrap_or(prev.len());
-                    let mut updated = Vec::with_capacity(prev.len() + refreshed_views.len());
+                        .unwrap_or(base.len());
+                    let mut updated = Vec::with_capacity(base.len() + refreshed_views.len());
                     let mut inserted = false;
-                    for (idx, item) in prev.iter().enumerate() {
+                    for (idx, item) in base.iter().enumerate() {
                         if idx == insert_pos && !inserted {
                             updated.extend(refreshed_views.clone());
                             inserted = true;
@@ -1410,9 +1426,39 @@ pub fn observe_passive_headers_for_account(
             "passive",
         );
     }
-    if let Ok(mut cache) = runtime_cache().lock() {
-        cache.last_passive_at.insert(cred.account_key, now);
+    let mut client_state = store::load_client_state(&cred.client_id);
+    if let Some(gs) = client_state.groups.get_mut(&gkey) {
+        gs.last_seen = now;
+        for w in &windows {
+            let ws = gs.windows.entry(w.id.clone()).or_default();
+            ws.remaining = w.remaining_percent;
+            if let Some(rst) = w.reset_at.filter(|r| *r > 0) {
+                ws.reset = rst;
+            }
+            ws.read_at = now;
+        }
+        let _ = store::save_client_state(&cred.client_id, &client_state);
     }
+    if let Ok(mut cache) = runtime_cache().lock() {
+        cache.last_passive_at.insert(cred.account_key.clone(), now);
+        if let Some(groups) = cache.groups_by_client.get_mut(&cred.client_id) {
+            for g in groups
+                .iter_mut()
+                .filter(|g| g.account_key == cred.account_key)
+            {
+                for pw in &windows {
+                    if let Some(existing) = g.windows.iter_mut().find(|ew| ew.id == pw.id) {
+                        existing.remaining_percent = pw.remaining_percent;
+                        if pw.reset_at.is_some() {
+                            existing.reset_at = pw.reset_at;
+                        }
+                    }
+                }
+                g.last_updated_at = now;
+            }
+        }
+    }
+    bump_snapshot_revision();
     bump_snapshot_revision();
 }
 
@@ -2099,14 +2145,15 @@ fn plan_next_scheduler_wake(
         }
     }
 
+    let max_sleep = poll_int.max(10);
     if special_events.is_empty() {
-        return ((regular_poll - now).clamp(10, 300) as u64, None);
+        return ((regular_poll - now).clamp(10, max_sleep) as u64, None);
     }
 
     special_events.sort_by_key(|(t, _)| *t);
     let earliest = special_events[0].0;
     if regular_poll - earliest <= 15 {
-        return ((regular_poll - now).clamp(10, 300) as u64, None);
+        return ((regular_poll - now).clamp(10, max_sleep) as u64, None);
     }
 
     let coalesce_horizon = (earliest + 8).min(regular_poll);
@@ -2124,7 +2171,7 @@ fn plan_next_scheduler_wake(
     }
 
     let target_client = (due_clients.len() == 1).then(|| due_clients[0].clone());
-    ((wake_at - now).clamp(10, 300) as u64, target_client)
+    ((wake_at - now).clamp(10, max_sleep) as u64, target_client)
 }
 
 async fn run_poll_and_ignition_cycle(force_active: bool) -> anyhow::Result<()> {
@@ -2170,7 +2217,7 @@ pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
                         cfg.poll_interval_seconds,
                     )
                 })
-                .unwrap_or((cfg.poll_interval_seconds.clamp(10, 300), None));
+                .unwrap_or((cfg.poll_interval_seconds.max(60), None));
 
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
@@ -2833,7 +2880,45 @@ mod tests {
         assert!(wins[0].is_five_hour);
         assert_eq!(wins[0].remaining_percent, 95.0);
         assert_eq!(wins[1].id, "seven-day");
-        assert!(!wins[1].is_five_hour);
+        assert!(! wins[1].is_five_hour);
         assert_eq!(wins[1].remaining_percent, 88.5);
+    }
+
+    #[test]
+    fn plan_weight_is_idempotent_and_clearing_custom_weight_restores_default() {
+        let (disp1, w1) = config::plan_display_and_default_weight("codex", Some("pro"));
+        assert_eq!(disp1, "Pro $200");
+        assert_eq!(w1, 10.0);
+        let (disp2, w2) = config::plan_display_and_default_weight("codex", Some(&disp1));
+        assert_eq!(disp2, "Pro $200");
+        assert_eq!(w2, 10.0);
+
+        let now = 1_800_000_000;
+        let mut group = sample_group("codex", "c1", Some(now + 3600), Some(now + 3603));
+        group.provider = "codex".to_string();
+        group.plan_name = "Pro $200".to_string();
+        group.weight = 10.0;
+
+        let state = store::LamplighterState::default();
+        let mut cfg = LamplighterConfig::default();
+        cfg.account_weights
+            .insert(group.account_key.clone(), 42.0);
+        reproject_cached_group_with_config(&mut group, &cfg, "codex", &state, now);
+        assert_eq!(group.weight, 42.0);
+        assert!(group.custom_weight);
+
+        cfg.account_weights.remove(&group.account_key);
+        reproject_cached_group_with_config(&mut group, &cfg, "codex", &state, now);
+        assert_eq!(group.weight, 10.0);
+        assert!(!group.custom_weight);
+    }
+
+    #[test]
+    fn plan_next_scheduler_wake_honors_poll_intervals_above_300_seconds() {
+        let now = 1_800_000_000; // multiple of 600 -> regular_poll = now + 600
+        let map: BTreeMap<String, Vec<MonitoredGroupView>> = BTreeMap::new();
+        let (sleep_secs, target) = plan_next_scheduler_wake(&map, now, 600);
+        assert_eq!(sleep_secs, 600);
+        assert!(target.is_none());
     }
 }

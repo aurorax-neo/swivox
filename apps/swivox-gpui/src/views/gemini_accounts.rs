@@ -207,7 +207,7 @@ impl GeminiAccountsView {
                         .child(hint),
                 );
                 for b in &grp.extra_badges {
-                    row = row.child(AppBadge::info(b.clone()));
+                    row = row.child(AppBadge::info(t(b)));
                 }
                 col = col.child(row);
                 continue;
@@ -221,7 +221,7 @@ impl GeminiAccountsView {
                     .font_semibold()
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
-                    .child(grp.display_name.clone()),
+                    .child(t(&grp.display_name)),
             );
             for w in &grp.windows {
                 row = row.child(Self::render_quota_bar(
@@ -232,7 +232,7 @@ impl GeminiAccountsView {
                 ));
             }
             for b in &grp.extra_badges {
-                row = row.child(AppBadge::info(b.clone()));
+                row = row.child(AppBadge::info(t(b)));
             }
             col = col.child(row);
         }
@@ -329,7 +329,7 @@ impl GeminiAccountsView {
         let extra_pills: Vec<AnyElement> = acc
             .extra_meta
             .iter()
-            .map(|m| AppBadge::outline(m.clone()).into_any_element())
+            .map(|m| AppBadge::outline(t(m)).into_any_element())
             .collect();
 
         let border_col = if is_active {

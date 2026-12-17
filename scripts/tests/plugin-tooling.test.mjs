@@ -76,7 +76,10 @@ test("decoupled repository versions: host and official plugins version independe
     encoding: "utf8",
   });
   const info = JSON.parse(out);
-  assert.equal(info.hostVersion, "0.3.1");
+  const rootCargo = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
+  const expectedHostVer = rootCargo.match(/\[workspace\.package\][\s\S]*?\nversion\s*=\s*"([^"]+)"/)?.[1];
+  assert.ok(expectedHostVer, "root Cargo.toml must declare [workspace.package] version");
+  assert.equal(info.hostVersion, expectedHostVer);
   assert.equal(info.plugins.length, 3);
   for (const p of info.plugins) {
     const manifest = JSON.parse(

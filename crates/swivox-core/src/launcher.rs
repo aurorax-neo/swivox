@@ -1312,11 +1312,11 @@ impl LaunchHooks for DefaultLaunchHooks {
                 .spawn()
                 .with_context(|| format!("failed to launch Codex executable {executable}"))?;
             *self.disclaimed_child.lock().await = Some(child);
-            return Ok(CodexLaunch::Process {
+            Ok(CodexLaunch::Process {
                 command,
                 wait_strategy: ProcessWaitStrategy::TrackedChild,
                 macos_cleanup_policy: None,
-            });
+            })
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1612,7 +1612,10 @@ impl LaunchHooks for DefaultLaunchHooks {
                 #[cfg(target_os = "macos")]
                 if let Some(mut disclaimed) = self.disclaimed_child.lock().await.take() {
                     let _ = disclaimed.kill();
-                    let _ = disclaimed.try_wait();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = disclaimed.wait();
+                    })
+                    .await;
                 }
             }
             CodexLaunch::PackagedActivation {

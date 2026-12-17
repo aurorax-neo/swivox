@@ -3,16 +3,127 @@
 //! 同时支持异步流（单测 `tokio::io::duplex`）与操作系统标准输入输出（`std::io::stdin` / `stdout`），
 //! 请求按行解析后并发派发，避免长耗时请求（如 `accounts.oauth_wait`）阻塞状态探测或取消指令。
 
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, PLUGIN_API_VERSION};
+
+/// 单行 JSON-RPC 帧最大允许长度（32 MiB），防止异常或恶意第三方插件持续输出无换行字节流耗尽内存。
+pub const MAX_STDIO_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 异步读取单行 UTF-8 文本，若单行超过 `max_bytes` 则丢弃该超长行剩余字节直至下一个 `\n` 并返回错误。
+pub async fn read_bounded_rpc_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut over_limit = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if over_limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeded maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !over_limit {
+                if buf.len() + pos <= max_bytes {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    over_limit = true;
+                }
+            }
+            reader.consume(pos + 1);
+            if over_limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeded maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = available.len();
+        if !over_limit {
+            if buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                buf.clear();
+                over_limit = true;
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+/// 同步读取单行 UTF-8 文本（带 `max_bytes` 上限保护）。
+pub fn read_bounded_rpc_line_sync<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut over_limit = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if over_limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeded maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !over_limit {
+                if buf.len() + pos <= max_bytes {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    over_limit = true;
+                }
+            }
+            reader.consume(pos + 1);
+            if over_limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeded maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = available.len();
+        if !over_limit {
+            if buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                buf.clear();
+                over_limit = true;
+            }
+        }
+        reader.consume(len);
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginRuntimeContext {
@@ -108,11 +219,26 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let out = Arc::new(Mutex::new(writer));
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut in_flight = Vec::new();
     let mut shutdown_called = false;
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = match read_bounded_rpc_line(&mut reader, MAX_STDIO_RPC_LINE_BYTES).await {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let resp =
+                    JsonRpcResponse::err(Value::Null, -32600, format!("Invalid Request: {e}"));
+                let mut raw = serde_json::to_vec(&resp)?;
+                raw.push(b'\n');
+                let mut g = out.lock().await;
+                g.write_all(&raw).await?;
+                g.flush().await?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -190,10 +316,17 @@ pub async fn run_stdio_rpc_main<H: StdioPluginHandler>(handler: Arc<H>) -> anyho
 
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(text) => {
+        let mut locked = stdin.lock();
+        loop {
+            match read_bounded_rpc_line_sync(&mut locked, MAX_STDIO_RPC_LINE_BYTES) {
+                Ok(Some(text)) => {
                     if line_tx.send(text).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    if line_tx.send(format!("__OVERSIZED_FRAME__:{e}")).is_err() {
                         break;
                     }
                 }
@@ -209,6 +342,18 @@ pub async fn run_stdio_rpc_main<H: StdioPluginHandler>(handler: Arc<H>) -> anyho
     while let Some(line) = line_rx.recv().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(reason) = trimmed.strip_prefix("__OVERSIZED_FRAME__:") {
+            let resp =
+                JsonRpcResponse::err(Value::Null, -32600, format!("Invalid Request: {reason}"));
+            if let Ok(mut raw) = serde_json::to_vec(&resp) {
+                raw.push(b'\n');
+                if let Ok(mut out) = stdout_mutex.lock() {
+                    let _ = out.write_all(&raw);
+                    let _ = out.flush();
+                }
+            }
             continue;
         }
         let req: JsonRpcRequest = match serde_json::from_str(trimmed) {

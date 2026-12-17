@@ -160,8 +160,12 @@ pub fn sync_mcp_server(handle: &tokio::runtime::Handle, enabled: bool, listen_ad
 
                         let body_text = String::from_utf8_lossy(&body);
                         let body_slice = if body_text.trim().is_empty() { "{}" } else { body_text.as_ref() };
-                        let reply = handle_mcp_jsonrpc(body_slice).await;
-                        let _ = write_http_json(&mut stream, 200, "OK", &reply).await;
+                        if let Some(reply) = handle_mcp_jsonrpc(body_slice).await {
+                            let _ = write_http_json(&mut stream, 200, "OK", &reply).await;
+                        } else {
+                            let accepted = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(accepted.as_bytes()).await;
+                        }
                     });
                 }
             }
@@ -273,18 +277,26 @@ async fn write_http_json(
     stream.write_all(header.as_bytes()).await
 }
 
-async fn handle_mcp_jsonrpc(raw_body: &str) -> Value {
+async fn handle_mcp_jsonrpc(raw_body: &str) -> Option<Value> {
     let Ok(req) = serde_json::from_str::<Value>(raw_body) else {
-        return json!({
+        return Some(json!({
             "jsonrpc": "2.0",
             "id": null,
             "error": { "code": -32700, "message": "Parse error" }
-        });
+        }));
     };
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let has_id = req.get("id").is_some_and(|v| !v.is_null());
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
-    match method {
+    // JSON-RPC 2.0 Notification（如 `notifications/initialized`、`notifications/cancelled`）不携带请求 `id`，
+    // 按 MCP Streamable HTTP 规范应返回 `202 Accepted` 空响应体，不得回包 `-32601 Method not found`。
+    if !has_id && !method.trim().is_empty() && req.get("id").is_none() {
+        return None;
+    }
+
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    let resp = match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -297,6 +309,11 @@ async fn handle_mcp_jsonrpc(raw_body: &str) -> Value {
                 }
             }
         }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -304,7 +321,7 @@ async fn handle_mcp_jsonrpc(raw_body: &str) -> Value {
                 "tools": [
                     {
                         "name": "list_quotas",
-                        "description": "查询当前监控的所有已支持客户端（Codex 与 Antigravity）账号脱敏额度与下次自动点火计划",
+                        "description": "查询当前监控的所有已启用服务商插件（Codex、Antigravity、Gemini 及第三方插件）账号脱敏额度与下次自动点火计划",
                         "inputSchema": { "type": "object", "properties": {} }
                     },
                     {
@@ -376,7 +393,8 @@ async fn handle_mcp_jsonrpc(raw_body: &str) -> Value {
             "id": id,
             "error": { "code": -32601, "message": "Method not found" }
         }),
-    }
+    };
+    Some(resp)
 }
 
 #[cfg(test)]
@@ -415,5 +433,21 @@ mod tests {
         client.await.unwrap();
         assert!(head.starts_with("POST /mcp"));
         assert_eq!(body, br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#);
+    }
+
+    #[tokio::test]
+    async fn notifications_return_none_for_202_and_ping_returns_empty_result() {
+        let notif = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        assert!(
+            notif.is_none(),
+            "JSON-RPC notifications without id must yield HTTP 202 Accepted without JSON error"
+        );
+
+        let ping = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#)
+            .await
+            .expect("ping request must return JSON-RPC response");
+        assert_eq!(ping["id"], 42);
+        assert_eq!(ping["result"], json!({}));
     }
 }

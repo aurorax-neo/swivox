@@ -3649,6 +3649,7 @@ impl AppStore {
     pub fn test_lamplighter_push(&mut self, cfg: LamplighterConfig, cx: &mut Context<Self>) {
         let hrs = self.lamplighter_history_hours;
         let cid = self.active_lamplighter_client_id();
+        let expected_cid = cid.clone();
         let filter = (!cid.is_empty()).then_some(cid);
         self.spawn_tokio(
             cx,
@@ -3656,8 +3657,12 @@ impl AppStore {
                 lamplighter_commands::test_lamplighter_notification_for_client(cfg, filter, hrs)
                     .await
             },
-            |store, res, cx| {
-                store.lamplighter_snapshot = Some(res.payload.snapshot);
+            move |store, res, cx| {
+                if store.active_lamplighter_client_id() == expected_cid {
+                    store.lamplighter_snapshot = Some(res.payload.snapshot);
+                } else {
+                    store.reload_lamplighter_local(cx);
+                }
                 store.set_notice(t("测试推送"), res.message, &res.status, cx);
             },
         );
@@ -4816,7 +4821,7 @@ impl AppStore {
                             && card.status == "warn"
                             && card.detail.contains("不一致")
                         {
-                            Some(("Gemini 登录账号不一致", card.detail.clone(), "warn"))
+                            Some(("Gemini 登录账号不一致", t(&card.detail), "warn"))
                         } else {
                             None
                         }

@@ -507,20 +507,55 @@ pub fn resolve_account_or_client_proxy_spec(
     resolve_client_proxy_spec_from(&cfg, client_key)
 }
 
+/// 将代理地址中的 `user:password@` 认证信息脱敏为 `***@`（无凭据时原样返回，非法 URL 亦兜底剥离 `://...@`）。
+pub fn redact_proxy_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("system (direct)")
+    {
+        return trimmed.to_string();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_password(None);
+            let _ = parsed.set_username("");
+            let base = parsed.to_string();
+            let base_trimmed = base.trim_end_matches('/');
+            if let Some((scheme, rest)) = base_trimmed.split_once("://") {
+                return format!("{scheme}://***@{rest}");
+            }
+            return base_trimmed.to_string();
+        }
+        return trimmed.to_string();
+    }
+    if let Some((scheme, after_scheme)) = trimmed.split_once("://") {
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let tail = &after_scheme[authority_end..];
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host_part}{tail}");
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn describe_selection(cfg: &NetworkProxyConfig, selection: &str) -> String {
     match selection.trim() {
         "direct" => "direct".to_string(),
         "app" => match resolve_app_self_proxy_spec_from(cfg) {
             Some(s) if s == "direct" => "app (direct)".to_string(),
-            Some(u) => format!("app ({u})"),
+            Some(u) => format!("app ({})", redact_proxy_url_for_display(&u)),
             None => "app (system)".to_string(),
         },
         sel if sel.starts_with("node:") => match cfg.find_node(sel) {
-            Some(n) => format!("{} ({})", n.name, n.url),
+            Some(n) => format!("{} ({})", n.name, redact_proxy_url_for_display(&n.url)),
             None => "system".to_string(),
         },
         _ => match detect_system_or_env_proxy() {
-            Some(u) => format!("system ({u})"),
+            Some(u) => format!("system ({})", redact_proxy_url_for_display(&u)),
             None => "system (direct)".to_string(),
         },
     }
@@ -609,5 +644,25 @@ mod tests {
         );
 
         set_network_proxies_path_for_tests(prev);
+    }
+
+    #[test]
+    fn redacts_proxy_credentials_across_valid_and_malformed_urls() {
+        assert_eq!(
+            redact_proxy_url_for_display("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url_for_display("http://alice:s3cr3t@127.0.0.1:7890"),
+            "http://***@127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_proxy_url_for_display("socks5h://bob:p%40ss@proxy.example.com:1080"),
+            "socks5h://***@proxy.example.com:1080"
+        );
+        assert_eq!(
+            redact_proxy_url_for_display("http://user:leak@bad host:99999"),
+            "http://***@bad host:99999"
+        );
     }
 }

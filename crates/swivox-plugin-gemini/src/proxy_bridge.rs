@@ -126,6 +126,15 @@ impl ManagedBridgeChild {
         }
     }
 
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Std(c) => c.wait(),
+            #[cfg(target_os = "macos")]
+            Self::Disclaimed(c) => c.wait(),
+        }
+    }
+
     fn write_stdin_and_close(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
             #[cfg(not(target_os = "macos"))]
@@ -168,6 +177,21 @@ fn reap_managed_child_if_exited(expected_pid: Option<u32>) -> Option<bool> {
         }
         Ok(None) => Some(true),
         Err(_) => None,
+    }
+}
+
+fn reap_managed_child_blocking(expected_pid: Option<u32>) {
+    let taken = {
+        let mut guard = managed_child_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = guard
+            .as_ref()
+            .is_some_and(|c| expected_pid.is_none() || Some(c.id()) == expected_pid);
+        if matches { guard.take() } else { None }
+    };
+    if let Some(mut child) = taken {
+        let _ = child.wait();
     }
 }
 
@@ -1273,7 +1297,9 @@ fn stop_managed_proxy_bridge_unlocked() -> anyhow::Result<bool> {
             .status();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(200));
+            let _ = reap_managed_child_if_exited(Some(rt.pid));
             if !is_pid_alive(rt.pid) {
+                reap_managed_child_blocking(Some(rt.pid));
                 return Ok(true);
             }
         }
@@ -1283,6 +1309,7 @@ fn stop_managed_proxy_bridge_unlocked() -> anyhow::Result<bool> {
             .stderr(Stdio::null())
             .status();
         std::thread::sleep(Duration::from_millis(150));
+        reap_managed_child_blocking(Some(rt.pid));
     }
 
     #[cfg(windows)]
@@ -1294,7 +1321,9 @@ fn stop_managed_proxy_bridge_unlocked() -> anyhow::Result<bool> {
             .status();
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(200));
+            let _ = reap_managed_child_if_exited(Some(rt.pid));
             if !is_pid_alive(rt.pid) {
+                reap_managed_child_blocking(Some(rt.pid));
                 return Ok(true);
             }
         }
@@ -1303,6 +1332,7 @@ fn stop_managed_proxy_bridge_unlocked() -> anyhow::Result<bool> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        reap_managed_child_blocking(Some(rt.pid));
     }
 
     Ok(true)

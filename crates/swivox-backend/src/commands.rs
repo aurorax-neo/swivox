@@ -696,6 +696,13 @@ pub async fn launch_swivox(request: LaunchRequest) -> CommandResult<Value> {
             Ok(guard) => guard,
             Err(message) => return failed(message, json!({})),
         };
+        if request.sync_active_relay
+            && let Ok(settings) = SettingsStore::default().load()
+            && settings.relay_profiles_enabled
+        {
+            let home = swivox_core::relay_config::default_codex_home_dir();
+            let _ = reconcile_official_account_for_active_relay(&settings, &home);
+        }
         spawn_swivox_launch(request, "启动任务已在后台开始，可稍后查看概览状态。")
     })
     .await
@@ -998,7 +1005,15 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             let _ = swivox_core::settings::atomic_write(&cfg_path, doc.to_string().as_bytes());
         }
     } else {
-        let _ = swivox_core::official_accounts::align_forced_login_method_in_config(&codex_home, "api");
+        let _ = swivox_core::official_accounts::set_live_provider_requires_openai_auth(
+            &codex_home,
+            false,
+        );
+        let _ = swivox_core::official_accounts::align_forced_login_method_in_config(
+            &codex_home,
+            "api",
+        );
+        swivox_core::official_accounts::ensure_codex_file_credentials_store(&codex_home);
         swivox_core::official_accounts::delete_codex_keychain_if_present(&codex_home);
     }
     if let Err(error) = absolutize_multi_instance_model_catalog(&codex_home) {
@@ -1054,12 +1069,10 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     worker_settings.aggregate_relay_profiles.clear();
     worker_settings.active_aggregate_relay_id.clear();
     worker_settings.provider_sync_enabled = false;
-    // Chat Completions（例如 Zhipu GLM）需要 launcher 启动实例自己的协议代理。
-    // 保持 relay_profiles_enabled，让 `ensure_active_protocol_proxy_config_in_home`
-    // 用多开进程的 SWIVOX_PROTOCOL_PROXY_PORT 修正 config.toml 中的本地代理地址；
-    // 否则父进程写入的默认 58321 会让多个实例互相抢同一个代理端口。
-    worker_settings.relay_profiles_enabled =
-        profile.protocol == swivox_core::settings::RelayProtocol::ChatCompletions;
+    // 非纯官方多开实例（包括纯 API 与官方号绑定第三方供应商多开）保持 relay_profiles_enabled，
+    // 既让 Chat Completions 用多开进程的 SWIVOX_PROTOCOL_PROXY_PORT 修正本地代理地址，
+    // 也让直连 Responses 的绑定官方号多开能正确触发渲染层的模型白名单与官方零额度解锁。
+    worker_settings.relay_profiles_enabled = !is_pure_official_instance;
     worker_settings.codex_extra_args = multi_instance_extra_args(&settings.codex_extra_args);
     worker_settings
         .codex_extra_args
@@ -2259,7 +2272,7 @@ where
             }
             return Err(error);
         }
-        let _ = sync_active_bound_official_account(settings, home);
+        let _ = reconcile_official_account_for_active_relay(settings, home);
         if let Some(warning) =
             swivox_core::aggregate_catalog::subagent_conflict_warning(home, settings)
         {
@@ -2433,6 +2446,37 @@ fn sync_active_bound_official_account(
             None
         }
     }
+}
+
+fn reconcile_official_account_for_active_relay(
+    settings: &BackendSettings,
+    home: &Path,
+) -> Option<String> {
+    if !settings.relay_profiles_enabled {
+        return None;
+    }
+    let active_prof = settings.active_relay_profile();
+    if active_prof.relay_mode == swivox_core::settings::RelayMode::Aggregate {
+        return None;
+    }
+    if let Some(email) = sync_active_bound_official_account(settings, home) {
+        return Some(email);
+    }
+    // 未绑定官方账号的纯 API 供应商（且非 OpenAI Remote Control 会话身份）：
+    // 必须用 relay_profile_api_key 提取真实 API Key（不依赖可能为空的 api_key 字段），
+    // 并把 live auth.json / config.toml 清理为纯 API 模式，防止旧官方 OAuth tokens 或
+    // requires_openai_auth = true 残留导致重启/启动后仍然自动登录官方账号。
+    if active_prof.relay_mode == swivox_core::settings::RelayMode::PureApi
+        && swivox_core::relay_config::relay_session_provider_from_config(
+            &active_prof.config_contents,
+        ) != swivox_core::settings::RelaySessionProvider::Openai
+    {
+        let api_key = swivox_core::relay_config::relay_profile_api_key(&active_prof);
+        let _ = swivox_core::official_accounts::deactivate_official_account_for_pure_api(
+            home, &api_key,
+        );
+    }
+    None
 }
 
 pub(crate) fn sync_bound_official_account_on_startup() {
@@ -4508,22 +4552,8 @@ pub fn switch_relay_profile(
         &previous_active_relay_id,
     ) {
         Ok(result) => {
-            let active_prof = result.settings.active_relay_profile();
-            let bound_official_email = if active_prof.relay_mode
-                != swivox_core::settings::RelayMode::Aggregate
-            {
-                sync_active_bound_official_account(&result.settings, &home)
-            } else {
-                None
-            };
-            if active_prof.relay_mode != swivox_core::settings::RelayMode::Aggregate
-                && bound_official_email.is_none()
-            {
-                let _ = swivox_core::official_accounts::deactivate_official_account_for_pure_api(
-                    &home,
-                    &active_prof.api_key,
-                );
-            }
+            let bound_official_email =
+                reconcile_official_account_for_active_relay(&result.settings, &home);
             let status = swivox_core::relay_config::relay_status_from_home(&home);
             log_manager_event(
                 "manager.switch_relay_profile.ok",
@@ -6564,17 +6594,34 @@ pub fn delete_official_account(
 pub fn update_official_account(
     request: UpdateOfficialAccountRequest,
 ) -> CommandResult<swivox_core::official_accounts::OfficialAccountsSnapshot> {
+    let previous_bound_relay = swivox_core::official_accounts::load_official_accounts_state()
+        .accounts
+        .into_iter()
+        .find(|a| a.id == request.account_id)
+        .and_then(|a| a.bound_relay_profile_id);
     match swivox_core::official_accounts::update_official_account_meta(
         &request.account_id,
         request.label,
-        request.bound_relay_profile_id,
+        request.bound_relay_profile_id.clone(),
         request.proxy_mode,
         request.egress_proxy_url,
     ) {
-        Ok(_) => ok(
-            "已更新官方账号设置。",
-            swivox_core::official_accounts::get_official_accounts_snapshot(),
-        ),
+        Ok(updated) => {
+            if previous_bound_relay != updated.bound_relay_profile_id
+                && let Ok(settings) = SettingsStore::default().load()
+                && settings.relay_profiles_enabled
+                && (previous_bound_relay.as_deref() == Some(settings.active_relay_id.as_str())
+                    || updated.bound_relay_profile_id.as_deref()
+                        == Some(settings.active_relay_id.as_str()))
+            {
+                let home = swivox_core::relay_config::default_codex_home_dir();
+                let _ = reconcile_official_account_for_active_relay(&settings, &home);
+            }
+            ok(
+                "已更新官方账号设置。",
+                swivox_core::official_accounts::get_official_accounts_snapshot(),
+            )
+        }
         Err(err) => failed(
             &format!("更新官方账号失败：{err}"),
             swivox_core::official_accounts::get_official_accounts_snapshot(),
@@ -6624,10 +6671,19 @@ pub fn bind_relay_official_account(
         &request.relay_profile_id,
         request.official_account_id.as_deref(),
     ) {
-        Ok(()) => ok(
-            "已更新供应商与官方账号的绑定关系。",
-            swivox_core::official_accounts::get_official_accounts_snapshot(),
-        ),
+        Ok(()) => {
+            if let Ok(settings) = SettingsStore::default().load()
+                && settings.relay_profiles_enabled
+                && settings.active_relay_id == request.relay_profile_id.trim()
+            {
+                let home = swivox_core::relay_config::default_codex_home_dir();
+                let _ = reconcile_official_account_for_active_relay(&settings, &home);
+            }
+            ok(
+                "已更新供应商与官方账号的绑定关系。",
+                swivox_core::official_accounts::get_official_accounts_snapshot(),
+            )
+        }
         Err(err) => failed(
             &format!("绑定官方账号失败：{err}"),
             swivox_core::official_accounts::get_official_accounts_snapshot(),
@@ -7428,6 +7484,58 @@ base_url = "https://example.invalid/v1"
         let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
         assert!(config.contains(r#"base_url = "http://127.0.0.1:58321/v1""#));
         assert!(!config.contains(r#"base_url = "https://source.example/v1""#));
+    }
+
+    #[test]
+    fn restart_sync_deactivates_stale_official_tokens_for_unbound_pure_api_with_empty_api_key_field()
+    {
+        let _lock = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let prev = swivox_core::paths::set_settings_path_for_tests(Some(settings_path));
+
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: "unbound-pure".to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: "unbound-pure".to_string(),
+                name: "Unbound Pure".to_string(),
+                relay_mode: swivox_core::settings::RelayMode::PureApi,
+                protocol: swivox_core::settings::RelayProtocol::ChatCompletions,
+                // 模拟历史被污染的纯 API 快照：api_key 字段为空，凭据在 authContents/configContents 里且混入旧官方 tokens + requires_openai_auth=true
+                api_key: String::new(),
+                base_url: String::new(),
+                upstream_base_url: "https://ds.example/v1".to_string(),
+                config_contents: "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nbase_url = \"http://127.0.0.1:58321/v1\"\nexperimental_bearer_token = \"sk-unbound-secret\"\n"
+                    .to_string(),
+                auth_contents: r#"{"OPENAI_API_KEY":"sk-unbound-secret","auth_mode":"chatgpt","tokens":{"access_token":"stale-oauth","refresh_token":"stale-rt"}}"#
+                    .to_string(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+
+        let request = launch_request(true);
+        let res = restart_swivox_after_stop(&request, &codex_home, Some(&settings), |_| Ok(()));
+        swivox_core::paths::set_settings_path_for_tests(prev);
+        res.unwrap();
+
+        let auth_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_home.join("auth.json")).unwrap())
+                .unwrap();
+        let config_text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+        assert_eq!(auth_val["auth_mode"], "apikey");
+        assert_eq!(auth_val["OPENAI_API_KEY"], "sk-unbound-secret");
+        assert!(
+            auth_val.get("tokens").is_none(),
+            "stale ChatGPT tokens must be stripped on restart: {auth_val}"
+        );
+        assert!(
+            config_text.contains("requires_openai_auth = false"),
+            "requires_openai_auth must be false for unbound PureApi: {config_text}"
+        );
     }
 
     #[test]

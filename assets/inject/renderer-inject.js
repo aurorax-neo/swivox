@@ -16980,6 +16980,8 @@
     return content.includes("Codex 和工作使用额度已用完")
       || content.includes("You’re out of Codex and Work usage")
       || content.includes("You're out of Codex and Work usage")
+      || content.includes("已达到使用上限")
+      || content.includes("usage limit reached")
       || content.includes("立即升级以获取更多使用量")
       || content.includes("Upgrade for more now");
   }
@@ -17139,10 +17141,18 @@
     if (!swivoxBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const official = String(profile?.relayMode || "") === "official";
-    const hasApi = Boolean((profile?.apiKey && String(profile.apiKey).trim()) || (profile?.baseUrl && String(profile.baseUrl).trim()));
-    const mixed = (official && profile?.officialMixApiKey === true) || hasApi;
+    const boundOfficial = Boolean(profile) && swivoxBackendSettings.activeRelayBoundOfficialAccount === true;
+    const hasApi = Boolean(
+      (profile?.apiKey && String(profile.apiKey).trim())
+      || (profile?.baseUrl && String(profile.baseUrl).trim())
+      || (profile?.upstreamBaseUrl && String(profile.upstreamBaseUrl).trim())
+      || (Boolean(profile) && swivoxBackendSettings.activeRelayHasExternalApi === true)
+    );
+    const mixed = (official && profile?.officialMixApiKey === true)
+      || (boundOfficial && hasApi)
+      || hasApi;
     const policy = {
-      official: official || hasApi,
+      official: official || boundOfficial || hasApi,
       hideAlerts: mixed,
       unlockSend: mixed,
     };
@@ -17170,7 +17180,7 @@
 
   function isMainRateLimitQueryKey(queryKey) {
     return Array.isArray(queryKey)
-      && queryKey[0] === "rate-limit-status"
+      && (queryKey[0] === "rate-limit-status" || queryKey[0] === "rate-limit-status-pending")
       && queryKey[1] !== "image-generation";
   }
 
@@ -17212,6 +17222,12 @@
       const additionalRateLimits = unlockAdditionalRateLimits(value.additional_rate_limits);
       if (additionalRateLimits) {
         next.additional_rate_limits = additionalRateLimits;
+        changed = true;
+      }
+      // ChatGPT Desktop 26.1212+ 额外通过 premium_exhausted_at 判定高级额度耗尽；
+      // 百分比、重置时间、积分和消费上限（spend_control / credits）按契约保持不动。
+      if (value.premium_exhausted_at != null) {
+        next.premium_exhausted_at = null;
         changed = true;
       }
     }
@@ -17308,10 +17324,17 @@
   function mainRateLimitQueries(client) {
     const cache = client.getQueryCache?.();
     if (cache && typeof cache.findAll === "function") {
-      return cache.findAll({ queryKey: ["rate-limit-status"] }).filter((query) => isMainRateLimitQueryKey(query?.queryKey));
+      const found = new Set([
+        ...cache.findAll({ queryKey: ["rate-limit-status"] }),
+        ...cache.findAll({ queryKey: ["rate-limit-status-pending"] }),
+      ]);
+      return [...found].filter((query) => isMainRateLimitQueryKey(query?.queryKey));
     }
     if (typeof client.getQueriesData === "function") {
-      return client.getQueriesData({ queryKey: ["rate-limit-status"] })
+      return [
+        ...client.getQueriesData({ queryKey: ["rate-limit-status"] }),
+        ...client.getQueriesData({ queryKey: ["rate-limit-status-pending"] }),
+      ]
         .filter(([queryKey]) => isMainRateLimitQueryKey(queryKey))
         .map(([queryKey, data]) => ({ queryKey, state: { data } }));
     }

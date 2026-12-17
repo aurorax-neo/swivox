@@ -2472,6 +2472,10 @@ impl AppStore {
             official_account_id: official_account_id.filter(|s| !s.trim().is_empty()),
         });
         self.official_snapshot = Some(res.payload);
+        let files_res = commands::read_relay_files();
+        if files_res.status == "ok" {
+            self.relay_files = Some(files_res.payload);
+        }
         self.set_notice(t("绑定官方账号"), res.message, &res.status, cx);
     }
 

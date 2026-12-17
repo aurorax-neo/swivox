@@ -784,15 +784,55 @@ fn sanitize_bridge_settings_patch(payload: &Value) -> (Value, Vec<String>) {
     (Value::Object(accepted), rejected)
 }
 
+fn active_relay_has_external_api(settings: &BackendSettings) -> bool {
+    if !settings.relay_profiles_enabled || settings.active_relay_id.trim() == "__official__" {
+        return false;
+    }
+    let active = settings.active_relay_profile();
+    match active.relay_mode {
+        crate::settings::RelayMode::Official => active.official_mix_api_key,
+        crate::settings::RelayMode::PureApi | crate::settings::RelayMode::MixedApi => {
+            !crate::relay_config::relay_profile_base_url(&active)
+                .trim()
+                .is_empty()
+                || !crate::relay_config::relay_profile_api_key(&active)
+                    .trim()
+                    .is_empty()
+                || active.uses_no_auth()
+                || active.has_model_routes()
+                || active.protocol == crate::settings::RelayProtocol::ChatCompletions
+        }
+        crate::settings::RelayMode::Aggregate => settings
+            .active_aggregate_relay_profile()
+            .is_some_and(|agg| {
+                agg.members.iter().any(|member| {
+                    settings
+                        .relay_profiles
+                        .iter()
+                        .find(|p| p.id == member.relay_id)
+                        .is_some_and(|p| {
+                            p.relay_mode != crate::settings::RelayMode::Official
+                                || p.official_mix_api_key
+                        })
+                })
+            }),
+    }
+}
+
 fn settings_payload_value(
     mut settings: BackendSettings,
     codex_app_version: String,
 ) -> anyhow::Result<Value> {
     let active_relay_session_provider = settings.active_relay_session_provider();
+    let active_profile = settings.active_relay_profile();
     let active_relay_codex_provider = crate::model_catalog::codex_model_provider_for_relay_profile(
         &crate::relay_config::default_codex_home_dir(),
-        &settings.active_relay_profile(),
+        &active_profile,
     );
+    let active_relay_bound_official_account = settings.relay_profiles_enabled
+        && settings.active_relay_id.trim() != "__official__"
+        && crate::official_accounts::has_bound_official_account_for_relay(&active_profile.id);
+    let active_relay_has_external_api = active_relay_has_external_api(&settings);
     settings.dictation = crate::dictation::effective_settings(&settings);
     let mut value = serde_json::to_value(settings)?;
     if let Some(object) = value.as_object_mut() {
@@ -822,6 +862,14 @@ fn settings_payload_value(
         object.insert(
             "activeRelayCodexProvider".to_string(),
             Value::String(active_relay_codex_provider),
+        );
+        object.insert(
+            "activeRelayBoundOfficialAccount".to_string(),
+            Value::Bool(active_relay_bound_official_account),
+        );
+        object.insert(
+            "activeRelayHasExternalApi".to_string(),
+            Value::Bool(active_relay_has_external_api),
         );
         object.insert(
             "codexAppVersion".to_string(),
@@ -919,6 +967,36 @@ mod dictation_privacy_tests {
         assert_eq!(result["dictation"]["apiKeyConfigured"], true);
         assert!(settings.dictation.enabled);
         assert_eq!(settings.dictation.api_key, "fake-asr-private-key");
+    }
+
+    #[test]
+    fn settings_bridge_marks_pure_api_with_upstream_url_and_empty_api_key_as_external_api() {
+        let mut settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: "xtj-st".to_string(),
+            relay_profiles: vec![crate::settings::RelayProfile {
+                id: "xtj-st".to_string(),
+                name: "xtj-st".to_string(),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                protocol: crate::settings::RelayProtocol::ChatCompletions,
+                api_key: String::new(),
+                base_url: String::new(),
+                upstream_base_url: "http://36.137.90.82:8904/v1".to_string(),
+                config_contents: "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nbase_url = \"http://127.0.0.1:58321/v1\"\nexperimental_bearer_token = \"sk-xtj-secret\"\n".to_string(),
+                auth_contents: r#"{"OPENAI_API_KEY":"sk-xtj-secret"}"#.to_string(),
+                ..crate::settings::RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        let result = settings_payload_value(settings.clone(), String::new()).unwrap();
+        assert_eq!(result["activeRelayHasExternalApi"], true);
+        assert!(!result.to_string().contains("sk-xtj-secret"));
+
+        // 切回纯官方模式时必须关闭外部 API 标记，不能放开官方纯账号额度锁
+        settings.active_relay_id = "__official__".to_string();
+        let official = settings_payload_value(settings, String::new()).unwrap();
+        assert_eq!(official["activeRelayHasExternalApi"], false);
+        assert_eq!(official["activeRelayBoundOfficialAccount"], false);
     }
 }
 

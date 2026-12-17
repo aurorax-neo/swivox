@@ -106,7 +106,7 @@
 
   function isMainRateLimitQueryKey(queryKey) {
     return Array.isArray(queryKey)
-      && queryKey[0] === "rate-limit-status"
+      && (queryKey[0] === "rate-limit-status" || queryKey[0] === "rate-limit-status-pending")
       && queryKey[1] !== "image-generation";
   }
 
@@ -147,6 +147,10 @@
     const additionalRateLimits = unlockAdditionalRateLimits(value.additional_rate_limits);
     if (additionalRateLimits) {
       next.additional_rate_limits = additionalRateLimits;
+      changed = true;
+    }
+    if (value.premium_exhausted_at != null) {
+      next.premium_exhausted_at = null;
       changed = true;
     }
     return changed ? next : null;
@@ -228,10 +232,17 @@
   function mainRateLimitQueries(client) {
     const cache = client.getQueryCache?.();
     if (cache && typeof cache.findAll === "function") {
-      return cache.findAll({ queryKey: ["rate-limit-status"] }).filter((query) => isMainRateLimitQueryKey(query?.queryKey));
+      const found = new Set([
+        ...cache.findAll({ queryKey: ["rate-limit-status"] }),
+        ...cache.findAll({ queryKey: ["rate-limit-status-pending"] }),
+      ]);
+      return [...found].filter((query) => isMainRateLimitQueryKey(query?.queryKey));
     }
     if (typeof client.getQueriesData === "function") {
-      return client.getQueriesData({ queryKey: ["rate-limit-status"] })
+      return [
+        ...client.getQueriesData({ queryKey: ["rate-limit-status"] }),
+        ...client.getQueriesData({ queryKey: ["rate-limit-status-pending"] }),
+      ]
         .filter(([queryKey]) => isMainRateLimitQueryKey(queryKey))
         .map(([queryKey, data]) => ({ queryKey, state: { data } }));
     }

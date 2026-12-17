@@ -133,3 +133,60 @@ test("reinjecting before DOM readiness leaves only the newest observer",()=>{
   for(const callback of [...f.domReady])callback();
   assert.equal(f.observers.filter(o=>o.active).length,1);
 });
+test("bound official account on pureApi provider with empty apiKey/baseUrl unlocks zero quota and 26.1212 exhaustion fields",()=>{
+  const f=fixture();
+  const exhausted={
+    ...usage(false),
+    premium_exhausted_at:"2026-12-17T06:00:00Z",
+    spend_control:{reached:true,individual_limit:{limit:0}},
+    credits:{has_credits:false,unlimited:false,overage_limit_reached:true,balance:null},
+    rate_limit_reached_type:{type:"primary"},
+    rate_limit_upsell:{banner_type:"codex_usage_limit_reached"},
+  };
+  f.main.setData(exhausted);
+  const api=f.load();
+  // 模拟真实 xtj-st + 绑定官方账号：relayMode=pureApi、apiKey=""、无 baseUrl，仅 upstreamBaseUrl 与后端下发标志非空
+  api.setBackendSettings({
+    relayProfilesEnabled:true,
+    activeRelayId:"xtj-st",
+    activeRelayBoundOfficialAccount:true,
+    activeRelayHasExternalApi:true,
+    relayProfiles:[{
+      id:"xtj-st",
+      relayMode:"pureApi",
+      officialMixApiKey:false,
+      apiKey:"",
+      upstreamBaseUrl:"http://36.137.90.82:8904/v1",
+    }],
+  });
+  api.install();
+  assert.equal(api.policyKey(),"official-hide");
+  assert.equal(f.main.state.data.rate_limit.allowed,true);
+  assert.equal(f.main.state.data.rate_limit.limit_reached,false);
+  assert.equal(f.main.state.data.premium_exhausted_at,null);
+  assert.equal(f.main.state.data.spend_control.reached,true);
+  assert.equal(f.main.state.data.credits.overage_limit_reached,true);
+  assert.equal(f.main.state.data.rate_limit_reached_type,null);
+  assert.equal(f.main.state.data.rate_limit_upsell,null);
+  assert.equal(api.isRateLimitQueryKey(["rate-limit-status-pending","user","account"]),true);
+  assert.equal(api.isRateLimitQueryKey(["rate-limit-status-pending","image-generation"]),false);
+
+  // 切回纯官方（__official__）后必须完整还原真实官方零额度状态
+  api.setBackendSettings({
+    relayProfilesEnabled:true,
+    activeRelayId:"__official__",
+    activeRelayBoundOfficialAccount:false,
+    activeRelayHasExternalApi:false,
+    relayProfiles:[{
+      id:"xtj-st",
+      relayMode:"pureApi",
+      officialMixApiKey:false,
+      apiKey:"",
+      upstreamBaseUrl:"http://36.137.90.82:8904/v1",
+    }],
+  });
+  api.install();
+  assert.equal(api.policyKey(),"off");
+  assert.equal(f.main.state.data.rate_limit.allowed,false);
+  assert.equal(f.main.state.data.premium_exhausted_at,"2026-12-17T06:00:00Z");
+});

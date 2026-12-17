@@ -423,7 +423,7 @@ fn read_codex_keychain_raw_json(_codex_home: &Path) -> Option<String> {
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn ensure_codex_file_credentials_store(codex_home: &Path) {
+pub fn ensure_codex_file_credentials_store(codex_home: &Path) {
     let config_path = codex_home.join("config.toml");
     let Ok(existing) = std::fs::read_to_string(&config_path) else {
         return;
@@ -440,6 +440,9 @@ fn ensure_codex_file_credentials_store(codex_home: &Path) {
         let _ = crate::settings::atomic_write(&config_path, doc.to_string().as_bytes());
     }
 }
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+pub fn ensure_codex_file_credentials_store(_codex_home: &Path) {}
 
 /// 官方 `Codex.app` / `codex` CLI 绑定 `teamid:2DC432GLL2` 钥匙串分区，任何外部管理器写入的 `"Codex Auth"`
 /// 都会在 Codex 启动时触发系统钥匙串跨分区密码弹窗。统一以 `0600` 的 `auth.json`（`file` 模式）为准，
@@ -503,8 +506,13 @@ pub fn write_auth_json_and_sync_store(codex_home: &Path, auth_json: &str) -> any
     Ok(())
 }
 
-/// 绑定官方账号的第三方供应商必须让 Codex 读取 auth.json/Keychain。
-fn ensure_live_provider_requires_openai_auth(codex_home: &Path) -> anyhow::Result<()> {
+/// 设置当前 live `config.toml` 中生效 provider 的 `requires_openai_auth` 标志。
+/// - 绑定官方账号时必须为 `true`，否则 Codex 会跳过读取 auth.json 中的官方 OAuth tokens；
+/// - 切换到独立纯 API 供应商时必须为 `false`，否则 Codex 会把第三方 provider 当成官方登录态并触发官方账号登录。
+pub fn set_live_provider_requires_openai_auth(
+    codex_home: &Path,
+    required: bool,
+) -> anyhow::Result<()> {
     let config_path = codex_home.join("config.toml");
     let Ok(existing) = std::fs::read_to_string(&config_path) else {
         return Ok(());
@@ -518,6 +526,10 @@ fn ensure_live_provider_requires_openai_auth(codex_home: &Path) -> anyhow::Resul
         .map(str::trim)
         .unwrap_or("custom")
         .to_string();
+    // 显式使用 OpenAI 会话身份（Remote Control）时不在纯 API 清理路径中改写其登录要求。
+    if !required && provider_key == "openai" {
+        return Ok(());
+    }
     let Some(providers) = doc
         .get_mut("model_providers")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -533,13 +545,36 @@ fn ensure_live_provider_requires_openai_auth(codex_home: &Path) -> anyhow::Resul
     if provider
         .get("requires_openai_auth")
         .and_then(toml_edit::Item::as_bool)
-        == Some(true)
+        == Some(required)
     {
         return Ok(());
     }
-    provider.insert("requires_openai_auth", toml_edit::value(true));
+    provider.insert("requires_openai_auth", toml_edit::value(required));
     crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
     Ok(())
+}
+
+/// 绑定官方账号的第三方供应商必须让 Codex 读取 auth.json/Keychain。
+fn ensure_live_provider_requires_openai_auth(codex_home: &Path) -> anyhow::Result<()> {
+    set_live_provider_requires_openai_auth(codex_home, true)
+}
+
+/// 判断指定供应商 ID 当前是否绑定了某个官方账号（同时检查双向索引）。
+pub fn has_bound_official_account_for_relay(relay_profile_id: &str) -> bool {
+    let relay_id = relay_profile_id.trim();
+    if relay_id.is_empty() {
+        return false;
+    }
+    let state = load_official_accounts_state();
+    if let Some(acct_id) = state.relay_profile_bound_accounts.get(relay_id)
+        && state.accounts.iter().any(|a| a.id == *acct_id)
+    {
+        return true;
+    }
+    state
+        .accounts
+        .iter()
+        .any(|a| a.bound_relay_profile_id.as_deref() == Some(relay_id))
 }
 
 fn state_lock() -> &'static Mutex<()> {
@@ -1368,9 +1403,10 @@ pub fn update_official_account_meta(
         let trimmed = lbl.trim().to_string();
         account.label = (!trimmed.is_empty()).then_some(trimmed);
     }
-    account.bound_relay_profile_id = bound_relay_profile_id
+    let new_bound_relay = bound_relay_profile_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    account.bound_relay_profile_id = new_bound_relay.clone();
 
     if let Some(mode) = proxy_mode {
         account.proxy_mode = normalize_proxy_mode(&mode);
@@ -1385,11 +1421,20 @@ pub fn update_official_account_meta(
     }
 
     let updated = account.clone();
+    // 双向同步 relay_profile_bound_accounts，防止官方账号页与供应商页的绑定状态分裂
+    state
+        .relay_profile_bound_accounts
+        .retain(|_, bound_acct_id| bound_acct_id != account_id);
+    if let Some(rid) = new_bound_relay {
+        state
+            .relay_profile_bound_accounts
+            .insert(rid, account_id.to_string());
+    }
     save_state_unlocked(&state)?;
     Ok(updated)
 }
 
-/// 设置第三方 API 供应商与官方账号的绑定关系（双向可查）。
+/// 设置第三方 API 供应商与官方账号的绑定关系（双向同步 `relay_profile_bound_accounts` 与 `account.bound_relay_profile_id`）。
 pub fn bind_relay_profile_official_account(
     relay_profile_id: &str,
     official_account_id: Option<&str>,
@@ -1405,11 +1450,26 @@ pub fn bind_relay_profile_official_account(
             if !state.accounts.iter().any(|a| a.id == acct_id) {
                 anyhow::bail!("未找到要绑定的官方账号：{acct_id}");
             }
+            for account in &mut state.accounts {
+                if account.id == acct_id {
+                    account.bound_relay_profile_id = Some(relay_id.to_string());
+                } else if account.bound_relay_profile_id.as_deref() == Some(relay_id) {
+                    account.bound_relay_profile_id = None;
+                }
+            }
+            state
+                .relay_profile_bound_accounts
+                .retain(|_, bound_acct_id| bound_acct_id != acct_id);
             state
                 .relay_profile_bound_accounts
                 .insert(relay_id.to_string(), acct_id.to_string());
         }
         None => {
+            for account in &mut state.accounts {
+                if account.bound_relay_profile_id.as_deref() == Some(relay_id) {
+                    account.bound_relay_profile_id = None;
+                }
+            }
             state.relay_profile_bound_accounts.remove(relay_id);
         }
     }
@@ -1578,16 +1638,19 @@ pub fn switch_official_account(
             } else {
                 existing_live_auth.clone()
             };
-            let bound_api_key = settings.relay_profiles[relay_idx].api_key.trim().to_string();
+            let bound_api_key =
+                crate::relay_config::relay_profile_api_key(&settings.relay_profiles[relay_idx]);
             let auth_json = build_auth_json_for_account_with_fallback_key(
                 &account,
                 base_auth.as_deref(),
                 preserve_api_key,
                 (!bound_api_key.is_empty()).then_some(&bound_api_key),
             )?;
-            settings.relay_profiles[relay_idx].auth_contents = auth_json;
-
-            let profile_clone = settings.relay_profiles[relay_idx].clone();
+            // 仅在本次应用到 live CODEX_HOME 的临时副本中注入官方 OAuth tokens，
+            // 绝不把官方 tokens 写脏并持久化到 settings.json 的纯 API 供应商快照中，
+            // 否则后续解绑或切换为纯 API 时会把旧官方账号重新写回 ~/.codex/auth.json。
+            let mut profile_clone = settings.relay_profiles[relay_idx].clone();
+            profile_clone.auth_contents = auth_json;
             let common = settings.relay_common_config_contents.clone();
             crate::relay_config::apply_relay_profile_to_home_with_switch_rules(
                 codex_home,
@@ -1748,13 +1811,16 @@ pub fn deactivate_official_account_for_pure_api(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600));
         }
+        ensure_codex_file_credentials_store(codex_home);
         delete_codex_keychain_if_present(codex_home);
     } else {
         let auth_path = codex_home.join("auth.json");
         backup_unmanaged_live_auth(codex_home);
         let _ = std::fs::remove_file(&auth_path);
+        ensure_codex_file_credentials_store(codex_home);
         delete_codex_keychain_if_present(codex_home);
     }
+    let _ = set_live_provider_requires_openai_auth(codex_home, false);
     let _ = align_forced_login_method_in_config(codex_home, "api");
     Ok(())
 }
@@ -3182,6 +3248,149 @@ mod tests {
         assert_eq!(auth_val["auth_mode"], "apikey");
         assert_eq!(auth_val["OPENAI_API_KEY"], "sk-test-pure-key");
         assert!(config_text.contains("forced_login_method = \"api\""));
+    }
+
+    #[test]
+    fn deactivate_official_account_for_pure_api_clears_requires_openai_auth_and_chatgpt_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let _accounts_scope = ScopedTestAccountsFile::new(temp.path().join("official-accounts.json"));
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nbase_url = \"https://relay.test/v1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-old","tokens":{"access_token":"tok","refresh_token":"rt"}}"#,
+        )
+        .unwrap();
+
+        deactivate_official_account_for_pure_api(&codex_home, "sk-pure-key").unwrap();
+
+        let auth_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_home.join("auth.json")).unwrap())
+                .unwrap();
+        let config_text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+        assert_eq!(auth_val["auth_mode"], "apikey");
+        assert_eq!(auth_val["OPENAI_API_KEY"], "sk-pure-key");
+        assert!(auth_val.get("tokens").is_none());
+        assert!(
+            config_text.contains("requires_openai_auth = false"),
+            "config.toml must clear requires_openai_auth: {config_text}"
+        );
+    }
+
+    #[test]
+    fn switch_official_account_does_not_pollute_saved_pure_api_profile_with_chatgpt_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let _accounts_scope = ScopedTestAccountsFile::new(temp.path().join("official-accounts.json"));
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let settings = BackendSettings {
+            active_relay_id: "third-party-clean".to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: "third-party-clean".to_string(),
+                name: "Clean Pure API".to_string(),
+                relay_mode: RelayMode::PureApi,
+                config_contents: "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nbase_url = \"https://api.clean.test/v1\"\nexperimental_bearer_token = \"sk-clean-provider\"\n"
+                    .to_string(),
+                auth_contents: r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-clean-provider"}"#
+                    .to_string(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        store.save(&settings).unwrap();
+
+        let jwt = make_fake_jwt(json!({
+            "email": "clean@openai.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct_clean_1",
+                "chatgpt_plan_type": "free"
+            }
+        }));
+        let mut account = build_account_from_tokens(
+            OfficialTokens {
+                id_token: jwt.clone(),
+                access_token: jwt,
+                refresh_token: Some("rt_clean_1".to_string()),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        account.bound_relay_profile_id = Some("third-party-clean".to_string());
+        let saved_acc = upsert_official_account(account, false).unwrap();
+
+        let updated = switch_official_account(&saved_acc.id, &codex_home, &store).unwrap();
+        let persisted_prof = updated
+            .relay_profiles
+            .iter()
+            .find(|p| p.id == "third-party-clean")
+            .unwrap();
+        assert!(
+            !persisted_prof.auth_contents.contains("rt_clean_1"),
+            "saved PureApi profile must not be polluted with official tokens: {}",
+            persisted_prof.auth_contents
+        );
+        let live_auth = std::fs::read_to_string(codex_home.join("auth.json")).unwrap();
+        assert!(live_auth.contains("rt_clean_1"));
+        assert!(live_auth.contains("sk-clean-provider"));
+    }
+
+    #[test]
+    fn bind_and_unbind_relay_official_account_syncs_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let _accounts_scope = ScopedTestAccountsFile::new(temp.path().join("official-accounts.json"));
+        let jwt = make_fake_jwt(json!({
+            "email": "sync@openai.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct_sync_bind",
+                "chatgpt_plan_type": "free"
+            }
+        }));
+        let mut account = build_account_from_tokens(
+            OfficialTokens {
+                id_token: jwt.clone(),
+                access_token: jwt,
+                refresh_token: Some("rt_sync_bind".to_string()),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        account.bound_relay_profile_id = Some("relay-1".to_string());
+        let saved = upsert_official_account(account, false).unwrap();
+        assert!(has_bound_official_account_for_relay("relay-1"));
+
+        // 从供应商侧解除绑定必须同时清掉 account.bound_relay_profile_id 与 relay_profile_bound_accounts
+        bind_relay_profile_official_account("relay-1", None).unwrap();
+        assert!(!has_bound_official_account_for_relay("relay-1"));
+        let state = load_official_accounts_state();
+        assert_eq!(state.accounts[0].bound_relay_profile_id, None);
+        assert!(state.relay_profile_bound_accounts.is_empty());
+
+        // 从供应商侧重新绑定必须同步写入 account.bound_relay_profile_id
+        bind_relay_profile_official_account("relay-2", Some(&saved.id)).unwrap();
+        assert!(has_bound_official_account_for_relay("relay-2"));
+        let state = load_official_accounts_state();
+        assert_eq!(
+            state.accounts[0].bound_relay_profile_id.as_deref(),
+            Some("relay-2")
+        );
+        assert_eq!(
+            state.relay_profile_bound_accounts.get("relay-2").map(String::as_str),
+            Some(saved.id.as_str())
+        );
+
+        // 从官方账号侧解绑同样要清掉 relay_profile_bound_accounts
+        update_official_account_meta(&saved.id, None, None, None, None).unwrap();
+        assert!(!has_bound_official_account_for_relay("relay-2"));
+        let state = load_official_accounts_state();
+        assert!(state.relay_profile_bound_accounts.is_empty());
     }
 
     #[test]

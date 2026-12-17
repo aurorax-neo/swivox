@@ -94,6 +94,17 @@ function runNativeQuotaTests(createGate) {
   runtime.update(legacy);
   main.setData(updated);
   equal(main.state.data.rate_limit.allowed, false, "missing standalone switch must stay off");
+
+  runtime.update(mixed);
+  const exhausted2612 = {
+    ...raw,
+    premium_exhausted_at: "2026-12-17T06:00:00Z",
+  };
+  main.setData(exhausted2612);
+  equal(main.state.data.rate_limit.allowed, true, "26.1212 exhausted payload must unlock");
+  equal(main.state.data.premium_exhausted_at, null, "premium_exhausted_at must clear");
+  runtime.update(official);
+  equal(main.state.data.premium_exhausted_at, "2026-12-17T06:00:00Z", "restoring official lock restores premium_exhausted_at");
   return "Native quota policy, existing cache, publication, restoration, structural sharing and reinjection passed";
 }
 module.exports = runNativeQuotaTests;

@@ -6129,7 +6129,10 @@ pub fn pure_api_profile_for_isolated_instance(profile: &RelayProfile) -> anyhow:
     sanitized.auth_contents = if trimmed_key.is_empty() {
         "{}\n".to_string()
     } else {
-        serde_json::to_string_pretty(&json!({ "OPENAI_API_KEY": trimmed_key }))? + "\n"
+        serde_json::to_string_pretty(&json!({
+            "auth_mode": "apikey",
+            "OPENAI_API_KEY": trimmed_key
+        }))? + "\n"
     };
     if !sanitized.config_contents.trim().is_empty()
         && let Ok(mut doc) = parse_toml_document(&sanitized.config_contents)

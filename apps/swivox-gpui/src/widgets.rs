@@ -465,6 +465,7 @@ impl AppSelectTrigger {
         }
     }
 
+    #[allow(dead_code)]
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self

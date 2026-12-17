@@ -2432,8 +2432,7 @@ fn sync_active_bound_official_account(
     if relay.relay_mode == swivox_core::settings::RelayMode::Aggregate {
         return None;
     }
-    match swivox_core::official_accounts::sync_bound_official_account_on_relay_apply(home, &relay)
-    {
+    match swivox_core::official_accounts::sync_active_official_account_for_relay(home, &relay) {
         Ok(email) => email,
         Err(error) => {
             log_manager_event(
@@ -4527,7 +4526,21 @@ pub fn switch_relay_profile(
     };
     let home = swivox_core::relay_config::default_codex_home_dir();
     let store = SettingsStore::default();
-    let settings = normalize_settings_before_save(request.settings);
+    let mut settings = normalize_settings_before_save(request.settings);
+    let target_id = settings.active_relay_id.clone();
+    if let Some(target_prof) = settings
+        .relay_profiles
+        .iter_mut()
+        .find(|p| p.id == target_id)
+        && target_prof.relay_mode == swivox_core::settings::RelayMode::PureApi
+        && swivox_core::relay_config::relay_session_provider_from_config(
+            &target_prof.config_contents,
+        ) != swivox_core::settings::RelaySessionProvider::Openai
+        && let Ok(clean) =
+            swivox_core::relay_config::pure_api_profile_for_isolated_instance(target_prof)
+    {
+        *target_prof = clean;
+    }
     let previous_active_relay_id = if settings
         .relay_profiles
         .iter()
@@ -4552,8 +4565,20 @@ pub fn switch_relay_profile(
         &previous_active_relay_id,
     ) {
         Ok(result) => {
-            let bound_official_email =
-                reconcile_official_account_for_active_relay(&result.settings, &home);
+            // 「供应商配置」页切换/重新应用始终以纯 API 供应商身份生效：
+            // 即使某个官方账号在「官方账号」页绑定了该供应商，从供应商视图切换/启动也绝不登录官方账号。
+            // 官方账号 + 第三方供应商模式仅由「官方账号」页发起切换。
+            let active_prof = result.settings.active_relay_profile();
+            if active_prof.relay_mode == swivox_core::settings::RelayMode::PureApi
+                && swivox_core::relay_config::relay_session_provider_from_config(
+                    &active_prof.config_contents,
+                ) != swivox_core::settings::RelaySessionProvider::Openai
+            {
+                let api_key = swivox_core::relay_config::relay_profile_api_key(&active_prof);
+                let _ = swivox_core::official_accounts::deactivate_official_account_for_pure_api(
+                    &home, &api_key,
+                );
+            }
             let status = swivox_core::relay_config::relay_status_from_home(&home);
             log_manager_event(
                 "manager.switch_relay_profile.ok",
@@ -4564,10 +4589,10 @@ pub fn switch_relay_profile(
                 }),
             );
             ok(
-                if bound_official_email.is_some() {
-                    "供应商已切换（官方账号 + API 模式）。"
-                } else {
+                if active_prof.relay_mode == swivox_core::settings::RelayMode::PureApi {
                     "供应商已切换（纯 API 模式）。"
+                } else {
+                    "供应商配置已切换。"
                 },
                 relay_switch_payload(result.settings, status, result.backup_path),
             )
@@ -7536,6 +7561,91 @@ base_url = "https://example.invalid/v1"
             config_text.contains("requires_openai_auth = false"),
             "requires_openai_auth must be false for unbound PureApi: {config_text}"
         );
+    }
+
+    #[test]
+    fn relay_view_switch_and_restart_stays_pure_api_even_when_official_account_binds_same_provider()
+    {
+        let _lock = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let prev = swivox_core::paths::set_settings_path_for_tests(Some(settings_path));
+
+        // 写入一个已激活且绑定到 xtj-st 的官方账号
+        let accounts_path = temp.path().join("official-accounts.json");
+        std::fs::write(
+            &accounts_path,
+            serde_json::to_vec_pretty(&json!({
+                "accounts": [{
+                    "id": "codex_acct_test",
+                    "email": "bound@example.com",
+                    "tokens": {
+                        "idToken": "id.tok.sig",
+                        "accessToken": "acc.tok.sig",
+                        "refreshToken": "rt_bound_should_not_leak"
+                    },
+                    "boundRelayProfileId": "xtj-st",
+                    "createdAt": 1,
+                    "lastUsed": 1
+                }],
+                "activeAccountId": "codex_acct_test",
+                "relayProfileBoundAccounts": { "xtj-st": "codex_acct_test" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: "xtj-st".to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: "xtj-st".to_string(),
+                name: "xtj-st".to_string(),
+                relay_mode: swivox_core::settings::RelayMode::PureApi,
+                protocol: swivox_core::settings::RelayProtocol::ChatCompletions,
+                api_key: String::new(),
+                upstream_base_url: "http://36.137.90.82:8904/v1".to_string(),
+                config_contents: "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nbase_url = \"http://127.0.0.1:58321/v1\"\nexperimental_bearer_token = \"sk-xtj-pure\"\n"
+                    .to_string(),
+                auth_contents: r#"{"OPENAI_API_KEY":"sk-xtj-pure","auth_mode":"chatgpt","tokens":{"access_token":"stale-oauth","refresh_token":"stale-rt"}}"#
+                    .to_string(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+
+        // 模拟「供应商配置」页点击重新应用/切换：强制停用官方账号，切入纯 API
+        let api_key = swivox_core::relay_config::relay_profile_api_key(&settings.relay_profiles[0]);
+        swivox_core::official_accounts::deactivate_official_account_for_pure_api(
+            &codex_home,
+            &api_key,
+        )
+        .unwrap();
+
+        // 紧接着执行「切换并重启 Codex」的 restart_swivox_after_stop：
+        // 即使官方账号库里 bound@example.com 仍绑定着 xtj-st，也绝不能把它重新激活或写回 auth.json！
+        let request = launch_request(true);
+        let res = restart_swivox_after_stop(&request, &codex_home, Some(&settings), |_| Ok(()));
+        let final_state = swivox_core::official_accounts::load_official_accounts_state();
+        swivox_core::paths::set_settings_path_for_tests(prev);
+        res.unwrap();
+
+        assert_eq!(final_state.active_account_id, None);
+        assert_eq!(
+            final_state.accounts[0].bound_relay_profile_id.as_deref(),
+            Some("xtj-st"),
+            "official account binding metadata should be preserved for official-accounts view"
+        );
+        let auth_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_home.join("auth.json")).unwrap())
+                .unwrap();
+        let config_text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+        assert_eq!(auth_val["auth_mode"], "apikey");
+        assert_eq!(auth_val["OPENAI_API_KEY"], "sk-xtj-pure");
+        assert!(auth_val.get("tokens").is_none());
+        assert!(config_text.contains("requires_openai_auth = false"));
     }
 
     #[test]

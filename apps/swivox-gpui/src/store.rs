@@ -16,7 +16,7 @@ use swivox_plugin_api::{
     StandardSkillsSnapshot,
 };
 use swivox_backend::commands::{
-    self, BindRelayOfficialAccountRequest, CcsProvidersPayload, CodexMultiInstance,
+    self, CcsProvidersPayload, CodexMultiInstance,
     CodexMultiInstanceRequest, CodexMultiLaunchRequest, CompleteOfficialOAuthRequest,
     ContextDeleteRequest, ContextEntryRequest, ContextSettingsRequest, DeleteLocalSessionRequest,
     ImportOfficialAccountsRequest, LaunchRequest, ListLocalSessionsRequest, LocalSessionsPayload,
@@ -2371,8 +2371,13 @@ impl AppStore {
         self.settings = saved.payload.settings;
         self.tool_entries = commands::list_tools().payload.tools;
 
+        let official_account_active = self
+            .official_snapshot
+            .as_ref()
+            .is_some_and(|s| s.accounts.iter().any(|a| a.is_active));
         let should_apply_live = switch_after_save
             || (!is_new
+                && !official_account_active
                 && self.settings.active_relay_id == target_id
                 && self.settings.relay_profiles_enabled);
 
@@ -2459,24 +2464,6 @@ impl AppStore {
                 store.set_notice(t("获取上游模型"), res.message, &res.status, cx);
             },
         );
-    }
-
-    pub fn bind_official_to_relay(
-        &mut self,
-        relay_profile_id: String,
-        official_account_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let res = commands::bind_relay_official_account(BindRelayOfficialAccountRequest {
-            relay_profile_id,
-            official_account_id: official_account_id.filter(|s| !s.trim().is_empty()),
-        });
-        self.official_snapshot = Some(res.payload);
-        let files_res = commands::read_relay_files();
-        if files_res.status == "ok" {
-            self.relay_files = Some(files_res.payload);
-        }
-        self.set_notice(t("绑定官方账号"), res.message, &res.status, cx);
     }
 
     pub fn save_live_config_file(&mut self, contents: String, cx: &mut Context<Self>) {

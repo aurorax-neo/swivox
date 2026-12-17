@@ -35,7 +35,6 @@ use crate::widgets::{AppBadge, AppButton, AppSelectOption, AppSelectTrigger};
 enum EditorOpenDropdown {
     Mode,
     Protocol,
-    OfficialBind,
     Strategy,
 }
 
@@ -243,7 +242,6 @@ impl RelayView {
             self.open_dropdown = match target_dd {
                 "mode" => Some(EditorOpenDropdown::Mode),
                 "proto" => Some(EditorOpenDropdown::Protocol),
-                "bind" => Some(EditorOpenDropdown::OfficialBind),
                 "strategy" => Some(EditorOpenDropdown::Strategy),
                 _ => None,
             };
@@ -717,18 +715,12 @@ impl RelayView {
             .map(|a| (a.id.clone(), a.clone()))
             .collect();
 
-        // 判断当前是否是纯官方账号生效（未绑定任何第三方供应商）
-        let pure_official_active = data
+        // 只要当前有激活的官方账号（无论纯官登还是官登绑定第三方），当前处于「官方账号」模式，
+        // 供应商配置页不标记「当前生效」，让用户可以直接点击「切换使用」切入纯 API 模式。
+        let official_account_active = data
             .official_snapshot
             .as_ref()
-            .and_then(|s| s.accounts.iter().find(|a| a.is_active))
-            .is_some_and(|a| {
-                a.bound_relay_profile_id
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-            });
+            .is_some_and(|s| s.accounts.iter().any(|a| a.is_active));
 
         // 统计 4 个分区各自数量
         let mut count_direct = 0usize;
@@ -856,20 +848,6 @@ impl RelayView {
             })
             .collect();
 
-        // 绑定账号映射表：relay_id -> email
-        let mut bound_emails: HashMap<String, String> = HashMap::new();
-        if let Some(snap) = &data.official_snapshot {
-            for acc in &snap.accounts {
-                if let Some(rid) = acc.bound_relay_profile_id.as_deref()
-                    && !rid.trim().is_empty()
-                {
-                    bound_emails
-                        .entry(rid.to_string())
-                        .or_insert_with(|| acc.email.clone());
-                }
-            }
-        }
-
         let visible_len = visible_profiles.len();
         let list_body: AnyElement = if visible_profiles.is_empty() {
             let (empty_title, empty_desc, is_agg, is_model_agg) = match current_tab {
@@ -959,7 +937,7 @@ impl RelayView {
                 .iter()
                 .enumerate()
                 .map(|(idx, p)| {
-                    let is_active = !pure_official_active && p.id == active_relay_id;
+                    let is_active = !official_account_active && p.id == active_relay_id;
                     let agg = agg_map.get(&p.id);
                     let is_agg = p.relay_mode == RelayMode::Aggregate;
                     let can_multi = multi_launch_supported(p);
@@ -967,7 +945,6 @@ impl RelayView {
                         data.multi_launch_pending.as_deref() == Some(p.id.as_str());
                     let test_busy =
                         data.testing_profile_id.as_deref() == Some(p.id.as_str());
-                    let bound_email = bound_emails.get(&p.id).cloned();
 
                     let title_text = if p.name.trim().is_empty() {
                         t("未命名供应商")
@@ -1046,12 +1023,6 @@ impl RelayView {
                                                 )
                                                 .when(is_active, |d| {
                                                     d.child(AppBadge::good(t("当前生效")))
-                                                })
-                                                .when_some(bound_email, |d, em| {
-                                                    d.child(AppBadge::info(format!(
-                                                        "{}: {em}",
-                                                        t("绑定")
-                                                    )))
                                                 }),
                                         )
                                         .child(
@@ -2270,21 +2241,13 @@ impl RelayView {
     fn render_standard_editor_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let data = self.store.read(cx);
         let fetching_models = data.fetching_models;
-        let is_active =
-            !self.draft_is_new && self.draft_profile.id == data.settings.active_relay_id;
-
-        // 当前绑定的官方账号
-        let official_accounts = data
+        let official_account_active = data
             .official_snapshot
             .as_ref()
-            .map(|s| s.accounts.clone())
-            .unwrap_or_default();
-        let current_bound_acc = official_accounts.iter().find(|a| {
-            a.bound_relay_profile_id.as_deref() == Some(self.draft_profile.id.as_str())
-        });
-        let bound_label = current_bound_acc
-            .map(|a| a.email.clone())
-            .unwrap_or_else(|| t("不绑定（独立使用）"));
+            .is_some_and(|s| s.accounts.iter().any(|a| a.is_active));
+        let is_active = !self.draft_is_new
+            && !official_account_active
+            && self.draft_profile.id == data.settings.active_relay_id;
 
         // 供应商配置页只保留「纯 API Key」模式；官方登录与官方绑定第三方 API 已由「官方账号」模块统一管理。
         let mode_label = t("纯 API Key");
@@ -2293,14 +2256,11 @@ impl RelayView {
 
         let mode_open = self.open_dropdown == Some(EditorOpenDropdown::Mode);
         let proto_open = self.open_dropdown == Some(EditorOpenDropdown::Protocol);
-        let bind_open = self.open_dropdown == Some(EditorOpenDropdown::OfficialBind);
 
         let ent_mode_btn = cx.entity();
         let ent_mode_dismiss = cx.entity();
         let ent_proto_btn = cx.entity();
         let ent_proto_dismiss = cx.entity();
-        let ent_bind_btn = cx.entity();
-        let ent_bind_dismiss = cx.entity();
 
         let mode_options: Vec<AppSelectOption> = if mode_open {
             let ent = cx.entity();
@@ -2341,53 +2301,6 @@ impl RelayView {
                     )
                 })
                 .collect()
-        } else {
-            Vec::new()
-        };
-
-        let bind_options: Vec<AppSelectOption> = if bind_open {
-            let cur_acc_id = current_bound_acc.map(|a| a.id.clone()).unwrap_or_default();
-            let relay_id = self.draft_profile.id.clone();
-            let mut items: Vec<AppSelectOption> = Vec::new();
-            {
-                let st = self.store.clone();
-                let ent = cx.entity();
-                let rid = relay_id.clone();
-                items.push(AppSelectOption::new(
-                    "none",
-                    t("不绑定（独立使用）"),
-                    cur_acc_id.is_empty(),
-                    move |_, cx| {
-                        ent.update(cx, |v, cx| {
-                            v.open_dropdown = None;
-                            cx.notify();
-                        });
-                        st.update(cx, |s, cx| s.bind_official_to_relay(rid.clone(), None, cx));
-                    },
-                ));
-            }
-            for acc in &official_accounts {
-                let st = self.store.clone();
-                let ent = cx.entity();
-                let rid = relay_id.clone();
-                let aid = acc.id.clone();
-                let selected = aid == cur_acc_id;
-                items.push(AppSelectOption::new(
-                    aid.clone(),
-                    acc.email.clone(),
-                    selected,
-                    move |_, cx| {
-                        ent.update(cx, |v, cx| {
-                            v.open_dropdown = None;
-                            cx.notify();
-                        });
-                        st.update(cx, |s, cx| {
-                            s.bind_official_to_relay(rid.clone(), Some(aid.clone()), cx)
-                        });
-                    },
-                ));
-            }
-            items
         } else {
             Vec::new()
         };
@@ -2656,46 +2569,6 @@ impl RelayView {
                                                         None
                                                     } else {
                                                         Some(EditorOpenDropdown::Protocol)
-                                                    };
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t("绑定官方账号（可选）")),
-                                    )
-                                    .child(
-                                        AppSelectTrigger::new("ed-bind-trigger", bound_label)
-                                            .open(bind_open)
-                                            .disabled(self.draft_is_new)
-                                            .options(bind_options)
-                                            .on_dismiss(move |_, cx| {
-                                                ent_bind_dismiss.update(cx, |v, cx| {
-                                                    if v.open_dropdown
-                                                        == Some(EditorOpenDropdown::OfficialBind)
-                                                    {
-                                                        v.open_dropdown = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                ent_bind_btn.update(cx, |v, cx| {
-                                                    v.open_dropdown = if v.open_dropdown
-                                                        == Some(EditorOpenDropdown::OfficialBind)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(EditorOpenDropdown::OfficialBind)
                                                     };
                                                     cx.notify();
                                                 });

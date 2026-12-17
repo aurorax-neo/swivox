@@ -831,7 +831,9 @@ fn settings_payload_value(
     );
     let active_relay_bound_official_account = settings.relay_profiles_enabled
         && settings.active_relay_id.trim() != "__official__"
-        && crate::official_accounts::has_bound_official_account_for_relay(&active_profile.id);
+        && crate::official_accounts::has_active_bound_official_account_for_relay(
+            &active_profile.id,
+        );
     let active_relay_has_external_api = active_relay_has_external_api(&settings);
     settings.dictation = crate::dictation::effective_settings(&settings);
     let mut value = serde_json::to_value(settings)?;

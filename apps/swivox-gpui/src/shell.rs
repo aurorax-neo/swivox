@@ -1060,7 +1060,11 @@ impl ManagerShell {
 
         // 3. Codex 供应商配置切换 / 重新应用确认弹窗
         if let Some(target_id) = data.use_confirm_relay_id.clone() {
-            let is_reapply = data.settings.active_relay_id == target_id;
+            let official_account_active = data
+                .official_snapshot
+                .as_ref()
+                .is_some_and(|s| s.accounts.iter().any(|a| a.is_active));
+            let is_reapply = !official_account_active && data.settings.active_relay_id == target_id;
             let display_name = data
                 .settings
                 .relay_profiles

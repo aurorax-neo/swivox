@@ -500,10 +500,10 @@ mod macos_impl {
             let helper_exe = Path::new(bundle)
                 .join("Contents/Helpers/GeminiAppLauncher.app/Contents/MacOS/GeminiAppLauncher");
             if helper_exe.is_file()
-                && let Ok(child) = Command::new(&helper_exe)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                && let Ok(child) = swivox_core::macos_spawn::DisclaimedCommand::new(&helper_exe)
+                    .stdin(swivox_core::macos_spawn::DisclaimedStdio::Null)
+                    .stdout(swivox_core::macos_spawn::DisclaimedStdio::Null)
+                    .stderr(swivox_core::macos_spawn::DisclaimedStdio::Null)
                     .spawn()
             {
                 temp_child = Some(child);

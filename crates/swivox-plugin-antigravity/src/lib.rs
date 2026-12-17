@@ -304,7 +304,8 @@ fn collect_ag_lamplighter_accounts() -> Vec<PluginLamplighterAccount> {
         if acc.disabled {
             continue;
         }
-        let proxy_spec = antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
+        // 点灯人凭据仅保留账号级显式代理覆盖，未覆盖时回落到 `antigravity_ignition` 专属点火代理
+        let proxy_spec = antigravity::explicit_proxy_for_ag_account(Some(acc))
             .ok()
             .flatten();
         out.push(PluginLamplighterAccount {

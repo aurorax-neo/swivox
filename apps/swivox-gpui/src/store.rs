@@ -404,9 +404,11 @@ pub struct AppStore {
     pub lamplighter_igniting_key: Option<String>,
     pub lamplighter_tab: &'static str,
     pub lamplighter_history_hours: u64,
-    pub lamplighter_window_filter: &'static str,
+    pub lamplighter_window_filter: String,
     pub lamplighter_hide_emails: bool,
     pub lamplighter_client_override: Option<String>,
+    pub lamplighter_config_version: u64,
+    pub lamplighter_last_seen_revision: u64,
 }
 
 impl AppStore {
@@ -625,9 +627,11 @@ impl AppStore {
             lamplighter_igniting_key: None,
             lamplighter_tab: "overview",
             lamplighter_history_hours: 12,
-            lamplighter_window_filter: "five-hour",
+            lamplighter_window_filter: "all".to_string(),
             lamplighter_hide_emails: false,
             lamplighter_client_override: None,
+            lamplighter_config_version: 0,
+            lamplighter_last_seen_revision: swivox_core::lamplighter::snapshot_revision(),
         }
     }
 
@@ -709,6 +713,27 @@ impl AppStore {
         if !self.active_tool.is_empty() && self.active_tool != "codex" {
             self.refresh_standard_plugin_workspace(cx);
         }
+        // 轻量订阅点灯人快照版本号：后台轮询或定时点火完成时自动同步当前打开的点灯人页面
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let rev = swivox_core::lamplighter::snapshot_revision();
+                let keep_running = this.update(cx, |store, cx| {
+                    if rev != store.lamplighter_last_seen_revision {
+                        store.lamplighter_last_seen_revision = rev;
+                        if store.route == Route::Lamplighter {
+                            store.reload_lamplighter_local(cx);
+                        }
+                    }
+                });
+                if keep_running.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn consume_pending_navigation(&mut self, cx: &mut Context<Self>) {
@@ -826,6 +851,13 @@ impl AppStore {
             Route::Lamplighter => {
                 self.network_proxy_snapshot = commands::load_network_proxies().payload;
                 self.reload_lamplighter_local(cx);
+                if self
+                    .lamplighter_snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.last_poll_at == 0 && s.groups.is_empty())
+                {
+                    self.refresh_lamplighter_silent(cx);
+                }
             }
             Route::OfficialAccounts => {
                 self.network_proxy_snapshot = commands::load_network_proxies().payload;
@@ -894,6 +926,13 @@ impl AppStore {
     pub fn set_lamplighter_client_override(&mut self, client_id: String, cx: &mut Context<Self>) {
         self.lamplighter_client_override = Some(client_id);
         self.reload_lamplighter_local(cx);
+        if self
+            .lamplighter_snapshot
+            .as_ref()
+            .is_none_or(|s| s.last_poll_at == 0 && s.groups.is_empty())
+        {
+            self.refresh_lamplighter_silent(cx);
+        }
     }
 
     pub fn dismiss_all_confirm_modals(&mut self, cx: &mut Context<Self>) {
@@ -3504,6 +3543,7 @@ impl AppStore {
         let hrs = self.lamplighter_history_hours;
         let cid = self.active_lamplighter_client_id();
         let filter = (!cid.is_empty()).then_some(cid);
+        self.lamplighter_last_seen_revision = swivox_core::lamplighter::snapshot_revision();
         self.lamplighter_snapshot = Some(
             lamplighter_commands::load_lamplighter_client_snapshot(filter, hrs)
                 .payload
@@ -3517,6 +3557,31 @@ impl AppStore {
         self.reload_lamplighter_local(cx);
     }
 
+    pub fn refresh_lamplighter_silent(&mut self, cx: &mut Context<Self>) {
+        if self.lamplighter_loading {
+            return;
+        }
+        self.lamplighter_loading = true;
+        let hrs = self.lamplighter_history_hours;
+        let cid = self.active_lamplighter_client_id();
+        let filter = (!cid.is_empty()).then_some(cid.clone());
+        cx.notify();
+        self.spawn_tokio(
+            cx,
+            async move { lamplighter_commands::refresh_lamplighter_client(filter, hrs).await },
+            move |store, res, cx| {
+                store.lamplighter_loading = false;
+                store.lamplighter_last_seen_revision = swivox_core::lamplighter::snapshot_revision();
+                if store.active_lamplighter_client_id() == cid {
+                    store.lamplighter_snapshot = Some(res.payload.snapshot);
+                } else {
+                    store.reload_lamplighter_local(cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
     pub fn refresh_lamplighter_remote(&mut self, cx: &mut Context<Self>) {
         if self.lamplighter_loading {
             return;
@@ -3524,14 +3589,19 @@ impl AppStore {
         self.lamplighter_loading = true;
         let hrs = self.lamplighter_history_hours;
         let cid = self.active_lamplighter_client_id();
-        let filter = (!cid.is_empty()).then_some(cid);
+        let filter = (!cid.is_empty()).then_some(cid.clone());
         cx.notify();
         self.spawn_tokio(
             cx,
             async move { lamplighter_commands::refresh_lamplighter_client(filter, hrs).await },
-            |store, res, cx| {
+            move |store, res, cx| {
                 store.lamplighter_loading = false;
-                store.lamplighter_snapshot = Some(res.payload.snapshot);
+                store.lamplighter_last_seen_revision = swivox_core::lamplighter::snapshot_revision();
+                if store.active_lamplighter_client_id() == cid {
+                    store.lamplighter_snapshot = Some(res.payload.snapshot);
+                } else {
+                    store.reload_lamplighter_local(cx);
+                }
                 store.set_notice(t("点灯人监控"), res.message, &res.status, cx);
             },
         );
@@ -3544,7 +3614,7 @@ impl AppStore {
         self.lamplighter_igniting_key = Some(group_key.clone());
         let hrs = self.lamplighter_history_hours;
         let cid = self.active_lamplighter_client_id();
-        let filter = (!cid.is_empty()).then_some(cid);
+        let filter = (!cid.is_empty()).then_some(cid.clone());
         cx.notify();
         self.spawn_tokio(
             cx,
@@ -3552,9 +3622,14 @@ impl AppStore {
                 lamplighter_commands::ignite_lamplighter_group_for_client(group_key, filter, hrs)
                     .await
             },
-            |store, res, cx| {
+            move |store, res, cx| {
                 store.lamplighter_igniting_key = None;
-                store.lamplighter_snapshot = Some(res.payload.snapshot);
+                store.lamplighter_last_seen_revision = swivox_core::lamplighter::snapshot_revision();
+                if store.active_lamplighter_client_id() == cid {
+                    store.lamplighter_snapshot = Some(res.payload.snapshot);
+                } else {
+                    store.reload_lamplighter_local(cx);
+                }
                 store.set_notice(t("立即点火"), res.message, &res.status, cx);
             },
         );
@@ -3565,6 +3640,8 @@ impl AppStore {
         let cid = self.active_lamplighter_client_id();
         let filter = (!cid.is_empty()).then_some(cid);
         let res = lamplighter_commands::save_lamplighter_config_for_client(cfg, filter, hrs);
+        self.lamplighter_last_seen_revision = swivox_core::lamplighter::snapshot_revision();
+        self.lamplighter_config_version = self.lamplighter_config_version.wrapping_add(1);
         self.lamplighter_snapshot = Some(res.payload.snapshot);
         self.set_notice(t("点灯人设置"), res.message, &res.status, cx);
     }
@@ -4655,7 +4732,8 @@ impl AppStore {
                     store.std_plugin_snapshot = Some(res.payload.snapshot);
                 }
                 store.tool_entries = commands::list_tools().payload.tools;
-                store.set_notice(t("启动与免 TUN 代理"), res.message, &res.status, cx);
+                let notice_title = Route::GeminiEnhance.title_for_tool(&expected_id);
+                store.set_notice(notice_title, res.message, &res.status, cx);
             },
         );
     }

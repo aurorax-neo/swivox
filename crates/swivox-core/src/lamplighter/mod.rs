@@ -8,7 +8,8 @@ pub mod providers;
 pub mod store;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -78,6 +79,9 @@ struct RuntimeCache {
 static RUNTIME_CACHE: OnceLock<Mutex<RuntimeCache>> = OnceLock::new();
 static ENGINE_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static POLL_CYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static ENGINE_TOKIO_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+static SCHEDULER_WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+static SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn runtime_cache() -> &'static Mutex<RuntimeCache> {
     RUNTIME_CACHE.get_or_init(|| Mutex::new(RuntimeCache::default()))
@@ -85,6 +89,145 @@ fn runtime_cache() -> &'static Mutex<RuntimeCache> {
 
 fn poll_cycle_lock() -> &'static tokio::sync::Mutex<()> {
     POLL_CYCLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn scheduler_wake() -> &'static Arc<tokio::sync::Notify> {
+    SCHEDULER_WAKE.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+/// 返回点灯人内存与持久化状态的单调递增版本号，供 UI 轻量检测后台轮询/点火完成并自动刷新。
+pub fn snapshot_revision() -> u64 {
+    SNAPSHOT_REVISION.load(Ordering::Acquire)
+}
+
+fn bump_snapshot_revision() {
+    SNAPSHOT_REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// 在用户保存点灯人配置后立即生效：热同步本地 `/mcp` HTTP 监听、唤醒后台调度器并递增快照版本号。
+pub fn apply_config_changed(cfg: &LamplighterConfig) {
+    if let Some(handle) = ENGINE_TOKIO_HANDLE.get() {
+        mcp::sync_mcp_server(handle, cfg.mcp_enabled, &cfg.mcp_listen, &cfg.mcp_key);
+    }
+    scheduler_wake().notify_one();
+    bump_snapshot_revision();
+}
+
+/// 使用最新 `cfg` 与持久化 `scheduler` 状态对缓存中的额度组视图做实时重投影，
+/// 确保用户切换点火开关、修改起止时段、调整权重或改代理后，无需等待下一轮轮询即可立即反映。
+fn reproject_cached_group_with_config(
+    g: &mut MonitoredGroupView,
+    cfg: &LamplighterConfig,
+    cid: &str,
+    client_state: &store::LamplighterState,
+    now: i64,
+) {
+    let rule = cfg.provider_rule(&g.provider);
+    let has_5h = g.windows.iter().any(|w| w.is_five_hour);
+    g.ignite_supported = provider_supports_ignition(&g.provider) && has_5h;
+    g.ignite_enabled = g.ignite_supported
+        && if is_google_cloudcode_provider(&g.provider) {
+            cfg.is_cloudcode_group_ignite_enabled(&g.provider, &g.group_title)
+        } else {
+            rule.ignite
+        };
+    g.seven_day_exhausted = g
+        .windows
+        .iter()
+        .any(|w| !w.is_five_hour && w.remaining_percent <= 0.01);
+    let ts = client_state
+        .scheduler
+        .get(&g.group_key)
+        .cloned()
+        .unwrap_or_default();
+    let reset_5h = g
+        .windows
+        .iter()
+        .find(|w| w.is_five_hour)
+        .and_then(|w| w.reset_at);
+    g.next_ignition_at = if g.ignite_enabled && !g.seven_day_exhausted {
+        ignite::compute_next_ignition_due_for_client(cfg, cid, &ts, reset_5h, now)
+    } else {
+        None
+    };
+    g.last_ignition_at = (ts.last_success_at > 0).then_some(ts.last_success_at);
+    g.last_ignition_model = ts.last_model;
+    g.paused_reason = (ts.paused_until > now)
+        .then_some(ts.paused_reason)
+        .flatten();
+    if let Some(&custom) = cfg.account_weights.get(&g.account_key)
+        && custom.is_finite()
+        && custom > 0.0
+    {
+        g.weight = custom;
+        g.custom_weight = true;
+    }
+}
+
+/// 从磁盘持久化 `state.json` 还原冷启动阶段的额度窗口读数（供 Gemini 或任意第三方插件在首轮主动轮询前即时渲染）。
+fn hydrate_windows_from_persisted_group(
+    gs: &store::GroupAlertState,
+) -> Vec<providers::QuotaWindowReading> {
+    let ordered_ids: Vec<String> = match gs.active_windows {
+        Some(ref active) if !active.is_empty() => active.clone(),
+        _ => gs.windows.keys().cloned().collect(),
+    };
+    let mut wins = Vec::new();
+    for wid in ordered_ids {
+        let Some(ws) = gs.windows.get(&wid) else {
+            continue;
+        };
+        let (short_label, display_label, is_five_hour) =
+            providers::window_reading_labels_for_id(&wid);
+        wins.push(providers::QuotaWindowReading {
+            id: wid,
+            short_label,
+            display_label,
+            is_five_hour,
+            remaining_percent: ws.remaining.clamp(0.0, 100.0),
+            reset_at: (ws.reset > 0).then_some(ws.reset),
+            window_active: None,
+        });
+    }
+    wins
+}
+
+/// 按 `OfficialQuota` 的真实窗口时长（分钟）构造冷启动窗口列表，避免把 Free 30 天窗口（43200 分钟）误标为 5h。
+fn windows_from_cached_codex_quota(
+    q: &crate::official_accounts::OfficialQuota,
+) -> Vec<providers::QuotaWindowReading> {
+    let mut wins = Vec::new();
+    if q.hourly_window_present != Some(false) {
+        let mins = q.hourly_window_minutes.filter(|m| *m > 0).unwrap_or(300);
+        let (id, short_label, display_label, is_five_hour) =
+            providers::classify_window_seconds(mins.saturating_mul(60));
+        wins.push(providers::QuotaWindowReading {
+            id,
+            short_label,
+            display_label,
+            is_five_hour,
+            remaining_percent: f64::from(q.hourly_percentage).clamp(0.0, 100.0),
+            reset_at: q.hourly_reset_time,
+            window_active: None,
+        });
+    }
+    if q.weekly_window_present != Some(false) {
+        let mins = q.weekly_window_minutes.filter(|m| *m > 0).unwrap_or(10_080);
+        let (id, short_label, display_label, is_five_hour) =
+            providers::classify_window_seconds(mins.saturating_mul(60));
+        if !wins.iter().any(|w| w.id == id) {
+            wins.push(providers::QuotaWindowReading {
+                id,
+                short_label,
+                display_label,
+                is_five_hour,
+                remaining_percent: f64::from(q.weekly_percentage).clamp(0.0, 100.0),
+                reset_at: q.weekly_reset_time,
+                window_active: None,
+            });
+        }
+    }
+    wins
 }
 
 fn severity_for_remaining(cfg: &LamplighterConfig, remaining: f64) -> u8 {
@@ -589,10 +732,14 @@ pub fn get_lamplighter_snapshot_for_client(
 
         if !cached_for_client.0.is_empty() {
             for mut g in cached_for_client.0 {
-                // 实时刷新每个账号当前解析出的点火代理描述，便于修改代理后立即反映
+                if !cfg.provider_rule(&g.provider).monitor {
+                    continue;
+                }
+                // 实时刷新每个账号当前解析出的点火代理描述与最新配置投影（开关/时段/权重变更即时生效）
                 if let Some((cred, _)) = all_creds.iter().find(|(c, _)| c.account_key == g.account_key) {
                     g.effective_proxy = describe_cred_effective_proxy(cred);
                 }
+                reproject_cached_group_with_config(&mut g, &cfg, cid, &client_state, now);
                 label_map.insert(
                     g.group_key.clone(),
                     (g.provider.clone(), g.display_label.clone(), g.weight),
@@ -625,28 +772,7 @@ pub fn get_lamplighter_snapshot_for_client(
                 if let Some(acc) = official.accounts.iter().find(|a| a.id == cred.raw_account_id)
                     && let Some(ref q) = acc.quota
                 {
-                    if q.hourly_window_present != Some(false) {
-                        wins.push(providers::QuotaWindowReading {
-                            id: "five-hour".to_string(),
-                            short_label: "5h".to_string(),
-                            display_label: "5 小时".to_string(),
-                            is_five_hour: true,
-                            remaining_percent: f64::from(q.hourly_percentage).clamp(0.0, 100.0),
-                            reset_at: q.hourly_reset_time,
-                            window_active: None,
-                        });
-                    }
-                    if q.weekly_window_present != Some(false) {
-                        wins.push(providers::QuotaWindowReading {
-                            id: "seven-day".to_string(),
-                            short_label: "7d".to_string(),
-                            display_label: "7 天".to_string(),
-                            is_five_hour: false,
-                            remaining_percent: f64::from(q.weekly_percentage).clamp(0.0, 100.0),
-                            reset_at: q.weekly_reset_time,
-                            window_active: None,
-                        });
-                    }
+                    wins = windows_from_cached_codex_quota(q);
                 }
             } else if let Some(ref pid) = cred.plugin_id
                 && pid != "codex"
@@ -825,6 +951,12 @@ pub fn get_lamplighter_snapshot_for_client(
                 }
             }
 
+            if wins.is_empty()
+                && let Some(persisted) = client_state.groups.get(&gkey)
+            {
+                wins = hydrate_windows_from_persisted_group(persisted);
+            }
+
             let ignite_sup = provider_supports_ignition(&cred.provider)
                 && wins.iter().any(|w| w.is_five_hour);
             let ignite_en = ignite_sup && rule.ignite;
@@ -935,14 +1067,24 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         .and_then(|ts| ts.last_model.clone());
 
     let group_title = provider_display_title(&target_cred.provider);
-    let group_label: &str = if group_key.ends_with(":claude_gpt") {
-        "Claude / GPT"
+    let cached_group_label = runtime_cache().lock().ok().and_then(|cache| {
+        cache
+            .groups_by_client
+            .get(&client_id)
+            .and_then(|list| list.iter().find(|g| g.group_key == group_key))
+            .map(|g| g.group_title.clone())
+            .filter(|s| !s.trim().is_empty())
+    });
+    let group_label: String = if let Some(lbl) = cached_group_label {
+        lbl
+    } else if group_key.ends_with(":claude_gpt") {
+        "Claude / GPT".to_string()
     } else if group_key.ends_with(":argon") {
-        "Gemini 4 Argon"
+        "Gemini 4 Argon".to_string()
     } else if is_google_cloudcode_provider(&target_cred.provider) {
-        "Gemini"
+        "Gemini".to_string()
     } else {
-        group_title.as_str()
+        group_title
     };
     let display_full_label = if is_google_cloudcode_provider(&target_cred.provider) {
         format!("{disp_label} · {group_label}")
@@ -955,7 +1097,7 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
         &cfg,
         &mut target_cred,
         group_key,
-        group_label,
+        &group_label,
         prev_verified_model.as_deref(),
     )
     .await
@@ -1101,18 +1243,32 @@ pub async fn manual_ignite_group(group_key: &str) -> anyhow::Result<String> {
                     && let Some(prev) = cache.groups_by_client.get(&client_id)
                     && !prev.is_empty()
                 {
-                    let mut updated: Vec<MonitoredGroupView> = prev
+                    // 原位替换该账号的额度组卡片，保持 UI 顺序稳定不跳到底部
+                    let insert_pos = prev
                         .iter()
-                        .filter(|v| v.account_key != target_cred.account_key)
-                        .cloned()
-                        .collect();
-                    updated.extend(refreshed_views);
+                        .position(|v| v.account_key == target_cred.account_key)
+                        .unwrap_or(prev.len());
+                    let mut updated = Vec::with_capacity(prev.len() + refreshed_views.len());
+                    let mut inserted = false;
+                    for (idx, item) in prev.iter().enumerate() {
+                        if idx == insert_pos && !inserted {
+                            updated.extend(refreshed_views.clone());
+                            inserted = true;
+                        }
+                        if item.account_key != target_cred.account_key {
+                            updated.push(item.clone());
+                        }
+                    }
+                    if !inserted {
+                        updated.extend(refreshed_views);
+                    }
                     cache.groups_by_client.insert(client_id.clone(), updated);
                     cache.last_poll_by_client.insert(client_id.clone(), finish_now);
                 }
             }
 
             let _ = store::save_client_state(&client_id, &state);
+            bump_snapshot_revision();
 
             let clock = notify::format_local_mmdd_hhmm(res.confirmed_reset_at);
             store::append_client_event_record(
@@ -1257,6 +1413,7 @@ pub fn observe_passive_headers_for_account(
     if let Ok(mut cache) = runtime_cache().lock() {
         cache.last_passive_at.insert(cred.account_key, now);
     }
+    bump_snapshot_revision();
 }
 
 async fn run_poll_and_ignition_cycle_for_client(
@@ -1771,7 +1928,13 @@ async fn run_poll_and_ignition_cycle_for_client(
 
         let _ = store::save_client_state(cid, &state);
         if let Ok(mut cache) = runtime_cache().lock() {
-            // 保留本次被动跳过或查询失败但仍存在的账号缓存项，避免单账号刷新覆盖掉同客户端其它账号。
+            // 按 canonical 账号顺序合并保留项与本轮刷新项，避免部分跳过或刷新后卡片顺序漂移。
+            let account_rank: std::collections::HashMap<String, usize> = all_creds
+                .iter()
+                .filter(|(c, _)| &c.client_id == cid)
+                .enumerate()
+                .map(|(i, (c, _))| (c.account_key.clone(), i))
+                .collect();
             let mut merged: Vec<MonitoredGroupView> = cache
                 .groups_by_client
                 .get(cid)
@@ -1786,6 +1949,12 @@ async fn run_poll_and_ignition_cycle_for_client(
                 })
                 .unwrap_or_default();
             merged.extend(updated_views);
+            merged.sort_by_key(|v| {
+                account_rank
+                    .get(&v.account_key)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
             if !merged.is_empty() || valid_account_keys.is_empty() {
                 cache.groups_by_client.insert(cid.to_string(), merged);
             }
@@ -1793,6 +1962,7 @@ async fn run_poll_and_ignition_cycle_for_client(
             cache.next_poll_by_client.insert(cid.to_string(), next_poll);
         }
     }
+    bump_snapshot_revision();
 
     for queued in &pending_notifications {
         let level = if queued.note.priority == "high" {
@@ -1961,8 +2131,9 @@ async fn run_poll_and_ignition_cycle(force_active: bool) -> anyhow::Result<()> {
     run_poll_and_ignition_cycle_for_client(None, force_active).await
 }
 
-/// 启动全局单例 Lamplighter 后台调度守护（整点对齐轮询 + 聚合单次过期后探针 + 单客户端定向点火唤醒 + MCP 服务同步）。
+/// 启动全局单例 Lamplighter 后台调度守护（整点对齐轮询 + 聚合单次过期后探针 + 单客户端定向点火唤醒 + MCP 服务热同步）。
 pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
+    let _ = ENGINE_TOKIO_HANDLE.set(handle.clone());
     let slot = ENGINE_STARTED.get_or_init(|| Mutex::new(false));
     if let Ok(mut guard) = slot.lock() {
         if *guard {
@@ -1974,10 +2145,14 @@ pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
     let handle_for_mcp = handle.clone();
     let cfg = store::load_config();
     mcp::sync_mcp_server(&handle_for_mcp, cfg.mcp_enabled, &cfg.mcp_listen, &cfg.mcp_key);
+    let wake = scheduler_wake().clone();
 
     handle.spawn(async move {
-        // 启动后延迟 8 秒执行首次静默同步，不抢占 UI 冷启动资源
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        // 启动后延迟 3 秒执行首次静默同步，既不阻塞 UI 首帧渲染，又能让各独立插件快速加载实时额度
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = wake.notified() => {}
+        }
         let _ = run_poll_and_ignition_cycle(false).await;
 
         loop {
@@ -1997,9 +2172,15 @@ pub fn ensure_lamplighter_engine_started(handle: tokio::runtime::Handle) {
                 })
                 .unwrap_or((cfg.poll_interval_seconds.clamp(10, 300), None));
 
-            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-            if store::load_config().enabled {
-                let _ = run_poll_and_ignition_cycle_for_client(target_client.as_deref(), false).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
+                    if store::load_config().enabled {
+                        let _ = run_poll_and_ignition_cycle_for_client(target_client.as_deref(), false).await;
+                    }
+                }
+                _ = wake.notified() => {
+                    // 配置发生保存变更：立即重跑循环头部同步 MCP 与最新唤醒计划
+                }
             }
         }
     });
@@ -2581,5 +2762,78 @@ mod tests {
         );
         assert!(state.groups.contains_key(&gkey));
         assert!(state.plans.contains_key("swivox_gemini:acc1"));
+    }
+
+    #[test]
+    fn codex_free_30d_cached_quota_is_not_mislabeled_as_five_hour() {
+        let q = crate::official_accounts::OfficialQuota {
+            hourly_percentage: 100,
+            hourly_reset_time: Some(1_797_586_690),
+            hourly_window_minutes: Some(43_200),
+            hourly_window_present: Some(true),
+            weekly_percentage: 100,
+            weekly_reset_time: None,
+            weekly_window_minutes: None,
+            weekly_window_present: Some(false),
+            ..Default::default()
+        };
+        let wins = windows_from_cached_codex_quota(&q);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].id, "window-720h");
+        assert_eq!(wins[0].short_label, "30d");
+        assert!(!wins[0].is_five_hour);
+    }
+
+    #[test]
+    fn reprojects_cached_group_immediately_when_ignition_config_changes() {
+        let now = 1_800_000_000;
+        let mut group = sample_group("antigravity", "g1", Some(now + 3600), Some(now + 3603));
+        group.group_title = "Gemini".to_string();
+        let state = store::LamplighterState::default();
+
+        let mut cfg = LamplighterConfig::default();
+        cfg.set_antigravity_group_ignite("Gemini", false);
+        reproject_cached_group_with_config(&mut group, &cfg, "antigravity", &state, now);
+        assert!(!group.ignite_enabled);
+        assert_eq!(group.next_ignition_at, None);
+
+        cfg.set_antigravity_group_ignite("Gemini", true);
+        reproject_cached_group_with_config(&mut group, &cfg, "antigravity", &state, now);
+        assert!(group.ignite_enabled);
+        assert!(group.next_ignition_at.is_some());
+    }
+
+    #[test]
+    fn hydrates_cold_start_windows_from_persisted_state() {
+        let mut gs = store::GroupAlertState {
+            label: "Gemini#aorzown".to_string(),
+            active_windows: Some(vec!["five-hour".to_string(), "seven-day".to_string()]),
+            last_seen: 1_797_471_000,
+            ..Default::default()
+        };
+        gs.windows.insert(
+            "five-hour".to_string(),
+            store::WindowAlertState {
+                remaining: 95.0,
+                reset: 1_797_474_810,
+                ..Default::default()
+            },
+        );
+        gs.windows.insert(
+            "seven-day".to_string(),
+            store::WindowAlertState {
+                remaining: 88.5,
+                reset: 1_798_076_010,
+                ..Default::default()
+            },
+        );
+        let wins = hydrate_windows_from_persisted_group(&gs);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].id, "five-hour");
+        assert!(wins[0].is_five_hour);
+        assert_eq!(wins[0].remaining_percent, 95.0);
+        assert_eq!(wins[1].id, "seven-day");
+        assert!(!wins[1].is_five_hour);
+        assert_eq!(wins[1].remaining_percent, 88.5);
     }
 }

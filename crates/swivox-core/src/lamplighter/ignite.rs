@@ -183,7 +183,20 @@ fn day_window_bounds_for(ig_cfg: &IgnitionConfig, epoch: i64) -> (i64, i64) {
     (start.timestamp(), end.timestamp())
 }
 
+fn clamp_to_daily_ignition_window(ig_cfg: &IgnitionConfig, candidate: i64) -> i64 {
+    let (day_start, day_end) = day_window_bounds_for(ig_cfg, candidate);
+    if candidate < day_start {
+        day_start
+    } else if candidate <= day_end {
+        candidate
+    } else {
+        next_morning_start_epoch_for(ig_cfg, candidate)
+    }
+}
+
 /// 按指定客户端独立隔离的点火配置计算额度组下一次计划自动点火时间。
+/// 当当前处于夜间休眠时段但 5h 窗口仍在活跃计时且重置时间晚于次日 `start_hour`（如 03:00 观测到 08:00 重置），
+/// 直接排期至 `reset + grace`（08:00:03），不再误显示早于窗口重置时间的 `07:00`。
 pub fn compute_next_ignition_due_for_client(
     cfg: &LamplighterConfig,
     client_id: &str,
@@ -199,32 +212,19 @@ pub fn compute_next_ignition_due_for_client(
         return Some(ts.paused_until);
     }
 
-    let (today_start, today_end) = day_window_bounds_for(ig_cfg, now);
-    if now < today_start {
-        return Some(today_start);
-    }
-    if now > today_end {
-        return Some(next_morning_start_epoch_for(ig_cfg, now));
-    }
-
     let hold = (ts.last_success_at + ig_cfg.post_success_hold_seconds as i64)
         .max(ts.retry_at)
         .max(now);
 
-    if ts.rolling_reset {
-        return Some(hold);
-    }
+    let raw_target = if ts.rolling_reset {
+        hold
+    } else if let Some(rst) = current_5h_reset.filter(|v| *v > now) {
+        (rst + ig_cfg.grace_seconds as i64).max(hold)
+    } else {
+        hold
+    };
 
-    if let Some(rst) = current_5h_reset.filter(|v| *v > now) {
-        let target = rst + ig_cfg.grace_seconds as i64;
-        let (target_day_start, target_day_end) = day_window_bounds_for(ig_cfg, target);
-        if target >= target_day_start && target <= target_day_end {
-            return Some(target.max(hold));
-        }
-        return Some(next_morning_start_epoch_for(ig_cfg, target));
-    }
-
-    Some(hold)
+    Some(clamp_to_daily_ignition_window(ig_cfg, raw_target))
 }
 
 fn numeric_segments(name: &str) -> Vec<u64> {
@@ -265,7 +265,13 @@ fn is_non_chat_or_disabled_model_id(lower_id: &str) -> bool {
         || trimmed.contains("-disabled-")
         || trimmed.contains("image")
         || trimmed.contains("imagen")
+        || trimmed.contains("banana")
         || trimmed.contains("veo")
+        || trimmed.contains("lyria")
+        || trimmed.contains("chirp")
+        || trimmed.contains("music")
+        || trimmed.contains("video")
+        || trimmed.contains("genie")
         || trimmed.contains("tab_")
         || trimmed.contains("embedding")
         || trimmed.contains("tts")
@@ -1238,6 +1244,7 @@ mod tests {
             "gemini-3.8-flash-high".to_string(),
             "gemini-3.8-flash-low".to_string(),
             "gemini-3.8-flash-tiered".to_string(),
+            "gemini-nano-banana-3".to_string(),
             "gemini-4-argon-high".to_string(),
             "gemini-4-argon-low".to_string(),
             "gemini-4-argon-medium".to_string(),
@@ -1250,6 +1257,7 @@ mod tests {
         let gemini_ranked = rank_antigravity_ignition_models(&models, "Gemini");
         assert!(!gemini_ranked.contains(&"gemini-4-carbon-disabled".to_string()));
         assert!(!gemini_ranked.contains(&"gemini-3.5-flash-lite".to_string()));
+        assert!(!gemini_ranked.contains(&"gemini-nano-banana-3".to_string()));
         assert!(!gemini_ranked.contains(&"tab_flash_lite_preview".to_string()));
         assert_eq!(
             gemini_ranked.first().map(String::as_str),
@@ -1364,5 +1372,73 @@ mod tests {
             now + 2,
         );
         assert_eq!(next_due, Some(real_reset + cfg.ignition.grace_seconds as i64));
+    }
+
+    #[test]
+    fn overnight_active_five_hour_window_respects_post_morning_reset_time() {
+        let mut cfg = LamplighterConfig::default();
+        cfg.ignition_for_client_mut("antigravity").start_hour = 7;
+        cfg.ignition_for_client_mut("antigravity").end_hour = 22;
+        cfg.ignition_for_client_mut("antigravity").end_grace_minutes = 30;
+        cfg.ignition_for_client_mut("antigravity").grace_seconds = 3;
+
+        let dt_0300 = Local
+            .with_ymd_and_hms(2026, 12, 17, 3, 0, 0)
+            .single()
+            .unwrap();
+        let dt_0700 = Local
+            .with_ymd_and_hms(2026, 12, 17, 7, 0, 0)
+            .single()
+            .unwrap();
+        let dt_0800 = Local
+            .with_ymd_and_hms(2026, 12, 17, 8, 0, 0)
+            .single()
+            .unwrap();
+        let dt_0305 = Local
+            .with_ymd_and_hms(2026, 12, 17, 3, 5, 0)
+            .single()
+            .unwrap();
+
+        let ts_active = IgnitionTargetState {
+            rolling_reset: false,
+            ..Default::default()
+        };
+        // 03:00 观测到窗口 08:00 才重置 -> 排期应为 08:00:03，而不是早于重置点的 07:00
+        assert_eq!(
+            compute_next_ignition_due_for_client(
+                &cfg,
+                "antigravity",
+                &ts_active,
+                Some(dt_0800.timestamp()),
+                dt_0300.timestamp(),
+            ),
+            Some(dt_0800.timestamp() + 3)
+        );
+        // 03:00 观测到窗口 03:05 即重置 -> 处于夜间休眠期，应推迟至 07:00:00
+        assert_eq!(
+            compute_next_ignition_due_for_client(
+                &cfg,
+                "antigravity",
+                &ts_active,
+                Some(dt_0305.timestamp()),
+                dt_0300.timestamp(),
+            ),
+            Some(dt_0700.timestamp())
+        );
+        // 03:00 观测到未激活浮动占位（rolling_reset = true）-> 等待 07:00:00 立即点火
+        let ts_rolling = IgnitionTargetState {
+            rolling_reset: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_next_ignition_due_for_client(
+                &cfg,
+                "antigravity",
+                &ts_rolling,
+                Some(dt_0800.timestamp()),
+                dt_0300.timestamp(),
+            ),
+            Some(dt_0700.timestamp())
+        );
     }
 }

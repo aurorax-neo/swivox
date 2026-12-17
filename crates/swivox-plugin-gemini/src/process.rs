@@ -573,45 +573,91 @@ pub fn launch_gemini_app(
         });
     }
 
-    let mut cmd = Command::new(&exe_path);
-    cmd.arg("--full")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = swivox_core::macos_spawn::DisclaimedCommand::new(&exe_path);
+        cmd.arg("--full")
+            .stdin(swivox_core::macos_spawn::DisclaimedStdio::Null)
+            .stdout(swivox_core::macos_spawn::DisclaimedStdio::Null)
+            .stderr(swivox_core::macos_spawn::DisclaimedStdio::Null);
 
-    match normalized_proxy.as_deref() {
-        Some("direct") => {
-            for key in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                cmd.env_remove(key);
+        match normalized_proxy.as_deref() {
+            Some("direct") => {
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    cmd.env_remove(key);
+                }
+                cmd.env("NO_PROXY", "*").env("no_proxy", "*");
             }
-            cmd.env("NO_PROXY", "*").env("no_proxy", "*");
-        }
-        Some(url) => {
-            for key in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                cmd.env(key, url);
+            Some(url) => {
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    cmd.env(key, url);
+                }
+                let bypass = "127.0.0.1,localhost,::1";
+                cmd.env("NO_PROXY", bypass).env("no_proxy", bypass);
             }
-            let bypass = "127.0.0.1,localhost,::1";
-            cmd.env("NO_PROXY", bypass).env("no_proxy", bypass);
+            None => {}
         }
-        None => {}
+
+        cmd.spawn()
+            .with_context(|| format!("启动 Gemini.app 失败: {exe_path}"))?;
     }
 
-    cmd.spawn()
-        .with_context(|| format!("启动 Gemini.app 失败: {exe_path}"))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new(&exe_path);
+        cmd.arg("--full")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        match normalized_proxy.as_deref() {
+            Some("direct") => {
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    cmd.env_remove(key);
+                }
+                cmd.env("NO_PROXY", "*").env("no_proxy", "*");
+            }
+            Some(url) => {
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    cmd.env(key, url);
+                }
+                let bypass = "127.0.0.1,localhost,::1";
+                cmd.env("NO_PROXY", bypass).env("no_proxy", bypass);
+            }
+            None => {}
+        }
+
+        cmd.spawn()
+            .with_context(|| format!("启动 Gemini.app 失败: {exe_path}"))?;
+    }
 
     Ok(GeminiLaunchOutcome {
         bundle_path,

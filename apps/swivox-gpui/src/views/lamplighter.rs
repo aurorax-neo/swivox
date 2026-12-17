@@ -32,6 +32,7 @@ pub struct LamplighterView {
     mcp_listen_input: Entity<InputState>,
     draft_cfg: LamplighterConfig,
     last_client_id: String,
+    last_config_version: u64,
     /// 快照到达并写入表单后才视为已水合；此前保存会以磁盘上的真实配置为底，
     /// 不能把默认值（空 Bark/Webhook、默认阈值）写回覆盖用户配置。
     hydrated: bool,
@@ -40,7 +41,7 @@ pub struct LamplighterView {
 impl LamplighterView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hydrated = store.read(cx).lamplighter_snapshot.is_some();
-        let (draft_cfg, init_client_id) = {
+        let (draft_cfg, init_client_id, init_cfg_version) = {
             let s = store.read(cx);
             (
                 s.lamplighter_snapshot
@@ -48,6 +49,7 @@ impl LamplighterView {
                     .map(|snap| snap.config.clone())
                     .unwrap_or_default(),
                 s.active_lamplighter_client_id(),
+                s.lamplighter_config_version,
             )
         };
         let init_client_ig = draft_cfg.ignition_for_client(&init_client_id);
@@ -132,6 +134,7 @@ impl LamplighterView {
             mcp_listen_input,
             draft_cfg,
             last_client_id: init_client_id,
+            last_config_version: init_cfg_version,
             hydrated,
         }
     }
@@ -397,7 +400,7 @@ impl LamplighterView {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t("等待首次主动轮询或点击右上角「立即刷新全部」读取配额"))
+                    .child(t("等待首次主动轮询或点击右上角「刷新当前客户端」读取配额"))
                     .into_any_element()
             } else {
                 div()
@@ -422,27 +425,59 @@ impl LamplighterView {
                             .text_color(cx.theme().muted_foreground)
                             .child(ig_status),
                     )
-                    .when_some(grp.last_ignition_model.as_ref(), |r, m| {
-                        r.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "{}: {} ({})",
-                                    t("最近点火"),
-                                    m,
-                                    Self::format_clock(grp.last_ignition_at)
-                                )),
-                        )
+                    .when(grp.ignite_supported, |row| {
+                        row.when_some(grp.last_ignition_model.as_ref(), |r, m| {
+                            r.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{}: {} ({})",
+                                        t("最近点火"),
+                                        m,
+                                        Self::format_clock(grp.last_ignition_at)
+                                    )),
+                            )
+                        })
                     }),
             )
     }
 
+    fn history_window_filter_label(window_id: &str) -> String {
+        match window_id {
+            "all" => t("全部窗口"),
+            "five-hour" => t("5 小时窗口"),
+            "seven-day" => t("7 天窗口"),
+            other => {
+                if let Some(hrs) = other
+                    .strip_prefix("window-")
+                    .and_then(|s| s.strip_suffix('h'))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|h| *h > 0)
+                {
+                    if hrs >= 24 && hrs % 24 == 0 {
+                        return tf("{0} 天窗口", &[&(hrs / 24).to_string()]);
+                    }
+                    return tf("{0} 小时窗口", &[&hrs.to_string()]);
+                }
+                other.to_string()
+            }
+        }
+    }
+
+    fn history_window_short_label(window_id: &str) -> String {
+        swivox_core::lamplighter::providers::window_reading_labels_for_id(window_id).0
+    }
+
     fn render_history_chart(cx: &App, series: &[HistorySeries], window_filter: &str) -> Div {
-        let filtered: Vec<&HistorySeries> = series
-            .iter()
-            .filter(|s| s.window_id == window_filter)
-            .collect();
+        let filtered: Vec<&HistorySeries> = if window_filter == "all" {
+            series.iter().collect()
+        } else {
+            series
+                .iter()
+                .filter(|s| s.window_id == window_filter)
+                .collect()
+        };
 
         if filtered.is_empty() {
             return panel_card(
@@ -525,7 +560,11 @@ impl LamplighterView {
                                 div()
                                     .text_xs()
                                     .font_semibold()
-                                    .child(format!("{} ({})", ser.label, ser.window_id)),
+                                    .child(format!(
+                                        "{} ({})",
+                                        ser.label,
+                                        Self::history_window_short_label(&ser.window_id)
+                                    )),
                             )
                             .child(
                                 div()
@@ -1083,7 +1122,10 @@ impl LamplighterView {
                                                 };
                                                 b.on_click(cx.listener(move |v, _, _, cx| {
                                                     v.draft_cfg.webhook.preset = p.to_string();
-                                                    cx.notify();
+                                                    let cfg = v.collect_config_from_inputs(cx);
+                                                    v.store.update(cx, |s, cx| {
+                                                        s.save_lamplighter_config(cfg, cx)
+                                                    });
                                                 }))
                                             }),
                                         ),
@@ -1130,7 +1172,10 @@ impl LamplighterView {
                                             .checked(reset_sig)
                                             .on_click(cx.listener(|v, checked: &bool, _, cx| {
                                                 v.draft_cfg.codex_reset_updates.enabled = *checked;
-                                                cx.notify();
+                                                let cfg = v.collect_config_from_inputs(cx);
+                                                v.store.update(cx, |s, cx| {
+                                                    s.save_lamplighter_config(cfg, cx)
+                                                });
                                             })),
                                     ),
                             ),
@@ -1177,7 +1222,8 @@ impl LamplighterView {
                                         if *checked && v.draft_cfg.mcp_key.trim().is_empty() {
                                             v.draft_cfg.mcp_key = generate_mcp_bearer_key();
                                         }
-                                        cx.notify();
+                                        let cfg = v.collect_config_from_inputs(cx);
+                                        v.store.update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
                                     })),
                             ),
                     )
@@ -1221,7 +1267,10 @@ impl LamplighterView {
                                             .label(t("重置密钥"))
                                             .on_click(cx.listener(|v, _, _, cx| {
                                                 v.draft_cfg.mcp_key = generate_mcp_bearer_key();
-                                                cx.notify();
+                                                let cfg = v.collect_config_from_inputs(cx);
+                                                v.store.update(cx, |s, cx| {
+                                                    s.save_lamplighter_config(cfg, cx)
+                                                });
                                             })),
                                     ),
                             )
@@ -1236,14 +1285,26 @@ impl LamplighterView {
                                         v.store.update(cx, |s, cx| s.save_lamplighter_config(cfg, cx));
                                     })),
                             ),
-                    ),
+                    )
+                    .when(mcp_en && !mcp_key.is_empty(), |card| {
+                        let listen_disp = self.draft_cfg.mcp_listen.trim().to_string();
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Endpoint: POST http://{listen_disp}/mcp · Authorization: Bearer {}…",
+                                    mcp_key.chars().take(12).collect::<String>()
+                                )),
+                        )
+                    }),
             ))
     }
 }
 
 impl Render for LamplighterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (snap, client_id, enabled_tools, tab, hours, win_filter, hide_emails, loading) = {
+        let (snap, client_id, enabled_tools, tab, hours, win_filter, hide_emails, loading, cfg_version) = {
             let s = self.store.read(cx);
             (
                 s.lamplighter_snapshot.clone(),
@@ -1261,9 +1322,10 @@ impl Render for LamplighterView {
                     .collect::<Vec<_>>(),
                 s.lamplighter_tab,
                 s.lamplighter_history_hours,
-                s.lamplighter_window_filter,
+                s.lamplighter_window_filter.clone(),
                 s.lamplighter_hide_emails,
                 s.lamplighter_loading,
+                s.lamplighter_config_version,
             )
         };
 
@@ -1310,11 +1372,13 @@ impl Render for LamplighterView {
                 ));
         }
 
-        if !self.hydrated
-            && let Some(ref sp) = snap {
-                self.hydrate_inputs(sp.config.clone(), &client_id, window, cx);
-                self.last_client_id = client_id.clone();
-            }
+        if (!self.hydrated || self.last_config_version != cfg_version)
+            && let Some(ref sp) = snap
+        {
+            self.hydrate_inputs(sp.config.clone(), &client_id, window, cx);
+            self.last_client_id = client_id.clone();
+            self.last_config_version = cfg_version;
+        }
 
         if self.last_client_id != client_id {
             self.last_client_id = client_id.clone();
@@ -1523,6 +1587,42 @@ impl Render for LamplighterView {
                 "history" => {
                     let st_hr = self.store.clone();
                     let st_wf = self.store.clone();
+                    // 动态汇总当前客户端实际存在的窗口 ID（保留 5h/7d 优先次序，并兼容 Codex Free 的 window-720h 等自定义窗口）
+                    let mut filter_options: Vec<String> = vec!["all".to_string()];
+                    let mut present_windows: Vec<String> = Vec::new();
+                    for ser in &series {
+                        if !present_windows.contains(&ser.window_id) {
+                            present_windows.push(ser.window_id.clone());
+                        }
+                    }
+                    if present_windows.is_empty() {
+                        filter_options.push("five-hour".to_string());
+                        filter_options.push("seven-day".to_string());
+                    } else {
+                        for standard in ["five-hour", "seven-day"] {
+                            if present_windows.iter().any(|w| w == standard) {
+                                filter_options.push(standard.to_string());
+                            }
+                        }
+                        for extra in &present_windows {
+                            if !filter_options.contains(extra) {
+                                filter_options.push(extra.clone());
+                            }
+                        }
+                    }
+                    let effective_filter: String = if win_filter == "all"
+                        || present_windows.is_empty()
+                        || present_windows.iter().any(|w| w == &win_filter)
+                    {
+                        if filter_options.contains(&win_filter) {
+                            win_filter.clone()
+                        } else {
+                            "all".to_string()
+                        }
+                    } else {
+                        "all".to_string()
+                    };
+
                     div()
                         .v_flex()
                         .w_full()
@@ -1537,14 +1637,11 @@ impl Render for LamplighterView {
                                 .gap_2()
                                 .child(
                                     div().h_flex().flex_wrap().gap_2().children(
-                                        [
-                                            ("five-hour", t("5 小时窗口")),
-                                            ("seven-day", t("7 天窗口")),
-                                        ]
-                                        .into_iter()
-                                        .map(|(wf, lbl)| {
-                                            let active = win_filter == wf;
+                                        filter_options.into_iter().map(|wf| {
+                                            let active = effective_filter == wf;
                                             let st = st_wf.clone();
+                                            let lbl = Self::history_window_filter_label(&wf);
+                                            let next_wf = wf.clone();
                                             let b = AppButton::new(SharedString::from(format!(
                                                 "ll-wf-{wf}"
                                             )))
@@ -1556,8 +1653,9 @@ impl Render for LamplighterView {
                                                 b.outline()
                                             };
                                             b.on_click(move |_, _, cx| {
+                                                let target = next_wf.clone();
                                                 st.update(cx, |s, cx| {
-                                                    s.lamplighter_window_filter = wf;
+                                                    s.lamplighter_window_filter = target;
                                                     cx.notify();
                                                 });
                                             })
@@ -1595,7 +1693,7 @@ impl Render for LamplighterView {
                                     ),
                                 ),
                         )
-                        .child(Self::render_history_chart(cx, &series, win_filter))
+                        .child(Self::render_history_chart(cx, &series, &effective_filter))
                         .child(panel_card(
                             cx,
                             div()

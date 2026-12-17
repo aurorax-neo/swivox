@@ -108,15 +108,18 @@ pub fn save_lamplighter_config_for_client(
     history_hours: u64,
 ) -> CommandResult<LamplighterPayload> {
     match lamplighter::store::save_config(&mut config) {
-        Ok(()) => ok(
-            "已保存 Lamplighter 设置并立即生效。",
-            LamplighterPayload {
-                snapshot: lamplighter::get_lamplighter_snapshot_for_client(
-                    client_id.as_deref(),
-                    history_hours,
-                ),
-            },
-        ),
+        Ok(()) => {
+            lamplighter::apply_config_changed(&config);
+            ok(
+                "已保存 Lamplighter 设置并立即生效。",
+                LamplighterPayload {
+                    snapshot: lamplighter::get_lamplighter_snapshot_for_client(
+                        client_id.as_deref(),
+                        history_hours,
+                    ),
+                },
+            )
+        }
         Err(err) => failed(
             err.to_string(),
             LamplighterPayload {

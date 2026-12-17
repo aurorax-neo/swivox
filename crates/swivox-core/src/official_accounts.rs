@@ -2143,19 +2143,27 @@ fn build_http_client_with_optional_proxy(
     builder.build().context("创建 HTTP 客户端失败")
 }
 
+/// 仅解析单个官方账号显式配置的出口代理覆盖（`direct` / `node:...` / `custom`）；
+/// 若账号为默认跟随（`inherit`），返回 `None`，便于点灯人按 `codex_ignition` 隔离槽位解析。
+pub fn explicit_proxy_for_account(account: Option<&OfficialAccount>) -> Option<String> {
+    let acct = account?;
+    let mode = acct.proxy_mode.trim();
+    if mode.eq_ignore_ascii_case("direct")
+        || mode.starts_with("node:")
+        || mode.eq_ignore_ascii_case("custom")
+    {
+        return crate::network_proxies::resolve_account_or_client_proxy_spec(
+            mode,
+            acct.egress_proxy_url.as_deref(),
+            "codex",
+        );
+    }
+    None
+}
+
 pub fn effective_proxy_for_account(account: Option<&OfficialAccount>) -> Option<String> {
-    if let Some(acct) = account {
-        let mode = acct.proxy_mode.trim();
-        if mode.eq_ignore_ascii_case("direct")
-            || mode.starts_with("node:")
-            || mode.eq_ignore_ascii_case("custom")
-        {
-            return crate::network_proxies::resolve_account_or_client_proxy_spec(
-                mode,
-                acct.egress_proxy_url.as_deref(),
-                "codex",
-            );
-        }
+    if let Some(spec) = explicit_proxy_for_account(account) {
+        return Some(spec);
     }
     if let Some(spec) = crate::network_proxies::resolve_client_proxy_spec("codex") {
         return Some(spec);

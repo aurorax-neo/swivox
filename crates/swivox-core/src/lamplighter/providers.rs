@@ -14,6 +14,59 @@ use super::config::{
     proxy_client_key_for_lamplighter_client,
 };
 
+/// 将窗口时长（秒）归类为稳定窗口 ID、简短展示标签、完整展示标签与是否为 5 小时窗口。
+/// 保留 `window-<hrs>h` 作为非 5h/7d 窗口的持久化 ID（兼容既有历史曲线 JSONL），
+/// 同时对整天周期（如 720h = 30 天）以 `30d` / `30 天` 展示，避免误标为 `5h`。
+pub fn classify_window_seconds(win_secs: i64) -> (String, String, String, bool) {
+    if (win_secs - 18_000).abs() <= 900 {
+        return (
+            "five-hour".to_string(),
+            "5h".to_string(),
+            "5 小时".to_string(),
+            true,
+        );
+    }
+    if (win_secs - 604_800).abs() <= 30_240 {
+        return (
+            "seven-day".to_string(),
+            "7d".to_string(),
+            "7 天".to_string(),
+            false,
+        );
+    }
+    let hrs = (win_secs / 3600).max(1);
+    let id = format!("window-{hrs}h");
+    if hrs >= 24 && hrs % 24 == 0 {
+        let days = hrs / 24;
+        (id, format!("{days}d"), format!("{days} 天"), false)
+    } else {
+        (id, format!("{hrs}h"), format!("{hrs} 小时"), false)
+    }
+}
+
+/// 根据持久化窗口 ID 还原 `(short_label, display_label, is_five_hour)`。
+pub fn window_reading_labels_for_id(window_id: &str) -> (String, String, bool) {
+    match window_id.trim() {
+        "five-hour" => ("5h".to_string(), "5 小时".to_string(), true),
+        "seven-day" => ("7d".to_string(), "7 天".to_string(), false),
+        other => {
+            if let Some(hrs) = other
+                .strip_prefix("window-")
+                .and_then(|s| s.strip_suffix('h'))
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|h| *h > 0)
+            {
+                if hrs >= 24 && hrs % 24 == 0 {
+                    let days = hrs / 24;
+                    return (format!("{days}d"), format!("{days} 天"), false);
+                }
+                return (format!("{hrs}h"), format!("{hrs} 小时"), false);
+            }
+            (other.to_string(), other.to_string(), false)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindowReading {
@@ -102,7 +155,8 @@ pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCrede
             {
                 continue;
             }
-            let proxy_spec = crate::official_accounts::effective_proxy_for_account(Some(acc));
+            // 仅保留账号级显式代理覆盖，默认 inherit 时回落到 `codex_ignition` 专属点火代理
+            let proxy_spec = crate::official_accounts::explicit_proxy_for_account(Some(acc));
             creds.push(UnifiedCredential {
                 client_id: "codex".to_string(),
                 account_key: format!("swivox_codex:{}", acc.id),
@@ -158,7 +212,7 @@ pub fn collect_unified_credentials(cfg: &LamplighterConfig) -> Vec<(UnifiedCrede
                     continue;
                 }
                 let proxy_spec =
-                    crate::antigravity::effective_proxy_for_ag_account(Some(acc), &ag_state)
+                    crate::antigravity::explicit_proxy_for_ag_account(Some(acc))
                         .ok()
                         .flatten();
                 creds.push(UnifiedCredential {
@@ -491,19 +545,7 @@ async fn query_codex_quota(
                 .get("limit_window_seconds")
                 .and_then(Value::as_i64)
                 .unwrap_or(if default_is_5h { 18_000 } else { 604_800 });
-            let is_5h = (win_secs - 18_000).abs() <= 900;
-            let (id, short_lbl, disp_lbl) = if is_5h {
-                ("five-hour".to_string(), "5h".to_string(), "5 小时".to_string())
-            } else if (win_secs - 604_800).abs() <= 30_240 {
-                ("seven-day".to_string(), "7d".to_string(), "7 天".to_string())
-            } else {
-                let hrs = (win_secs / 3600).max(1);
-                (
-                    format!("window-{hrs}h"),
-                    format!("{hrs}h"),
-                    format!("{hrs} 小时"),
-                )
-            };
+            let (id, short_lbl, disp_lbl, is_5h) = classify_window_seconds(win_secs);
             let used = win
                 .get("used_percent")
                 .and_then(Value::as_f64)
@@ -667,7 +709,8 @@ pub fn parse_passive_response_headers(
                 .get(&format!("{prefix}-window-minutes"))
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(if def_5h { 300 } else { 10_080 });
-            let is_5h = (mins - 300).abs() <= 15;
+            let (id, short_label, display_label, is_5h) =
+                classify_window_seconds(mins.saturating_mul(60));
             let reset_at = lower
                 .get(&format!("{prefix}-reset-at"))
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -678,21 +721,9 @@ pub fn parse_passive_response_headers(
                         .map(|d| requested_at + d)
                 });
             wins.push(QuotaWindowReading {
-                id: if is_5h {
-                    "five-hour".to_string()
-                } else {
-                    "seven-day".to_string()
-                },
-                short_label: if is_5h {
-                    "5h".to_string()
-                } else {
-                    "7d".to_string()
-                },
-                display_label: if is_5h {
-                    "5 小时".to_string()
-                } else {
-                    "7 天".to_string()
-                },
+                id,
+                short_label,
+                display_label,
                 is_five_hour: is_5h,
                 remaining_percent: (100.0 - used).clamp(0.0, 100.0),
                 reset_at,

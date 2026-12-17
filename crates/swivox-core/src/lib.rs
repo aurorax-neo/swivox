@@ -22,6 +22,8 @@ pub mod http_client;
 pub mod install;
 pub mod lamplighter;
 pub mod macos_keychain;
+#[cfg(target_os = "macos")]
+pub mod macos_spawn;
 pub mod launcher;
 pub mod manager_navigation;
 pub mod mcp_config;

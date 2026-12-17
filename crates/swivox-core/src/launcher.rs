@@ -458,6 +458,8 @@ pub trait LaunchHooks: Send + Sync {
 #[derive(Default)]
 pub struct DefaultLaunchHooks {
     child: Mutex<Option<Child>>,
+    #[cfg(target_os = "macos")]
+    disclaimed_child: Mutex<Option<crate::macos_spawn::DisclaimedChild>>,
     helper: Mutex<Option<HelperRuntime>>,
     bridge_watchdog: Mutex<Option<BridgeWatchdogRuntime>>,
     bridge_reinjector: Mutex<Option<BridgeReinjector>>,
@@ -1248,7 +1250,13 @@ impl LaunchHooks for DefaultLaunchHooks {
                     MacosCleanupPolicy::QuitIfNotPreviouslyRunning
                 }
             };
-            let command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
+            let command = build_macos_open_command_with_env(
+                app_dir,
+                debug_port,
+                &launch_extra_args,
+                &proxy_set_envs,
+                &proxy_remove_envs,
+            );
             let executable = command
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("macOS open command is empty"))?;
@@ -1257,12 +1265,6 @@ impl LaunchHooks for DefaultLaunchHooks {
                 .args(&command[1..])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            for key in &proxy_remove_envs {
-                open_cmd.env_remove(key);
-            }
-            for (key, value) in &proxy_set_envs {
-                open_cmd.env(key, value);
-            }
             let child = open_cmd
                 .spawn()
                 .context("failed to launch macOS Codex app")?;
@@ -1278,42 +1280,84 @@ impl LaunchHooks for DefaultLaunchHooks {
         let executable = command
             .first()
             .ok_or_else(|| anyhow::anyhow!("Codex command is empty"))?;
-        let mut child_command = Command::new(executable);
-        child_command
-            .args(&command[1..])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for key in &proxy_remove_envs {
-            child_command.env_remove(key);
-        }
-        for (key, value) in &proxy_set_envs {
-            child_command.env(key, value);
-        }
-        // 实例状态目录要显式传给子进程：多开原先只靠给 worker 换 HOME，
-        // 而 Windows 上 `directories` 走 SHGetKnownFolderPath、不读 HOME。
-        if let Some(state_dir) = instance.state_dir.as_deref() {
-            child_command.env(crate::paths::STATE_DIR_ENV, state_dir);
-        }
-        if let Some(user_data_dir) = launch_extra_args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--user-data-dir="))
-            .filter(|dir| !dir.trim().is_empty())
+        #[cfg(target_os = "macos")]
         {
-            child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
-        } else if instance.state_dir.is_some() {
-            child_command.env_remove("CODEX_ELECTRON_USER_DATA_PATH");
+            // macOS 隔离多开（或非 .app 二进制）使用带 responsibility_spawnattrs_setdisclaim 的 posix_spawn，
+            // 使隔离实例保留独立 PID 跟踪与多开环境变量，同时以 Codex.app 自身而非 Swivox.app 承担 TCC 权限归属。
+            let mut child_command = crate::macos_spawn::DisclaimedCommand::new(executable);
+            child_command
+                .args(&command[1..])
+                .stdin(crate::macos_spawn::DisclaimedStdio::Null)
+                .stdout(crate::macos_spawn::DisclaimedStdio::Null)
+                .stderr(crate::macos_spawn::DisclaimedStdio::Null);
+            for key in &proxy_remove_envs {
+                child_command.env_remove(key);
+            }
+            for (key, value) in &proxy_set_envs {
+                child_command.env(key, value);
+            }
+            if let Some(state_dir) = instance.state_dir.as_deref() {
+                child_command.env(crate::paths::STATE_DIR_ENV, state_dir);
+            }
+            if let Some(user_data_dir) = launch_extra_args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+                .filter(|dir| !dir.trim().is_empty())
+            {
+                child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
+            } else if instance.state_dir.is_some() {
+                child_command.env_remove("CODEX_ELECTRON_USER_DATA_PATH");
+            }
+            let child = child_command
+                .spawn()
+                .with_context(|| format!("failed to launch Codex executable {executable}"))?;
+            *self.disclaimed_child.lock().await = Some(child);
+            return Ok(CodexLaunch::Process {
+                command,
+                wait_strategy: ProcessWaitStrategy::TrackedChild,
+                macos_cleanup_policy: None,
+            });
         }
-        #[cfg(windows)]
-        child_command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-        let child = child_command
-            .spawn()
-            .with_context(|| format!("failed to launch Codex executable {executable}"))?;
-        *self.child.lock().await = Some(child);
-        Ok(CodexLaunch::Process {
-            command,
-            wait_strategy: ProcessWaitStrategy::TrackedChild,
-            macos_cleanup_policy: None,
-        })
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut child_command = Command::new(executable);
+            child_command
+                .args(&command[1..])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for key in &proxy_remove_envs {
+                child_command.env_remove(key);
+            }
+            for (key, value) in &proxy_set_envs {
+                child_command.env(key, value);
+            }
+            // 实例状态目录要显式传给子进程：多开原先只靠给 worker 换 HOME，
+            // 而 Windows 上 `directories` 走 SHGetKnownFolderPath、不读 HOME。
+            if let Some(state_dir) = instance.state_dir.as_deref() {
+                child_command.env(crate::paths::STATE_DIR_ENV, state_dir);
+            }
+            if let Some(user_data_dir) = launch_extra_args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+                .filter(|dir| !dir.trim().is_empty())
+            {
+                child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
+            } else if instance.state_dir.is_some() {
+                child_command.env_remove("CODEX_ELECTRON_USER_DATA_PATH");
+            }
+            #[cfg(windows)]
+            child_command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+            let child = child_command
+                .spawn()
+                .with_context(|| format!("failed to launch Codex executable {executable}"))?;
+            *self.child.lock().await = Some(child);
+            Ok(CodexLaunch::Process {
+                command,
+                wait_strategy: ProcessWaitStrategy::TrackedChild,
+                macos_cleanup_policy: None,
+            })
+        }
     }
 
     async fn inject(&self, debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
@@ -1465,6 +1509,13 @@ impl LaunchHooks for DefaultLaunchHooks {
                 if let Some(mut child) = self.child.lock().await.take() {
                     let _ = child.wait().await;
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(mut disclaimed) = self.disclaimed_child.lock().await.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = disclaimed.wait();
+                    })
+                    .await;
+                }
             }
             CodexLaunch::PackagedActivation { process_id, .. } => {
                 #[cfg(windows)]
@@ -1557,6 +1608,11 @@ impl LaunchHooks for DefaultLaunchHooks {
             CodexLaunch::Process { .. } => {
                 if let Some(mut child) = self.child.lock().await.take() {
                     let _ = child.kill().await;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(mut disclaimed) = self.disclaimed_child.lock().await.take() {
+                    let _ = disclaimed.kill();
+                    let _ = disclaimed.try_wait();
                 }
             }
             CodexLaunch::PackagedActivation {
@@ -4139,13 +4195,37 @@ pub fn build_macos_open_command(
     debug_port: u16,
     extra_args: &[String],
 ) -> Vec<String> {
+    build_macos_open_command_with_env(app_dir, debug_port, extra_args, &[], &[])
+}
+
+pub fn build_macos_open_command_with_env(
+    app_dir: &Path,
+    debug_port: u16,
+    extra_args: &[String],
+    set_envs: &[(String, String)],
+    remove_envs: &[String],
+) -> Vec<String> {
     let mut command = vec![
         "open".to_string(),
         "-W".to_string(),
         "-a".to_string(),
         app_dir.to_string_lossy().to_string(),
-        "--args".to_string(),
     ];
+    for key in remove_envs {
+        let k = key.trim();
+        if !k.is_empty() {
+            command.push("--env".to_string());
+            command.push(format!("{k}="));
+        }
+    }
+    for (key, value) in set_envs {
+        let k = key.trim();
+        if !k.is_empty() {
+            command.push("--env".to_string());
+            command.push(format!("{k}={value}"));
+        }
+    }
+    command.push("--args".to_string());
     command.extend(build_codex_arguments(debug_port, extra_args));
     command
 }
@@ -4292,21 +4372,43 @@ fn macos_app_dir_from_open_command(command: &[String]) -> Option<PathBuf> {
     command.get(app_index + 1).map(PathBuf::from)
 }
 
+pub fn macos_ps_output_has_running_app(ps_output: &str, app_dir: &Path) -> bool {
+    let normalized = app_dir.to_string_lossy();
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let needle = format!("{trimmed}/Contents/MacOS/");
+    for line in ps_output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        let Some(args) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if state.starts_with('Z') {
+            continue;
+        }
+        if args.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn is_macos_app_running(app_dir: &Path) -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
-    let app_name = app_dir
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("Codex");
-    let script = format!(
-        r#"application "{}" is running"#,
-        app_name.replace('"', "\\\"")
-    );
-    let Ok(output) = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
+    // 改用无副作用的 `ps` 探测目标 `.app/Contents/MacOS/` 进程，避免调用 `osascript`
+    // 触发 macOS Automation (`kTCCServiceAppleEvents`) 系统权限弹窗。
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "state=,args="])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -4315,9 +4417,7 @@ async fn is_macos_app_running(app_dir: &Path) -> bool {
         return false;
     };
     output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .eq_ignore_ascii_case("true")
+        && macos_ps_output_has_running_app(&String::from_utf8_lossy(&output.stdout), app_dir)
 }
 
 #[cfg(windows)]

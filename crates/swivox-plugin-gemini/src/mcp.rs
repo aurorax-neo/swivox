@@ -1976,6 +1976,7 @@ async fn read_stdio_rpc_response<R: tokio::io::AsyncRead + Unpin>(
     bail!("未能在 MCP 子进程输出中读取到 id={expected_id} 的 JSON-RPC 响应")
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn terminate_probed_stdio_child(child: &mut tokio::process::Child, child_pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = child_pid {
@@ -1999,6 +2000,94 @@ async fn terminate_probed_stdio_child(child: &mut tokio::process::Child, child_p
     let _ = child.kill().await;
 }
 
+async fn run_stdio_mcp_handshake<W, R>(
+    stdin: &mut W,
+    reader: &mut BufReader<R>,
+) -> anyhow::Result<(Vec<GeminiCachedMcpOperation>, Option<String>)>
+where
+    W: AsyncWriteExt + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let init_line = format!(
+        "{}\n",
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "Swivox-Gemini-MCP-Sync",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }))?
+    );
+    stdin.write_all(init_line.as_bytes()).await?;
+    stdin.flush().await?;
+
+    let init_val = read_stdio_rpc_response(reader, 1).await?;
+    if let Some(err) = init_val.get("error") {
+        bail!("initialize 返回错误: {err}");
+    }
+    let instructions = init_val
+        .pointer("/result/instructions")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let notif_line = format!(
+        "{}\n",
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))?
+    );
+    stdin.write_all(notif_line.as_bytes()).await?;
+    stdin.flush().await?;
+
+    let mut all_tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for req_id in (2u64..).take(16) {
+        let params_obj = match cursor.as_deref() {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let list_line = format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/list",
+                "params": params_obj
+            }))?
+        );
+        stdin.write_all(list_line.as_bytes()).await?;
+        stdin.flush().await?;
+
+        let list_val = read_stdio_rpc_response(reader, req_id).await?;
+        if let Some(err) = list_val.get("error") {
+            bail!("tools/list 返回错误: {err}");
+        }
+        if let Some(tools) = list_val.pointer("/result/tools").and_then(Value::as_array) {
+            all_tools.extend(tools.iter().cloned());
+        }
+        cursor = list_val
+            .pointer("/result/nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    Ok((convert_mcp_tools_json_to_operations(&all_tools), instructions))
+}
+
 async fn probe_stdio_mcp_operations(
     entry: &GeminiMcpServerEntry,
 ) -> anyhow::Result<(Vec<GeminiCachedMcpOperation>, Option<String>)> {
@@ -2007,135 +2096,116 @@ async fn probe_stdio_mcp_operations(
         bail!("Stdio MCP command 为空");
     }
     let (resolved_cmd, augmented_path) = resolve_stdio_command_and_default_path(cmd_raw);
-    let mut cmd = tokio::process::Command::new(&resolved_cmd);
-    cmd.args(&entry.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
+
+    #[cfg(target_os = "macos")]
     {
-        cmd.process_group(0);
+        // macOS 上探测任意第三方 Stdio MCP（如 apple_apps_mcp_server / npx / uvx）时，
+        // 必须通过带 responsibility_spawnattrs_setdisclaim 的 posix_spawn 启动，
+        // 防止外部 MCP 进程在初始化阶段申请通讯录/日历/提醒/辅助功能权限时归因到 Swivox.app。
+        let mut cmd = swivox_core::macos_spawn::DisclaimedCommand::new(&resolved_cmd);
+        cmd.args(&entry.args)
+            .stdin(swivox_core::macos_spawn::DisclaimedStdio::Piped)
+            .stdout(swivox_core::macos_spawn::DisclaimedStdio::Piped)
+            .stderr(swivox_core::macos_spawn::DisclaimedStdio::Null)
+            .new_process_group(true);
+        if !entry.cwd.trim().is_empty() {
+            cmd.current_dir(entry.cwd.trim());
+        }
+        if !augmented_path.is_empty() && entry.env.iter().all(|kv| kv.key.trim() != "PATH") {
+            cmd.env("PATH", &augmented_path);
+        }
+        for kv in &entry.env {
+            let k = kv.key.trim();
+            if !k.is_empty() {
+                cmd.env(k, &kv.value);
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("启动 MCP 子进程 `{resolved_cmd}` 失败"))?;
+        let stdin_file = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdin"))?;
+        let stdout_file = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdout"))?;
+        let mut stdin = tokio::net::unix::pipe::Sender::from_file_unchecked(stdin_file)
+            .context("包装 MCP 子进程异步 stdin 失败")?;
+        let stdout = tokio::net::unix::pipe::Receiver::from_file_unchecked(stdout_file)
+            .context("包装 MCP 子进程异步 stdout 失败")?;
+        let mut reader = BufReader::new(stdout);
+
+        let timeout_res = tokio::time::timeout(
+            Duration::from_secs(8),
+            run_stdio_mcp_handshake(&mut stdin, &mut reader),
+        )
+        .await;
+        drop(stdin);
+        drop(reader);
+        // 向整个独立进程组发送 SIGKILL 并回收子进程，杜绝 npx / uvx 遗留孙进程与僵尸进程
+        let _ = child.kill_process_group(9);
+        let _ = child.kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+        })
+        .await;
+        timeout_res.context("探测 Stdio MCP 工具列表超时（8s）")?
     }
-    #[cfg(windows)]
+
+    #[cfg(not(target_os = "macos"))]
     {
-        cmd.creation_flags(swivox_core::windows_create_no_window());
-    }
-    if !entry.cwd.trim().is_empty() {
-        cmd.current_dir(entry.cwd.trim());
-    }
-    if !augmented_path.is_empty() && entry.env.iter().all(|kv| kv.key.trim() != "PATH") {
-        cmd.env("PATH", &augmented_path);
-    }
-    for kv in &entry.env {
-        let k = kv.key.trim();
-        if !k.is_empty() {
-            cmd.env(k, &kv.value);
+        let mut cmd = tokio::process::Command::new(&resolved_cmd);
+        cmd.args(&entry.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
         }
-    }
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动 MCP 子进程 `{resolved_cmd}` 失败"))?;
-    let child_pid = child.id();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdout"))?;
-    let mut reader = BufReader::new(stdout);
-
-    let handshake = async {
-        let init_line = format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "Swivox-Gemini-MCP-Sync",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }))?
-        );
-        stdin.write_all(init_line.as_bytes()).await?;
-        stdin.flush().await?;
-
-        let init_val = read_stdio_rpc_response(&mut reader, 1).await?;
-        if let Some(err) = init_val.get("error") {
-            bail!("initialize 返回错误: {err}");
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(swivox_core::windows_create_no_window());
         }
-        let instructions = init_val
-            .pointer("/result/instructions")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        let notif_line = format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }))?
-        );
-        stdin.write_all(notif_line.as_bytes()).await?;
-        stdin.flush().await?;
-
-        let mut all_tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        for req_id in (2u64..).take(16) {
-            let params_obj = match cursor.as_deref() {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let list_line = format!(
-                "{}\n",
-                serde_json::to_string(&json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "tools/list",
-                    "params": params_obj
-                }))?
-            );
-            stdin.write_all(list_line.as_bytes()).await?;
-            stdin.flush().await?;
-
-            let list_val = read_stdio_rpc_response(&mut reader, req_id).await?;
-            if let Some(err) = list_val.get("error") {
-                bail!("tools/list 返回错误: {err}");
-            }
-            if let Some(tools) = list_val.pointer("/result/tools").and_then(Value::as_array) {
-                all_tools.extend(tools.iter().cloned());
-            }
-            cursor = list_val
-                .pointer("/result/nextCursor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            if cursor.is_none() {
-                break;
+        if !entry.cwd.trim().is_empty() {
+            cmd.current_dir(entry.cwd.trim());
+        }
+        if !augmented_path.is_empty() && entry.env.iter().all(|kv| kv.key.trim() != "PATH") {
+            cmd.env("PATH", &augmented_path);
+        }
+        for kv in &entry.env {
+            let k = kv.key.trim();
+            if !k.is_empty() {
+                cmd.env(k, &kv.value);
             }
         }
 
-        Ok::<(Vec<GeminiCachedMcpOperation>, Option<String>), anyhow::Error>((
-            convert_mcp_tools_json_to_operations(&all_tools),
-            instructions,
-        ))
-    };
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("启动 MCP 子进程 `{resolved_cmd}` 失败"))?;
+        let child_pid = child.id();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("无法获取 MCP 子进程 stdout"))?;
+        let mut reader = BufReader::new(stdout);
 
-    let timeout_res = tokio::time::timeout(Duration::from_secs(8), handshake).await;
-    drop(stdin);
-    terminate_probed_stdio_child(&mut child, child_pid).await;
-    timeout_res.context("探测 Stdio MCP 工具列表超时（8s）")?
+        let timeout_res = tokio::time::timeout(
+            Duration::from_secs(8),
+            run_stdio_mcp_handshake(&mut stdin, &mut reader),
+        )
+        .await;
+        drop(stdin);
+        terminate_probed_stdio_child(&mut child, child_pid).await;
+        timeout_res.context("探测 Stdio MCP 工具列表超时（8s）")?
+    }
 }
 
 /// 探测单个 MCP Server 的 `tools/list` 工具元数据（支持 HTTP JSON / SSE 与 Stdio）。

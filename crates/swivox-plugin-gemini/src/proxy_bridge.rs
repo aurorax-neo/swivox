@@ -100,8 +100,56 @@ fn lock_runtime() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn managed_child_slot() -> &'static Mutex<Option<std::process::Child>> {
-    static CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+enum ManagedBridgeChild {
+    #[cfg(not(target_os = "macos"))]
+    Std(std::process::Child),
+    #[cfg(target_os = "macos")]
+    Disclaimed(swivox_core::macos_spawn::DisclaimedChild),
+}
+
+impl ManagedBridgeChild {
+    fn id(&self) -> u32 {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Std(c) => c.id(),
+            #[cfg(target_os = "macos")]
+            Self::Disclaimed(c) => c.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Std(c) => c.try_wait(),
+            #[cfg(target_os = "macos")]
+            Self::Disclaimed(c) => c.try_wait(),
+        }
+    }
+
+    fn write_stdin_and_close(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Std(c) => {
+                if let Some(mut stdin) = c.stdin.take() {
+                    stdin.write_all(bytes)?;
+                    let _ = stdin.flush();
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Disclaimed(c) => {
+                if let Some(mut stdin) = c.stdin.take() {
+                    stdin.write_all(bytes)?;
+                    let _ = stdin.flush();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn managed_child_slot() -> &'static Mutex<Option<ManagedBridgeChild>> {
+    static CHILD: OnceLock<Mutex<Option<ManagedBridgeChild>>> = OnceLock::new();
     CHILD.get_or_init(|| Mutex::new(None))
 }
 
@@ -1378,54 +1426,80 @@ pub fn ensure_proxy_bridge_for_gemini(
         .try_clone()
         .with_context(|| "复制 ProxyBridge 日志句柄失败")?;
 
-    let mut cmd = Command::new(&cli_bin);
-    if let Some(work_dir) = proxy_bridge_spawn_working_dir(&cli_bin, use_macos_layout) {
-        cmd.current_dir(work_dir);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // 若内置二进制在解压后缺失可执行位，尽量补齐 0o755（绝不调用 sudo）
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(&cli_bin)
-            && (meta.permissions().mode() & 0o111) == 0
-        {
-            let _ = std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755));
+    #[cfg(target_os = "macos")]
+    let mut child = {
+        // macOS 上使用带 responsibility_spawnattrs_setdisclaim 的 posix_spawn 启动 ProxyBridge CLI，
+        // 避免 ProxyBridge 申请网络扩展或系统权限时被归因到 Swivox.app。
+        let mut dcmd = swivox_core::macos_spawn::DisclaimedCommand::new(&cli_bin);
+        if let Some(work_dir) = proxy_bridge_spawn_working_dir(&cli_bin, use_macos_layout) {
+            dcmd.current_dir(work_dir);
         }
-    }
+        if use_macos_layout {
+            dcmd.args(build_macos_proxy_bridge_cli_args(&cli_bin))
+                .stdin(swivox_core::macos_spawn::DisclaimedStdio::Piped)
+                .stdout(swivox_core::macos_spawn::DisclaimedStdio::File(log_stdout))
+                .stderr(swivox_core::macos_spawn::DisclaimedStdio::File(log_stderr));
+        } else {
+            dcmd.arg("--profile")
+                .arg(&profile_file)
+                .args(["--verbose", "1"])
+                .stdin(swivox_core::macos_spawn::DisclaimedStdio::Null)
+                .stdout(swivox_core::macos_spawn::DisclaimedStdio::File(log_stdout))
+                .stderr(swivox_core::macos_spawn::DisclaimedStdio::File(log_stderr));
+        }
+        ManagedBridgeChild::Disclaimed(
+            dcmd.spawn()
+                .with_context(|| format!("启动 ProxyBridge 失败: {}", cli_bin.display()))?,
+        )
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let mut child = {
+        let mut cmd = Command::new(&cli_bin);
+        if let Some(work_dir) = proxy_bridge_spawn_working_dir(&cli_bin, use_macos_layout) {
+            cmd.current_dir(work_dir);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // 若内置二进制在解压后缺失可执行位，尽量补齐 0o755（绝不调用 sudo）
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Ok(meta) = std::fs::metadata(&cli_bin)
+                && (meta.permissions().mode() & 0o111) == 0
+            {
+                let _ = std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        if use_macos_layout {
+            cmd.args(build_macos_proxy_bridge_cli_args(&cli_bin))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(log_stdout))
+                .stderr(Stdio::from(log_stderr));
+        } else {
+            cmd.arg("--profile")
+                .arg(&profile_file)
+                .args(["--verbose", "1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_stdout))
+                .stderr(Stdio::from(log_stderr));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        ManagedBridgeChild::Std(
+            cmd.spawn()
+                .with_context(|| format!("启动 ProxyBridge 失败: {}", cli_bin.display()))?,
+        )
+    };
+
     if use_macos_layout {
-        // macOS ProxyBridge.app 为沙盒应用，通过 `--profile -` 从 stdin 管道注入 JSON 配置；
-        // 当直接调用 `.app/Contents/MacOS/ProxyBridge`（而非 `/usr/local/bin/proxybridge` 包装脚本）时需补齐 `--cli` 参数。
-        cmd.args(build_macos_proxy_bridge_cli_args(&cli_bin))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(log_stdout))
-            .stderr(Stdio::from(log_stderr));
-    } else {
-        cmd.arg("--profile")
-            .arg(&profile_file)
-            .args(["--verbose", "1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_stdout))
-            .stderr(Stdio::from(log_stderr));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动 ProxyBridge 失败: {}", cli_bin.display()))?;
-
-    if use_macos_layout
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(&profile_bytes)
+        // 写入后显式 drop 关闭 stdin 触发 EOF，让 CLIRunner.readStandardInput() 立刻进入激活与隧道启动流程
+        child
+            .write_stdin_and_close(&profile_bytes)
             .with_context(|| "向 macOS ProxyBridge 写入配置失败")?;
-        let _ = stdin.flush();
-        // 显式 drop 关闭 stdin 触发 EOF，让 CLIRunner.readStandardInput() 立刻进入激活与隧道启动流程
     }
 
     let pid = child.id();

@@ -90,7 +90,6 @@ pub const NAVIGATION_SECTIONS: &[NavSection] = &[
             Route::Relay,
             Route::MultiLaunch,
             Route::GeminiAccounts,
-            Route::GeminiEnhance,
         ],
         placement: SectionPlacement::Top,
     },
@@ -107,7 +106,12 @@ pub const NAVIGATION_SECTIONS: &[NavSection] = &[
     },
     NavSection {
         label_zh: "扩展",
-        routes: &[Route::UserScripts, Route::Enhance, Route::PluginMarket],
+        routes: &[
+            Route::UserScripts,
+            Route::Enhance,
+            Route::GeminiEnhance,
+            Route::PluginMarket,
+        ],
         placement: SectionPlacement::Top,
     },
     NavSection {
@@ -242,7 +246,7 @@ impl Route {
             Route::MultiLaunch => t("Codex多开"),
             Route::RelayEnvironment => t("中转站环境配置检测"),
             Route::GeminiAccounts => t("账号与配额"),
-            Route::GeminiEnhance => t("启动与免 TUN 代理"),
+            Route::GeminiEnhance => t("客户端增强"),
             Route::GeminiMcp => "MCP".to_string(),
             Route::GeminiSkills => "Skills".to_string(),
             Route::Lamplighter => t("点灯人监控"),
@@ -257,6 +261,26 @@ impl Route {
             Route::About => t("关于"),
             Route::Settings => t("设置"),
         }
+    }
+
+    /// 结合当前激活插件返回路由标题（将标准插件的增强页统一对齐为与「Codex增强」一致的「<服务商> 增强」命名）。
+    pub fn title_for_tool(self, active_tool: &str) -> String {
+        if self == Route::GeminiEnhance {
+            let trimmed = active_tool.trim();
+            return match trimmed {
+                "antigravity" => t("Antigravity 增强"),
+                "gemini" => t("Gemini 增强"),
+                "" => t("客户端增强"),
+                other => {
+                    let display_name = installed_plugin_manifest(other)
+                        .map(|m| m.name)
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| other.to_string());
+                    tf("{0} 增强", &[&display_name])
+                }
+            };
+        }
+        self.title()
     }
 
     pub fn subtitle(self) -> String {
@@ -462,11 +486,19 @@ mod tests {
         set_language(Language::En);
         assert_eq!(Route::Overview.title(), "Overview");
         assert_eq!(Route::PluginCenter.title(), "Plugin Center");
+        assert_eq!(Route::GeminiEnhance.title_for_tool("antigravity"), "Antigravity Enhance");
+        assert_eq!(Route::GeminiEnhance.title_for_tool("gemini"), "Gemini Enhance");
         assert_eq!(status_label("running"), "Running");
         assert_eq!(status_label("stopped"), "Not running");
         set_language(Language::Zh);
         assert_eq!(Route::Overview.title(), "概览");
         assert_eq!(Route::PluginCenter.title(), "插件中心");
+        assert_eq!(Route::GeminiEnhance.title_for_tool("antigravity"), "Antigravity 增强");
+        assert_eq!(Route::GeminiEnhance.title_for_tool("gemini"), "Gemini 增强");
+        assert!(NAVIGATION_SECTIONS
+            .iter()
+            .find(|s| s.label_zh == "扩展")
+            .is_some_and(|s| s.routes.contains(&Route::Enhance) && s.routes.contains(&Route::GeminiEnhance)));
         assert_eq!(status_label("running"), "运行中");
         assert_eq!(status_tone("ready"), StatusTone::Good);
         assert_eq!(status_tone("compatible"), StatusTone::Good);

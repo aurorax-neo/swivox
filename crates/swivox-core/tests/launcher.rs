@@ -11,7 +11,8 @@ use swivox_core::launcher::{
     CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
     MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
     build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
-    build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
+    build_macos_open_command, build_macos_open_command_with_env, build_packaged_activation,
+    launch_and_inject_with_hooks, macos_ps_output_has_running_app,
     select_macos_debug_launch_action,
 };
 #[cfg(windows)]
@@ -971,6 +972,37 @@ fn launcher_macos_open_command_appends_extra_codex_arguments_after_args() {
             "--force_high_performance_gpu".to_string(),
         ]
     );
+}
+
+#[test]
+fn launcher_macos_open_command_passes_proxy_env_flags_before_args() {
+    let command = build_macos_open_command_with_env(
+        Path::new("/Applications/Codex.app"),
+        9229,
+        &[],
+        &[("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string())],
+        &["ALL_PROXY".to_string()],
+    );
+    let args_idx = command.iter().position(|p| p == "--args").unwrap();
+    let env_slice = &command[..args_idx];
+    assert!(env_slice.windows(2).any(|w| w == ["--env", "ALL_PROXY="]));
+    assert!(env_slice
+        .windows(2)
+        .any(|w| w == ["--env", "HTTPS_PROXY=http://127.0.0.1:7890"]));
+}
+
+#[test]
+fn launcher_macos_ps_probe_detects_running_app_without_osascript_or_zombies() {
+    let ps = "Z  /Applications/Codex.app/Contents/MacOS/Codex\nS  /Applications/Other.app/Contents/MacOS/Other\n";
+    assert!(!macos_ps_output_has_running_app(
+        ps,
+        Path::new("/Applications/Codex.app")
+    ));
+    let ps_running = "S  /Applications/Codex.app/Contents/MacOS/Codex --remote-debugging-port=9229\n";
+    assert!(macos_ps_output_has_running_app(
+        ps_running,
+        Path::new("/Applications/Codex.app")
+    ));
 }
 
 #[test]

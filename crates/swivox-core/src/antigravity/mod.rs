@@ -222,9 +222,10 @@ pub fn update_antigravity_state<R>(
     Ok(result)
 }
 
-pub fn effective_proxy_for_ag_account(
+/// 仅解析单个 Antigravity 账号显式配置的出口代理覆盖（`direct` / `node:...` / `custom`）；
+/// 若账号为默认跟随（`inherit`），返回 `Ok(None)`，便于点灯人按 `antigravity_ignition` 隔离槽位解析。
+pub fn explicit_proxy_for_ag_account(
     account: Option<&AntigravityAccount>,
-    state: &AntigravityState,
 ) -> anyhow::Result<Option<String>> {
     if let Some(acc) = account {
         match acc.proxy_mode.trim() {
@@ -246,6 +247,16 @@ pub fn effective_proxy_for_ag_account(
             }
             _ => {}
         }
+    }
+    Ok(None)
+}
+
+pub fn effective_proxy_for_ag_account(
+    account: Option<&AntigravityAccount>,
+    state: &AntigravityState,
+) -> anyhow::Result<Option<String>> {
+    if let Some(explicit) = explicit_proxy_for_ag_account(account)? {
+        return Ok(Some(explicit));
     }
     Ok(resolve_launch_proxy_for_target(
         AntigravityClientKind::Desktop,

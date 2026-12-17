@@ -300,7 +300,7 @@ impl ProviderPlugin for GeminiProviderPlugin {
                     }
                 } else {
                     (
-                        "未安装开源 ProxyBridge · 请前往「启动与免 TUN 代理」一键下载安装 ProxyBridge（免 TUN）或开启系统 TUN"
+                        "未安装开源 ProxyBridge · 请前往「Gemini 增强」一键下载安装 ProxyBridge（免 TUN）或开启系统 TUN"
                             .to_string(),
                         "warn".to_string(),
                     )

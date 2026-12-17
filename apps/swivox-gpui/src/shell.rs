@@ -384,7 +384,7 @@ impl ManagerShell {
                                 .truncate()
                                 .when(selected, |d| d.font_medium())
                                 .text_color(fg)
-                                .child(route_id.title()),
+                                .child(route_id.title_for_tool(&active_tool)),
                         )
                         .into_any_element()
                 })
@@ -684,7 +684,7 @@ impl ManagerShell {
                             .text_lg()
                             .font_semibold()
                             .text_color(cx.theme().foreground)
-                            .child(route.title()),
+                            .child(route.title_for_tool(&data.active_tool)),
                     )
                     .child(
                         div()

@@ -780,12 +780,8 @@ pub fn launch_antigravity_instance(
         format!("--remote-debugging-port={selected_port}"),
         "--remote-debugging-address=127.0.0.1".to_string(),
     ];
-
-    // 直接启动可执行文件（包括 macOS .app/Contents/MacOS/Antigravity），确保 language_server 完整继承代理环境变量
-    let mut cmd = Command::new(&exe_str);
-    if let Some(parent) = Path::new(&exe_str).parent() {
-        cmd.current_dir(parent);
-    }
+    let mut set_envs: Vec<(String, String)> = Vec::new();
+    let mut remove_envs: Vec<String> = Vec::new();
 
     match effective_proxy.as_deref() {
         Some("direct") => {
@@ -798,8 +794,10 @@ pub fn launch_antigravity_instance(
                 "https_proxy",
                 "all_proxy",
             ] {
-                cmd.env_remove(k);
+                remove_envs.push(k.to_string());
             }
+            set_envs.push(("NO_PROXY".to_string(), "*".to_string()));
+            set_envs.push(("no_proxy".to_string(), "*".to_string()));
         }
         Some(proxy_url) if !proxy_url.trim().is_empty() => {
             args.push(format!("--proxy-server={proxy_url}"));
@@ -812,27 +810,92 @@ pub fn launch_antigravity_instance(
                 "https_proxy",
                 "all_proxy",
             ] {
-                cmd.env(k, proxy_url);
+                set_envs.push((k.to_string(), proxy_url.to_string()));
             }
-            cmd.env("NO_PROXY", ENV_NO_PROXY);
-            cmd.env("no_proxy", ENV_NO_PROXY);
+            set_envs.push(("NO_PROXY".to_string(), ENV_NO_PROXY.to_string()));
+            set_envs.push(("no_proxy".to_string(), ENV_NO_PROXY.to_string()));
         }
         _ => {}
     }
 
-    cmd.args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
+        // macOS 上优先通过 LaunchServices (`/usr/bin/open -a <bundle> --env ... --args ...`) 启动，
+        // 交由 launchd 托管并让 Antigravity 自身承担 TCC 权限归属（避免系统权限弹窗归因到 Swivox.app），
+        // 同时通过 `--env` 将免 TUN 代理变量透传给 Electron 与 language_server。
+        let mut launched_via_open = false;
+        if let Some(ref bundle) = install.app_or_exe_path
+            && bundle.ends_with(".app")
+            && Path::new(bundle).is_dir()
+            && Path::new("/usr/bin/open").is_file()
+        {
+            let open_args = crate::macos_spawn::build_open_app_args(
+                Path::new(bundle),
+                false,
+                false,
+                false,
+                false,
+                &set_envs,
+                &remove_envs,
+                &args,
+            );
+            if let Ok(output) = Command::new("/usr/bin/open")
+                .args(&open_args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                && output.status.success()
+            {
+                launched_via_open = true;
+            }
+        }
+        if !launched_via_open {
+            // 非 .app 路径或 LaunchServices 失败时，回退使用带 responsibility_spawnattrs_setdisclaim 的 posix_spawn，
+            // 同样解除对 Swivox.app 的 TCC 责任链继承。
+            let mut dcmd = crate::macos_spawn::DisclaimedCommand::new(&exe_str);
+            if let Some(parent) = Path::new(&exe_str).parent() {
+                dcmd.current_dir(parent);
+            }
+            for k in &remove_envs {
+                dcmd.env_remove(k);
+            }
+            for (k, v) in &set_envs {
+                dcmd.env(k, v);
+            }
+            dcmd.args(&args)
+                .stdin(crate::macos_spawn::DisclaimedStdio::Null)
+                .stdout(crate::macos_spawn::DisclaimedStdio::Null)
+                .stderr(crate::macos_spawn::DisclaimedStdio::Null);
+            dcmd.spawn()
+                .with_context(|| format!("启动 Antigravity 失败: {exe_str}"))?;
+        }
     }
 
-    cmd.spawn()
-        .with_context(|| format!("启动 Antigravity 失败: {exe_str}"))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new(&exe_str);
+        if let Some(parent) = Path::new(&exe_str).parent() {
+            cmd.current_dir(parent);
+        }
+        for k in &remove_envs {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &set_envs {
+            cmd.env(k, v);
+        }
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
+        }
+
+        cmd.spawn()
+            .with_context(|| format!("启动 Antigravity 失败: {exe_str}"))?;
+    }
 
     Ok(AntigravityLaunchOutcome {
         launched: true,

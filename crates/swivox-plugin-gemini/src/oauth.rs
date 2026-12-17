@@ -385,7 +385,7 @@ pub fn resolve_gemini_macos_oauth_client(
     }
 
     bail!(
-        "未检测到本机安装的 /Applications/Gemini.app 客户端，请先安装 Gemini.app（或在「启动与免 TUN 代理」中指定自定义路径）后再发起原生 Google OAuth 登录。"
+        "未检测到本机安装的 /Applications/Gemini.app 客户端，请先安装 Gemini.app（或在「Gemini 增强」中指定自定义路径）后再发起原生 Google OAuth 登录。"
     )
 }
 

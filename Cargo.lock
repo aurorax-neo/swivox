@@ -7617,7 +7617,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-backend"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7637,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7671,7 +7671,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-data"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -7690,7 +7690,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-gpui"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7718,7 +7718,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-launcher"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7748,7 +7748,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-api"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7774,7 +7774,7 @@ dependencies = [
 
 [[package]]
 name = "swivox-plugin-gemini"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "async-trait",

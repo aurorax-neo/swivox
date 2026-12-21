@@ -96,13 +96,13 @@
       "id": "gemini",
       "name": "Gemini",
       "vendor": "Google",
-      "version": "0.3.10",
+      "version": "0.3.11",
       "apiVersion": 1,
       "official": true,
       "minHostVersion": "0.3.0",
-      "releaseTag": "plugin-gemini-v0.3.10",
-      "changelogZh": "支持 macOS 外部进程与 MCP 探测 TCC 责任隔离，对齐「Gemini 增强」导航；修复慢速 Stdio MCP 探测非阻塞管道、自定义 PATH/cwd 解析与自启守护有界等待。",
-      "changelogEn": "Add macOS TCC process responsibility isolation and unified Gemini Enhance navigation; fix non-blocking Stdio MCP pipe probing, custom PATH/cwd resolution, and bounded autostart helper shutdown.",
+      "releaseTag": "plugin-gemini-v0.3.11",
+      "changelogZh": "修复 Gemini 切号与登录失败：对齐 Gemini.app PROD FST（flexible-api）OAuth 与旧版令牌兼容回退；新增本地代理端口不可达与 macOS 系统代理分裂预检诊断；优化已绑定保险库免钥匙串预热、重授权失效旧保险库、切号自动水合 MCP、清理用户会话缓存及进程退出等待，建议配合主体 v0.3.4 升级。",
+      "changelogEn": "Fix Gemini account switching and sign-in failures: align with Gemini.app PROD FST (flexible-api) OAuth with legacy refresh fallback; add local proxy reachability and macOS system-proxy split-brain diagnostics; skip keychain pre-warm for bound vaults, invalidate stale vaults on re-auth, hydrate MCP tools and clear per-user session caches on switch, and wait for full process exit; pairs with Swivox host v0.3.4.",
       "summaryZh": "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度监控、原生加密会话热切、ProxyBridge 免 TUN 按进程透明代理、禁止开机自启守护、MCP（Stdio + HTTP/SSE 桥接）与 Skills 管理。",
       "summaryEn": "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session hot-switching, ProxyBridge no-TUN process proxy, autostart blocker, MCP (Stdio + HTTP/SSE bridge) & Skills.",
       "capabilitiesZh": [
@@ -130,19 +130,19 @@
       ],
       "packages": {
         "macos-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-macos-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.11/swivox-plugin-gemini-v0.3.11-macos-arm64.zip"
         },
         "macos-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-macos-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.11/swivox-plugin-gemini-v0.3.11-macos-x64.zip"
         },
         "windows-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-windows-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.11/swivox-plugin-gemini-v0.3.11-windows-x64.zip"
         },
         "linux-x64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-linux-x64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.11/swivox-plugin-gemini-v0.3.11-linux-x64.zip"
         },
         "linux-arm64": {
-          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.10/swivox-plugin-gemini-v0.3.10-linux-arm64.zip"
+          "url": "https://github.com/aurorax-neo/swivox/releases/download/plugin-gemini-v0.3.11/swivox-plugin-gemini-v0.3.11-linux-arm64.zip"
         }
       }
     }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4 - 2026-12-21
+
+- **修复 Gemini 账号切换代理分裂、FST OAuth 登录与会话隔离问题（同步发布 `swivox-plugin-gemini v0.3.11`）**：
+  - 修复 `"system"` 系统代理模式解析：在 macOS / Windows 上优先读取实时 OS 系统代理（`scutil --proxy` / 注册表）而非应用启动时继承的过期 `HTTP_PROXY` 环境变量，并补齐 macOS `SOCKSEnable` / `SOCKSProxy` / `SOCKSPort` 回退解析；
+  - 对齐 `Gemini.app` PROD 原生 FST（Flexible Scope Token）浏览器 OAuth 流程（请求 `flexible-api` 根作用域并在 `refresh_token` 换取阶段按需下发 18 项 API 作用域，兼容旧版令牌 `invalid_scope` 自动无 `scope` 回退），解决切号/登录后 WebView 换取 Cookie 报 HTTP 400 的问题；
+  - 新增 Gemini 代理环境预检诊断：在启动、切号与增强页实时探测本地代理端口可达性及 macOS 系统代理端口分裂冲突并给出明确告警；
+  - 加固 Gemini 切号与会话生命周期：已绑定会话保险库的账号切号跳过钥匙串预热避免误弹窗，重新授权或更换 `refresh_token` 自动失效旧会话保险库，切号重启前同步水合已启用 MCP 工具缓存并清理 `Caches/com.google.GeminiMacOS/Gemini/<alias>/` 会话缓存，同时在 `SIGKILL` 后轮询确认旧进程完全退出。
+- **精简宿主全局「关于」页版本展示**：
+  - 移除全局「关于」页硬编码的 `Codex` 版本徽章，仅保留 Swivox 主体版本号，符合多服务商插件宿主定位。
+
 ## 0.3.3 - 2026-12-17
 
 - **修复 Codex 供应商视图启动/切换仍自动登录官方账号的问题**：

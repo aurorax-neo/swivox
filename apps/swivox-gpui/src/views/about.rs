@@ -21,11 +21,6 @@ pub fn render_about(store: &Entity<AppStore>, cx: &App) -> impl IntoElement {
         .as_ref()
         .map(|o| o.current_version.clone())
         .unwrap_or_else(|| swivox_core::version::VERSION.to_string());
-    let codex_ver = data
-        .overview
-        .as_ref()
-        .and_then(|o| o.codex_version.clone())
-        .unwrap_or_else(|| t("未检测"));
     let logs = data.logs_payload.clone();
     let upd = data.update_info.clone();
     let checking = data.checking_update;
@@ -101,10 +96,7 @@ pub fn render_about(store: &Entity<AppStore>, cx: &App) -> impl IntoElement {
                                                         .text_color(cx.theme().foreground)
                                                         .child("Swivox"),
                                                 )
-                                                .child(AppBadge::good(format!("v{current_ver}")))
-                                                .child(AppBadge::secondary(format!(
-                                                    "Codex {codex_ver}"
-                                                ))),
+                                                .child(AppBadge::good(format!("v{current_ver}"))),
                                         )
                                         .child(
                                             div()

@@ -59,9 +59,9 @@ use crate::proxy_bridge::{
     PROXY_BRIDGE_RELEASES_URL, ProxyBridgeStartOutcome, ProxyBridgeStatus,
     build_macos_gemini_process_pattern, build_win_linux_gemini_process_pattern,
     current_platform_download_hint_zh, current_platform_engine_label,
-    current_platform_engine_label_en, download_and_launch_proxy_bridge_installer,
-    ensure_proxy_bridge_for_gemini, inspect_proxy_bridge_status,
-    open_macos_system_extension_settings, open_proxy_bridge_releases_in_browser,
+    current_platform_engine_label_en, diagnose_gemini_proxy_environment,
+    download_and_launch_proxy_bridge_installer, ensure_proxy_bridge_for_gemini,
+    inspect_proxy_bridge_status, open_macos_system_extension_settings, open_proxy_bridge_releases_in_browser,
     probe_gemini_oauth_connectivity, purge_proxy_bridge_artifacts, quit_proxy_bridge_gui,
     redact_proxy_url_for_display, stop_managed_proxy_bridge,
 };
@@ -759,6 +759,17 @@ fn build_gemini_proxy_bridge_custom_card(
         badges_en.push(("GUI Running".to_string(), "warn".to_string()));
     }
 
+    let proxy_env_diag = diagnose_gemini_proxy_environment(Some(eff_proxy));
+    if let Some(ref diag) = proxy_env_diag {
+        if diag.is_blocking {
+            badges.push(("代理异常/端口冲突".to_string(), "bad".to_string()));
+            badges_en.push(("Proxy Unreachable / Conflict".to_string(), "bad".to_string()));
+        } else {
+            badges.push(("系统代理端口不一致".to_string(), "warn".to_string()));
+            badges_en.push(("System Proxy Mismatch".to_string(), "warn".to_string()));
+        }
+    }
+
     let step1_val = if has_proxy {
         format!("✓ {}", redact_proxy_url_for_display(eff_proxy))
     } else {
@@ -979,6 +990,11 @@ fn build_gemini_proxy_bridge_custom_card(
             ),
         ),
     ];
+
+    if let Some(ref diag) = proxy_env_diag {
+        info_rows.push(("代理环境诊断".to_string(), format!("⚠ {}", diag.warning_zh)));
+        info_rows_en.push(("Proxy Diagnostic".to_string(), format!("⚠ {}", diag.warning_en)));
+    }
 
     if let Some(ref err) = pb.last_error {
         info_rows.push(("最近异常".to_string(), err.clone()));

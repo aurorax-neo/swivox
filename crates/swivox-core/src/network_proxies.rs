@@ -412,18 +412,56 @@ pub fn update_proxy_assignments(
     Ok(cfg)
 }
 
-fn detect_system_or_env_proxy() -> Option<String> {
-    let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
-    if crate::proxy::has_proxy_environment(&env_map) {
-        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+/// 依据操作系统实时系统代理与进程环境变量解析 `"system"` 模式代理：
+/// 在 macOS / Windows 上优先读取实时 OS 系统代理（`scutil --proxy` / 注册表），避免应用从终端或旧环境继承的
+/// 过期 `HTTP_PROXY` 环境变量永久覆盖系统代理切换；仅当系统代理未开启时才回退到进程环境变量。
+fn select_system_or_env_proxy(
+    system_proxy: Option<String>,
+    env_map: &std::collections::HashMap<String, String>,
+    prefer_os_system_proxy: bool,
+) -> Option<String> {
+    let env_proxy = || {
+        if !crate::proxy::has_proxy_environment(env_map) {
+            return None;
+        }
+        for key in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
             if let Some(v) = env_map.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 return Some(v.to_string());
             }
         }
         None
+    };
+
+    if prefer_os_system_proxy {
+        system_proxy
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(env_proxy)
     } else {
-        crate::proxy::detect_system_proxy()
+        env_proxy().or_else(|| {
+            system_proxy
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
     }
+}
+
+fn detect_system_or_env_proxy() -> Option<String> {
+    let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let prefer_os = cfg!(any(target_os = "macos", windows));
+    let system_proxy = if prefer_os || !crate::proxy::has_proxy_environment(&env_map) {
+        crate::proxy::detect_system_proxy()
+    } else {
+        None
+    };
+    select_system_or_env_proxy(system_proxy, &env_map, prefer_os)
 }
 
 /// 解析 Swivox 本程序自身使用的代理：返回 `Some("direct")`、`Some("http://...")` 或 `None`（直连系统无代理）。
@@ -663,6 +701,31 @@ mod tests {
         assert_eq!(
             redact_proxy_url_for_display("http://user:leak@bad host:99999"),
             "http://***@bad host:99999"
+        );
+    }
+
+    #[test]
+    fn prefers_live_os_system_proxy_over_stale_env_vars_when_enabled() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+        env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+
+        // macOS / Windows: 实时系统代理（如 Stash 7891）优先于进程启动时继承的过期环境变量（7890）
+        assert_eq!(
+            select_system_or_env_proxy(Some("http://127.0.0.1:7891".to_string()), &env, true)
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        // 若系统代理未启用，则正常回退到进程环境变量
+        assert_eq!(
+            select_system_or_env_proxy(None, &env, true).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        // Linux 等环境仍优先环境变量
+        assert_eq!(
+            select_system_or_env_proxy(Some("http://127.0.0.1:7891".to_string()), &env, false)
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
         );
     }
 }

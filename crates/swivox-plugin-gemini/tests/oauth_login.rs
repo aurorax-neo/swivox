@@ -18,10 +18,10 @@ use swivox_plugin_gemini::accounts::{
     save_gemini_state, set_gemini_accounts_path_for_tests, update_gemini_account,
 };
 use swivox_plugin_gemini::oauth::{
-    GEMINI_MACOS_CLIENT_KEY, GEMINI_MACOS_OAUTH_CLIENT_ID, cancel_native_gemini_oauth,
-    complete_native_gemini_manual_callback, refresh_native_gemini_access_token,
-    set_gemini_app_path_for_tests, set_google_token_endpoint_for_tests,
-    start_native_gemini_oauth_with_hint,
+    GEMINI_MACOS_CLIENT_KEY, GEMINI_MACOS_FST_SCOPE, GEMINI_MACOS_OAUTH_CLIENT_ID,
+    cancel_native_gemini_oauth, complete_native_gemini_manual_callback,
+    refresh_native_gemini_access_token, set_gemini_app_path_for_tests,
+    set_google_token_endpoint_for_tests, start_native_gemini_oauth_with_hint,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -278,5 +278,105 @@ fn extracts_xor_secret_from_synthetic_macho64_data_const_segment() {
     let client = resolved.expect("extract from Mach-O __DATA_CONST");
     assert_eq!(client.client_id, GEMINI_MACOS_OAUTH_CLIENT_ID);
     assert_eq!(client.client_secret, SYNTHETIC_SECRET);
+}
+
+#[tokio::test]
+async fn start_oauth_requests_fst_flexible_api_and_refresh_falls_back_on_legacy_invalid_scope() {
+    let _guard = lock_oauth_test().await;
+    let tmp = TempDir::new().unwrap();
+    let fake_app = write_synthetic_gemini_app_bundle(tmp.path(), 0x42);
+
+    // 1. 验证浏览器授权 URL 严格对齐 Gemini.app PROD (`enable_fst = true`)：请求 flexible-api 且不携带 include_granted_scopes
+    let prev_app = set_gemini_app_path_for_tests(Some(fake_app));
+    let sess = start_native_gemini_oauth_with_hint(Some("fst@example.com"))
+        .await
+        .expect("start fst oauth");
+    let parsed_auth = Url::parse(&sess.verification_uri).unwrap();
+    assert_eq!(parsed_auth.path(), "/o/oauth2/auth");
+    let auth_q: HashMap<String, String> = parsed_auth.query_pairs().into_owned().collect();
+    assert_eq!(
+        auth_q.get("scope").map(String::as_str),
+        Some(GEMINI_MACOS_FST_SCOPE)
+    );
+    assert!(!auth_q.contains_key("include_granted_scopes"));
+    assert_eq!(
+        auth_q.get("login_hint").map(String::as_str),
+        Some("fst@example.com")
+    );
+    cancel_native_gemini_oauth();
+
+    // 2. 验证 refresh_token 刷新默认附带 18 项原生作用域（兼容 FST），且遇到旧版子集 token 返回 invalid_scope 时自动无 scope 回退成功
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = seen_scopes.clone();
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+            let form: HashMap<String, String> = url::form_urlencoded::parse(body_part.as_bytes())
+                .into_owned()
+                .collect();
+            let scope_opt = form.get("scope").cloned();
+            seen_clone.lock().unwrap().push(scope_opt.clone());
+
+            let (status, json_body) = match (
+                form.get("refresh_token").map(String::as_str),
+                scope_opt.as_deref(),
+            ) {
+                (Some("1//0g_legacy_subset"), Some(_)) => (
+                    "400 Bad Request",
+                    r#"{"error":"invalid_scope","error_description":"Some requested scopes were invalid."}"#,
+                ),
+                (Some("1//0g_legacy_subset"), None) => (
+                    "200 OK",
+                    r#"{"access_token":"ya29.legacy_fallback_ok","expires_in":3600}"#,
+                ),
+                (Some("1//0g_fst_rt"), Some(sc)) if sc.contains("auth/gemini") && sc.contains("userinfo.email") => (
+                    "200 OK",
+                    r#"{"access_token":"ya29.fst_downscoped_ok","id_token":"eyJ.eyJzdWIiOiIxMjMifQ.sig","expires_in":3600}"#,
+                ),
+                _ => (
+                    "400 Bad Request",
+                    r#"{"error":"invalid_request"}"#,
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                json_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let prev_url = set_google_token_endpoint_for_tests(Some(format!("http://{addr}/token")));
+
+    let fst_out = refresh_native_gemini_access_token("1//0g_fst_rt", Some("direct"))
+        .await
+        .expect("FST refresh with 18 scopes must succeed");
+    assert_eq!(fst_out.access_token, "ya29.fst_downscoped_ok");
+    assert!(fst_out.id_token.is_some());
+
+    let legacy_out = refresh_native_gemini_access_token("1//0g_legacy_subset", Some("direct"))
+        .await
+        .expect("legacy token must succeed via no-scope fallback on invalid_scope");
+    assert_eq!(legacy_out.access_token, "ya29.legacy_fallback_ok");
+
+    set_google_token_endpoint_for_tests(prev_url);
+    set_gemini_app_path_for_tests(prev_app);
+
+    let recorded = seen_scopes.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].as_deref().is_some_and(|s| s.contains("auth/gemini")));
+    assert!(recorded[1].is_some());
+    assert!(recorded[2].is_none());
 }
 

@@ -62,9 +62,10 @@ fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
         values.insert(key.trim(), value.trim());
     }
 
-    for (enable_key, host_key, port_key) in [
-        ("HTTPEnable", "HTTPProxy", "HTTPPort"),
-        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+    for (enable_key, host_key, port_key, scheme) in [
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
     ] {
         if values.get(enable_key) != Some(&"1") {
             continue;
@@ -72,7 +73,10 @@ fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
         let host = values.get(host_key).copied().unwrap_or_default();
         let port = values.get(port_key).copied().unwrap_or_default();
         if !host.is_empty() && !port.is_empty() {
-            return normalize_proxy_url(&format!("{host}:{port}"));
+            if host.contains("://") {
+                return normalize_proxy_url(&format!("{host}:{port}"));
+            }
+            return Some(format!("{scheme}://{host}:{port}"));
         }
     }
 
@@ -282,5 +286,23 @@ mod tests {
 "#;
 
         assert_eq!(parse_macos_scutil_proxy(output), None);
+    }
+
+    #[test]
+    fn macos_scutil_proxy_falls_back_to_socks_when_http_disabled() {
+        let output = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  SOCKSPort : 7891
+}
+"#;
+
+        assert_eq!(
+            parse_macos_scutil_proxy(output),
+            Some("socks5://127.0.0.1:7891".to_string())
+        );
     }
 }

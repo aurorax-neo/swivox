@@ -25,8 +25,8 @@ use swivox_plugin_gemini::session_vault::{
     SessionPrepareOutcome, account_has_bound_app_session, account_vault_dir,
     effective_app_sessions_root, extract_jwt_sub, has_authenticated_argo_config,
     prepare_live_session_for_stopped_app, read_live_gemini_app_gaia_id,
-    set_gemini_app_support_dir_for_tests, set_gemini_http_storages_dir_for_tests,
-    set_live_gemini_gaia_id_for_tests,
+    set_gemini_app_support_dir_for_tests, set_gemini_caches_dir_for_tests,
+    set_gemini_http_storages_dir_for_tests, set_live_gemini_gaia_id_for_tests,
 };
 
 fn make_jwt_with_sub(sub: &str, email: &str) -> String {
@@ -669,5 +669,76 @@ async fn direct_keychain_argo_injection_switches_two_unbound_accounts_without_br
     set_dot_gemini_dir_for_tests(prev_dot);
     set_gemini_app_support_dir_for_tests(prev_sup);
     set_gemini_http_storages_dir_for_tests(prev_http);
+    set_force_gemini_stopped_for_tests(prev_stopped);
+}
+
+#[tokio::test]
+async fn account_switch_clears_per_user_chat_cache_while_preserving_logs_and_updates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let accounts_path = tmp.path().join("plugin-data/accounts.json");
+    let dot_gemini_dir = tmp.path().join("dot-gemini");
+    let app_support_dir = tmp.path().join("Library/Application Support/com.google.GeminiMacOS");
+    let http_storages_dir = tmp.path().join("Library/HTTPStorages/com.google.GeminiMacOS");
+    let caches_dir = tmp.path().join("Library/Caches/com.google.GeminiMacOS");
+    let fake_custom_app = tmp.path().join("NonExistentGemini.app");
+
+    let key_bytes = [0x66u8; 32];
+    let ks_raw = encode_argo_keystore_for_tests(&[(KEY_ID_CREDENTIALS, 1, &key_bytes)]);
+
+    let prev_acc = set_gemini_accounts_path_for_tests(Some(accounts_path));
+    let prev_dot = set_dot_gemini_dir_for_tests(Some(dot_gemini_dir));
+    let prev_sup = set_gemini_app_support_dir_for_tests(Some(app_support_dir.clone()));
+    let prev_http = set_gemini_http_storages_dir_for_tests(Some(http_storages_dir));
+    let prev_caches = set_gemini_caches_dir_for_tests(Some(caches_dir.clone()));
+    let prev_stopped = set_force_gemini_stopped_for_tests(Some(true));
+    let prev_gaia = set_live_gemini_gaia_id_for_tests(Some(None));
+    let prev_ks = set_argo_keystore_bytes_for_tests(Some(Some(ks_raw)));
+
+    let acc_a = make_native_account_with_gaia(
+        "acc-cache-a",
+        "cache-a@example.com",
+        Some("100000000000000000011"),
+    );
+    let acc_b = make_native_account_with_gaia(
+        "acc-cache-b",
+        "cache-b@example.com",
+        Some("100000000000000000022"),
+    );
+
+    save_gemini_state(&GeminiPluginState {
+        active_account_id: Some(acc_a.id.clone()),
+        mounted_app_account_id: None,
+        accounts: vec![acc_a.clone(), acc_b.clone()],
+        custom_app_path: fake_custom_app.display().to_string(),
+        launch_proxy_mode: "direct".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 模拟 Gemini.app 运行后残留的 per-user ChatInfo2.store 缓存，以及不可触碰的 Logs/ 与 Updates/
+    std::fs::create_dir_all(caches_dir.join("Gemini/user1")).unwrap();
+    std::fs::write(caches_dir.join("Gemini/user1/ChatInfo2.store"), b"account-a-chats").unwrap();
+    std::fs::write(caches_dir.join("Gemini/user1/ChatInfo2.store-wal"), b"wal").unwrap();
+    std::fs::create_dir_all(caches_dir.join("Logs")).unwrap();
+    std::fs::write(caches_dir.join("Logs/diagnostic.log"), b"keep-log").unwrap();
+
+    let sw = switch_gemini_account(&acc_b.id, false).await.unwrap();
+    assert!(sw.app_session_restored);
+    assert!(
+        !caches_dir.join("Gemini/user1/ChatInfo2.store").exists(),
+        "切号必须清理上一账号的 user1/ChatInfo2.store 缓存"
+    );
+    assert!(
+        caches_dir.join("Logs/diagnostic.log").is_file(),
+        "切号绝不可误删 Caches/Logs 诊断日志"
+    );
+
+    set_argo_keystore_bytes_for_tests(prev_ks);
+    set_live_gemini_gaia_id_for_tests(prev_gaia);
+    set_gemini_accounts_path_for_tests(prev_acc);
+    set_dot_gemini_dir_for_tests(prev_dot);
+    set_gemini_app_support_dir_for_tests(prev_sup);
+    set_gemini_http_storages_dir_for_tests(prev_http);
+    set_gemini_caches_dir_for_tests(prev_caches);
     set_force_gemini_stopped_for_tests(prev_stopped);
 }

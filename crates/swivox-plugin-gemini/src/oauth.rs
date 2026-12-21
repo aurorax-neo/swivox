@@ -33,8 +33,12 @@ use uuid::Uuid;
 pub const GEMINI_MACOS_CLIENT_KEY: &str = "gemini_macos";
 pub const GEMINI_MACOS_OAUTH_CLIENT_ID: &str =
     "839509190550-l232s7lupkp6f57818eshd7u4sl4920h.apps.googleusercontent.com";
+/// `Gemini.app` PROD（`enable_fst = true`）浏览器登录阶段唯一请求的 FST（Flexible Scope Token）根作用域：
+/// 拿到 FST `refresh_token` 后，既可在 `refresh_token` 换取阶段按需下发 18 项 API 作用域与 `id_token`，
+/// 又能通过 `https://accounts.google.com/webcredential/scopedCredentialExchange` 正常换取 WebView Cookie（避免 HTTP 400）。
+pub const GEMINI_MACOS_FST_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
 
-const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/auth";
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 
 thread_local! {
@@ -494,7 +498,6 @@ pub async fn start_native_gemini_oauth_with_hint(
     let (code_verifier, code_challenge) = generate_pkce_verifier_and_challenge();
 
     let oauth_client = resolve_gemini_macos_oauth_client(None)?;
-    let scope_joined = GEMINI_MACOS_OAUTH_SCOPES.join(" ");
     let mut auth_url = Url::parse(GOOGLE_AUTH_ENDPOINT).context("解析 Google OAuth 地址失败")?;
     {
         let mut pairs = auth_url.query_pairs_mut();
@@ -502,10 +505,9 @@ pub async fn start_native_gemini_oauth_with_hint(
             .append_pair("client_id", &oauth_client.client_id)
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("response_type", "code")
-            .append_pair("scope", &scope_joined)
+            .append_pair("scope", GEMINI_MACOS_FST_SCOPE)
             .append_pair("access_type", "offline")
             .append_pair("prompt", "consent")
-            .append_pair("include_granted_scopes", "true")
             .append_pair("state", &state_token)
             .append_pair("code_challenge", &code_challenge)
             .append_pair("code_challenge_method", "S256");
@@ -669,6 +671,8 @@ struct GoogleTokenResponse {
     expires_in: Option<i64>,
     #[serde(default)]
     id_token: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 async fn exchange_gemini_authorization_code(
@@ -706,17 +710,44 @@ async fn exchange_gemini_authorization_code(
         .filter(|s| !s.trim().is_empty())
         .context("Google OAuth 响应未返回 refresh_token，请重试并在同意页确认授权")?;
     let now = Utc::now().timestamp();
-    let expiry_timestamp = now + parsed.expires_in.unwrap_or(3600);
+    let initial_expiry = now + parsed.expires_in.unwrap_or(3600);
+
+    // 对齐 Gemini.app `oauth_credential.cc`：当授权码换回的是 FST (`flexible-api`) 凭据（缺少 userinfo/id_token）时，
+    // 立即使用该 FST `refresh_token` 下发完整的 18 项原生 API 作用域 access_token + id_token。
+    let returned_scope = parsed.scope.as_deref().unwrap_or("");
+    let is_fst_only_response = returned_scope.contains("flexible-api")
+        && !returned_scope.contains("userinfo.email");
+    if is_fst_only_response || parsed.id_token.is_none() {
+        match refresh_native_gemini_access_token(&refresh_token, proxy_url).await {
+            Ok(downscoped) => {
+                return Ok(NativeGeminiExchangedTokens {
+                    access_token: downscoped.access_token,
+                    refresh_token: if downscoped.refresh_token.trim().is_empty() {
+                        refresh_token
+                    } else {
+                        downscoped.refresh_token
+                    },
+                    expiry_timestamp: downscoped.expiry_timestamp,
+                    id_token: downscoped.id_token.or(parsed.id_token),
+                });
+            }
+            Err(err) if is_fst_only_response => {
+                return Err(err.context("使用 FST refresh_token 下发 Gemini API 作用域访问令牌失败"));
+            }
+            Err(_) => {}
+        }
+    }
 
     Ok(NativeGeminiExchangedTokens {
         access_token: parsed.access_token,
         refresh_token,
-        expiry_timestamp,
+        expiry_timestamp: initial_expiry,
         id_token: parsed.id_token,
     })
 }
 
-/// 使用 `Gemini.app` 原生 PKCE Client ID 刷新 `refresh_token`。
+/// 使用 `Gemini.app` 原生 PKCE Client ID 刷新 `refresh_token`（对齐 `oauth_credential.cc` 附带 18 项 API `scope` 以兼容 FST 凭据；
+/// 若遇到旧版非 FST 子集凭据返回 `invalid_scope`，自动回退无 `scope` 参数重试一次）。
 pub async fn refresh_native_gemini_access_token(
     refresh_token: &str,
     proxy_url: Option<&str>,
@@ -727,21 +758,41 @@ pub async fn refresh_native_gemini_access_token(
     }
     let oauth_client = resolve_gemini_macos_oauth_client(None)?;
     let http = build_gemini_http_client(proxy_url, 20)?;
-    let form = [
+    let scope_joined = GEMINI_MACOS_OAUTH_SCOPES.join(" ");
+    let form_with_scope = [
         ("client_id", oauth_client.client_id.as_str()),
         ("client_secret", oauth_client.client_secret.as_str()),
         ("refresh_token", trimmed),
         ("grant_type", "refresh_token"),
+        ("scope", scope_joined.as_str()),
     ];
 
     let resp = http
         .post(effective_token_endpoint())
-        .form(&form)
+        .form(&form_with_scope)
         .send()
         .await
         .context("刷新 Gemini Google Access Token 网络请求失败")?;
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut body_text = resp.text().await.unwrap_or_default();
+
+    if status == reqwest::StatusCode::BAD_REQUEST && body_text.contains("invalid_scope") {
+        let form_legacy = [
+            ("client_id", oauth_client.client_id.as_str()),
+            ("client_secret", oauth_client.client_secret.as_str()),
+            ("refresh_token", trimmed),
+            ("grant_type", "refresh_token"),
+        ];
+        let retry = http
+            .post(effective_token_endpoint())
+            .form(&form_legacy)
+            .send()
+            .await
+            .context("刷新 Gemini Google Access Token（兼容回退）网络请求失败")?;
+        status = retry.status();
+        body_text = retry.text().await.unwrap_or_default();
+    }
+
     if !status.is_success() {
         if body_text.contains("unauthorized_client") {
             bail!(

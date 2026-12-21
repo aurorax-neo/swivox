@@ -2212,6 +2212,173 @@ fn summarize_reqwest_err(err: &reqwest::Error) -> String {
     }
 }
 
+/// Gemini 代理环境预检诊断结果（识别本地代理端口未监听，或 macOS 系统代理与 Swivox 为 Gemini 指定的代理端口冲突）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiProxyEnvironmentDiagnostic {
+    pub warning_zh: String,
+    pub warning_en: String,
+    /// `true` 表示目标代理或系统代理本地端口不可达，极可能导致 `Gemini.app` 切号后卡加载/状态拉取失败。
+    pub is_blocking: bool,
+}
+
+fn canonical_proxy_host_port(raw: &str) -> Option<(String, u16)> {
+    let ep = parse_proxy_endpoint(raw).ok()?;
+    let host = ep.host.trim().to_ascii_lowercase();
+    let canon_host = if host == "localhost" || host == "::1" {
+        "127.0.0.1".to_string()
+    } else {
+        host
+    };
+    Some((canon_host, ep.port))
+}
+
+fn is_loopback_proxy_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn probe_local_proxy_tcp_reachable(raw: &str) -> Option<bool> {
+    let ep = parse_proxy_endpoint(raw).ok()?;
+    if !is_loopback_proxy_host(&ep.host) {
+        return None;
+    }
+    let addr: std::net::SocketAddr = if ep.host.eq_ignore_ascii_case("::1") {
+        std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], ep.port))
+    } else {
+        std::net::SocketAddr::from(([127, 0, 0, 1], ep.port))
+    };
+    Some(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
+}
+
+/// 纯逻辑版 Gemini 代理环境诊断（供生产调用与单元测试共用）。
+pub fn diagnose_gemini_proxy_environment_with(
+    effective_proxy: Option<&str>,
+    macos_system_proxy: Option<&str>,
+    effective_local_reachable: Option<bool>,
+    system_local_reachable: Option<bool>,
+) -> Option<GeminiProxyEnvironmentDiagnostic> {
+    let clean_eff = effective_proxy
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("direct")
+                && !s.eq_ignore_ascii_case("system (direct)")
+        });
+
+    // 1. Swivox 为 Gemini 选定的本地代理端口本身无法建立 TCP 连接
+    if let Some(eff) = clean_eff
+        && effective_local_reachable == Some(false)
+    {
+        let eff_disp = redact_proxy_url_for_display(eff);
+        return Some(GeminiProxyEnvironmentDiagnostic {
+            warning_zh: format!(
+                "当前为 Gemini 配置的代理 {eff_disp} 无法连接（本地端口未监听或代理客户端已暂停），请先启动代理软件或切换可用代理节点。"
+            ),
+            warning_en: format!(
+                "Configured Gemini proxy {eff_disp} is unreachable (local port closed or proxy paused); start your proxy client or pick a working node."
+            ),
+            is_blocking: true,
+        });
+    }
+
+    // 2. macOS 系统全局代理与 Swivox 为 Gemini 指定的代理不一致（Gemini.app 内置 Swift/iRPC 会直连系统代理）
+    if let Some(sys) = macos_system_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"))
+    {
+        let sys_disp = redact_proxy_url_for_display(sys);
+        let eff_hp = clean_eff.and_then(canonical_proxy_host_port);
+        let sys_hp = canonical_proxy_host_port(sys);
+        let differs = match (eff_hp, sys_hp) {
+            (Some(a), Some(b)) => a != b,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if differs {
+            let eff_disp = clean_eff
+                .map(redact_proxy_url_for_display)
+                .unwrap_or_else(|| "直连 (direct)".to_string());
+            let eff_disp_en = clean_eff
+                .map(redact_proxy_url_for_display)
+                .unwrap_or_else(|| "direct".to_string());
+            if system_local_reachable == Some(false) {
+                return Some(GeminiProxyEnvironmentDiagnostic {
+                    warning_zh: format!(
+                        "macOS 系统代理 {sys_disp} 当前无法连接，且与 Swivox 为 Gemini 指定的 {eff_disp} 不一致；Gemini.app 的 Swift/iRPC 网络层仍会直连系统代理，将导致切号后卡加载或拉取账号状态失败，请关闭系统代理或改为 {eff_disp}。"
+                    ),
+                    warning_en: format!(
+                        "macOS system proxy {sys_disp} is unreachable and conflicts with Gemini's configured proxy {eff_disp_en}; Gemini.app's Swift/iRPC stack still follows the system proxy and will fail to load account status. Disable the system proxy or align it to {eff_disp_en}."
+                    ),
+                    is_blocking: true,
+                });
+            }
+            return Some(GeminiProxyEnvironmentDiagnostic {
+                warning_zh: format!(
+                    "检测到 macOS 系统代理为 {sys_disp}，与 Swivox 为 Gemini 指定的 {eff_disp} 不一致；Gemini.app 的 Swift/iRPC 网络层仍会优先走系统代理，可能导致账号出口不一致或切号异常，建议关闭系统代理或保持两处端口一致。"
+                ),
+                warning_en: format!(
+                    "macOS system proxy ({sys_disp}) differs from Gemini's configured proxy ({eff_disp_en}); Gemini.app's Swift/iRPC stack still routes through the system proxy. Disable the system proxy or align both ports."
+                ),
+                is_blocking: false,
+            });
+        } else if system_local_reachable == Some(false) {
+            return Some(GeminiProxyEnvironmentDiagnostic {
+                warning_zh: format!(
+                    "macOS 系统代理 {sys_disp} 当前无法连接（本地端口未监听或代理软件已暂停），Gemini.app 启动/切号后将无法拉取账号状态，请先恢复系统代理。"
+                ),
+                warning_en: format!(
+                    "macOS system proxy {sys_disp} is unreachable (local port closed or paused); Gemini.app will fail to load account status until the system proxy is restored."
+                ),
+                is_blocking: true,
+            });
+        }
+    }
+
+    None
+}
+
+/// 实时诊断当前宿主机代理环境（仅在非测试沙箱中探测 `scutil --proxy` 与本地回环端口连通性，耗时 <= 300ms）。
+pub fn diagnose_gemini_proxy_environment(
+    effective_proxy: Option<&str>,
+) -> Option<GeminiProxyEnvironmentDiagnostic> {
+    if crate::session_vault::is_in_test_sandbox() {
+        return None;
+    }
+    let clean_eff = effective_proxy.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("direct")
+            && !s.eq_ignore_ascii_case("system (direct)")
+    });
+    let eff_reach = clean_eff.and_then(probe_local_proxy_tcp_reachable);
+    #[cfg(target_os = "macos")]
+    let sys_proxy = swivox_core::proxy::detect_system_proxy();
+    #[cfg(not(target_os = "macos"))]
+    let sys_proxy: Option<String> = None;
+
+    let sys_reach = sys_proxy.as_deref().and_then(|sys| {
+        if let (Some(eff), Some(a), Some(b)) = (
+            clean_eff,
+            clean_eff.and_then(canonical_proxy_host_port),
+            canonical_proxy_host_port(sys),
+        ) && a == b
+            && eff_reach.is_some()
+        {
+            let _ = eff;
+            return eff_reach;
+        }
+        probe_local_proxy_tcp_reachable(sys)
+    });
+
+    diagnose_gemini_proxy_environment_with(
+        effective_proxy,
+        sys_proxy.as_deref(),
+        eff_reach,
+        sys_reach,
+    )
+}
+
 /// 清理插件数据目录中的 ProxyBridge 运行态与临时配置文件（卸载清理时调用）。
 pub fn purge_proxy_bridge_artifacts() {
     let _ = stop_managed_proxy_bridge();
@@ -2268,5 +2435,51 @@ mod tests {
             !err.contains("supersecret123"),
             "credentials leaked in error: {err}"
         );
+    }
+
+    #[test]
+    fn diagnose_proxy_environment_detects_macos_split_brain_and_dead_ports() {
+        // 场景 1：Swivox 代理 7890 可达，但 macOS 系统代理 7891 已断开 -> 致命分裂告警
+        let d1 = diagnose_gemini_proxy_environment_with(
+            Some("http://127.0.0.1:7890"),
+            Some("http://127.0.0.1:7891"),
+            Some(true),
+            Some(false),
+        )
+        .expect("should flag split-brain with unreachable system proxy");
+        assert!(d1.is_blocking);
+        assert!(d1.warning_zh.contains("7891") && d1.warning_zh.contains("7890"));
+
+        // 场景 2：Swivox 代理与 macOS 系统代理同端口且均可达 -> 无告警
+        assert!(
+            diagnose_gemini_proxy_environment_with(
+                Some("http://localhost:7890"),
+                Some("http://127.0.0.1:7890"),
+                Some(true),
+                Some(true),
+            )
+            .is_none()
+        );
+
+        // 场景 3：Swivox 为 Gemini 配置的本地代理本身不可达 -> 阻塞告警
+        let d3 = diagnose_gemini_proxy_environment_with(
+            Some("http://127.0.0.1:7890"),
+            None,
+            Some(false),
+            None,
+        )
+        .expect("should flag dead configured proxy");
+        assert!(d3.is_blocking);
+        assert!(d3.warning_zh.contains("7890"));
+
+        // 场景 4：两处端口不同但均可达 -> 非阻塞提醒
+        let d4 = diagnose_gemini_proxy_environment_with(
+            Some("http://127.0.0.1:7890"),
+            Some("http://127.0.0.1:7891"),
+            Some(true),
+            Some(true),
+        )
+        .expect("should warn on mismatched ports");
+        assert!(!d4.is_blocking);
     }
 }

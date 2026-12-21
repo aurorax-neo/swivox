@@ -429,7 +429,15 @@ pub fn stop_gemini_app(custom_app_path: Option<&str>) -> anyhow::Result<usize> {
                 .args(["-KILL", &pid.to_string()])
                 .status();
         }
-        std::thread::sleep(Duration::from_millis(150));
+        // 等待 SIGKILL 进程彻底退出进程表，防止后续切号写盘与正在退出的客户端产生竞态
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            let (left_main, left_agy) = detect_running_gemini_pids(info.bundle_path.as_deref());
+            let left_launcher = detect_running_gemini_launcher_pids(info.bundle_path.as_deref());
+            if left_main.is_empty() && left_agy.is_empty() && left_launcher.is_empty() {
+                break;
+            }
+        }
     }
 
     Ok(all_pids.len())

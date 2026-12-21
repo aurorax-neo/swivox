@@ -33,6 +33,7 @@ use crate::accounts::{GeminiAccount, GeminiPluginState, effective_gemini_account
 thread_local! {
     static TEST_APP_SUPPORT_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_HTTP_STORAGES_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_CACHES_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     /// 单元测试覆盖本机 `Gemini.app` 当前已登录的 GAIA ID：`Some(Some(id))` 表示已登录某 GAIA，
     /// `Some(None)` 表示尚未写入 GAIA，`None` 表示未启用 GAIA 测试覆写。
     static TEST_LIVE_GAIA_ID: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
@@ -46,6 +47,11 @@ pub fn set_gemini_app_support_dir_for_tests(path: Option<PathBuf>) -> Option<Pat
 #[doc(hidden)]
 pub fn set_gemini_http_storages_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     TEST_HTTP_STORAGES_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
+#[doc(hidden)]
+pub fn set_gemini_caches_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_CACHES_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
 }
 
 #[doc(hidden)]
@@ -153,6 +159,19 @@ pub fn effective_gemini_http_storages_dir() -> Option<PathBuf> {
     }
     directories::BaseDirs::new()
         .map(|b| b.home_dir().join("Library/HTTPStorages/com.google.GeminiMacOS"))
+}
+
+/// 返回本机 `Gemini.app` 的 `Caches` 目录（`~/Library/Caches/com.google.GeminiMacOS`）；
+/// 仅在切号时清理 `Gemini/<user_alias>/` 会话缓存（如 `ChatInfo2.store*`），绝不触碰 `Logs/` 或 `Updates/`。
+pub fn effective_gemini_caches_dir() -> Option<PathBuf> {
+    if let Some(p) = TEST_CACHES_DIR.with(|slot| slot.borrow().clone()) {
+        return Some(p);
+    }
+    if is_in_test_sandbox() {
+        return None;
+    }
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("Library/Caches/com.google.GeminiMacOS"))
 }
 
 /// 返回 Swivox 托管的 `Gemini.app` 多账号原生会话快照根目录（`~/.swivox/plugins/data/gemini/app-sessions`）。
@@ -848,6 +867,28 @@ pub fn clear_live_gemini_app_session_files() {
     }
     if let Some(live_http) = effective_gemini_http_storages_dir() {
         clear_filtered_files(&live_http, is_http_storage_session_filename);
+    }
+    // 清理按用户别名隔离的会话缓存（如 Caches/com.google.GeminiMacOS/Gemini/user1/ChatInfo2.store*），
+    // 防止同别名 `user1` 切号后残留上一账号的聊天列表缓存或触发 ChatInfoCache 归属校验冲突。
+    if let Some(caches_dir) = effective_gemini_caches_dir() {
+        let per_user_cache_root = caches_dir.join("Gemini");
+        if let Ok(rd) = std::fs::read_dir(&per_user_cache_root) {
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| !n.starts_with('.'))
+                {
+                    remove_single_level_dir_safely(&entry.path());
+                }
+            }
+        }
     }
     clear_live_gemini_app_gaia_id();
 }

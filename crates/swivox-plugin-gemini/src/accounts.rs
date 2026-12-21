@@ -417,7 +417,10 @@ fn upsert_account_unlocked(
         .find(|a| a.email.eq_ignore_ascii_case(&clean_email))
     {
         let was_native = existing.is_native_gemini_oauth();
+        let refresh_token_changed =
+            existing.token.refresh_token.trim() != token.refresh_token.trim();
         let prev_pid = existing.token.project_id.clone();
+        let existing_id = existing.id.clone();
         existing.email = clean_email;
         if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
             existing.name = Some(n);
@@ -432,10 +435,18 @@ fn upsert_account_unlocked(
         existing.disabled = false;
         existing.disabled_reason = None;
         existing.last_used = now;
-        if state.active_account_id.is_none() {
-            state.active_account_id = Some(existing.id.clone());
+        let saved = existing.clone();
+        // 重新授权或更换 refresh_token 时必须清除旧版会话保险库（避免继续恢复旧非 FST 或已吊销的加密 auth）
+        if refresh_token_changed || !was_native {
+            remove_account_session_vault(&existing_id);
+            if state.mounted_app_account_id.as_deref() == Some(existing_id.as_str()) {
+                state.mounted_app_account_id = None;
+            }
         }
-        return existing.clone();
+        if state.active_account_id.is_none() {
+            state.active_account_id = Some(existing_id);
+        }
+        return saved;
     }
 
     let id = Uuid::new_v4().to_string();
@@ -1349,6 +1360,18 @@ pub async fn launch_active_gemini_client(
         .await;
     }
 
+    let proxy_for_diag = proxy.clone();
+    let proxy_env_diag = if is_test_thread_override_active() {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || {
+            crate::proxy_bridge::diagnose_gemini_proxy_environment(proxy_for_diag.as_deref())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
     let mut outcome = tokio::task::spawn_blocking(move || {
         launch_gemini_app(Some(&custom_path), proxy.as_deref(), None, false)
     })
@@ -1358,7 +1381,11 @@ pub async fn launch_active_gemini_client(
     outcome.restarted = outcome.restarted || should_stop_first;
     outcome.account_injected = account_injected;
     outcome.proxy_bridge_active = proxy_bridge_active;
-    outcome.proxy_bridge_note = proxy_bridge_note;
+    outcome.proxy_bridge_note = match (proxy_bridge_note, proxy_env_diag) {
+        (Some(base), Some(diag)) => Some(format!("{base}；⚠ {}", diag.warning_zh)),
+        (None, Some(diag)) => Some(format!("⚠ {}", diag.warning_zh)),
+        (base, None) => base,
+    };
 
     if !account_injected
         && let Some(ref acc) = active_acc
@@ -1415,7 +1442,13 @@ pub async fn switch_gemini_account(
     let now = Utc::now().timestamp();
     let acc_id_for_prep = acc.id.clone();
     let allow_prompt = restart_app;
-    if app_is_stopped && allow_prompt && !is_test_thread_override_active() {
+    // 仅当目标账号尚无合法已绑定保险库、且确实需要钥匙串直写时才预热主密钥，避免已绑定账号切换时误弹钥匙串授权框或阻塞切号。
+    let target_vault_bound = account_has_bound_app_session(&acc.id, Some(&snapshot));
+    if app_is_stopped
+        && allow_prompt
+        && !target_vault_bound
+        && !is_test_thread_override_active()
+    {
         let _ = tokio::task::spawn_blocking(|| {
             let _ = crate::argo_crypt::load_argo_credentials_key(true);
         })
@@ -1499,6 +1532,14 @@ pub async fn switch_gemini_account(
             }
         }
 
+        // 切号恢复目标账号会话后、拉起 Gemini.app 前同步水合已启用的 MCP 工具缓存与开关（与 launch_active_gemini_client 对齐）
+        if !is_test_thread_override_active() {
+            let _ = crate::mcp::ensure_enabled_gemini_mcp_tools_hydrated(Some(
+                &state_after.custom_app_path,
+            ))
+            .await;
+        }
+
         if state_after.disable_gemini_autostart && !is_test_thread_override_active() {
             let guard_custom_path = state_after.custom_app_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1511,14 +1552,25 @@ pub async fn switch_gemini_account(
             .await;
         }
 
+        let proxy_for_diag = proxy.clone();
+        if !is_test_thread_override_active()
+            && let Ok(Some(diag)) = tokio::task::spawn_blocking(move || {
+                crate::proxy_bridge::diagnose_gemini_proxy_environment(proxy_for_diag.as_deref())
+            })
+            .await
+        {
+            bridge_suffix.push_str(&format!("；⚠ {}", diag.warning_zh));
+        }
+
         let custom_path = state_after.custom_app_path.clone();
         let proxy_clone = proxy.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            launch_gemini_app(Some(&custom_path), proxy_clone.as_deref(), None, false)
+            launch_gemini_app(Some(&custom_path), proxy_clone.as_deref(), None, true)
         })
         .await
         .context("重启 Gemini.app 任务失败")??;
-        restarted_app = outcome.restarted || true;
+        let _ = outcome;
+        restarted_app = true;
         if !app_session_restored {
             spawn_post_launch_session_watcher(acc.id.clone());
         }
@@ -1565,4 +1617,95 @@ pub async fn switch_gemini_account(
             .map(crate::proxy_bridge::redact_proxy_url_for_display),
         main_window_sso_note,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reauth_with_new_refresh_token_invalidates_stale_session_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prev_acc =
+            set_gemini_accounts_path_for_tests(Some(tmp.path().join("gemini/accounts.json")));
+        let prev_sup = crate::session_vault::set_gemini_app_support_dir_for_tests(Some(
+            tmp.path().join("app-support"),
+        ));
+
+        let mut state = GeminiPluginState::default();
+        let old_tok = AntigravityTokenData {
+            access_token: "ya29.old".to_string(),
+            refresh_token: "1//0g_old_non_fst".to_string(),
+            expiry_timestamp: 2_000_000_000,
+            id_token: None,
+            project_id: None,
+            oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
+            is_gcp_tos: false,
+        };
+        let saved1 = upsert_account_unlocked(
+            &mut state,
+            "reauth@example.com".to_string(),
+            Some("User".to_string()),
+            old_tok,
+            None,
+        );
+        state.mounted_app_account_id = Some(saved1.id.clone());
+
+        // 模拟旧非 FST 会话保险库
+        let vault = crate::session_vault::account_vault_dir(&saved1.id);
+        std::fs::create_dir_all(vault.join("data/user1")).unwrap();
+        std::fs::write(vault.join("account_config"), b"123456789012345678").unwrap();
+        std::fs::write(vault.join("data/user1/auth"), b"old-non-fst-auth").unwrap();
+        assert!(crate::session_vault::account_has_bound_app_session(
+            &saved1.id,
+            Some(&state)
+        ));
+
+        // 同一 refresh_token 更新不应误删保险库
+        let same_tok = AntigravityTokenData {
+            access_token: "ya29.refreshed".to_string(),
+            refresh_token: "1//0g_old_non_fst".to_string(),
+            expiry_timestamp: 2_000_003_600,
+            id_token: None,
+            project_id: None,
+            oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
+            is_gcp_tos: false,
+        };
+        let _ = upsert_account_unlocked(
+            &mut state,
+            "reauth@example.com".to_string(),
+            None,
+            same_tok,
+            None,
+        );
+        assert!(vault.join("data/user1/auth").is_file());
+        assert_eq!(
+            state.mounted_app_account_id.as_deref(),
+            Some(saved1.id.as_str())
+        );
+
+        // 重新授权获得新的 FST refresh_token -> 必须立即失效旧保险库并清空 mounted 标记
+        let new_fst_tok = AntigravityTokenData {
+            access_token: "ya29.new_fst".to_string(),
+            refresh_token: "1//0g_new_fst_token".to_string(),
+            expiry_timestamp: 2_000_007_200,
+            id_token: None,
+            project_id: None,
+            oauth_client_key: GEMINI_MACOS_CLIENT_KEY.to_string(),
+            is_gcp_tos: false,
+        };
+        let saved2 = upsert_account_unlocked(
+            &mut state,
+            "reauth@example.com".to_string(),
+            None,
+            new_fst_tok,
+            None,
+        );
+        assert_eq!(saved2.id, saved1.id);
+        assert!(!vault.join("data/user1/auth").exists());
+        assert!(state.mounted_app_account_id.is_none());
+
+        crate::session_vault::set_gemini_app_support_dir_for_tests(prev_sup);
+        set_gemini_accounts_path_for_tests(prev_acc);
+    }
 }

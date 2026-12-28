@@ -30,6 +30,10 @@ pub const PLUGIN_INDEX_ENV_OVERRIDE: &str = "SWIVOX_PLUGIN_INDEX_URL";
 const MAX_COMPRESSED_ZIP_BYTES: usize = 200 * 1024 * 1024;
 const MAX_UNCOMPRESSED_ZIP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
+/// 远程插件目录本地缓存默认有效期（15 分钟）；过期或缺失任一官方插件时自动重新从线上拉取。
+const CATALOG_CACHE_TTL_SECS: i64 = 15 * 60;
+/// 升级后 `plugin.ping` 冒烟自检超时（留足 Windows Defender 首次扫描大型插件可执行文件的时间）。
+const SMOKE_PING_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,14 +153,40 @@ pub fn delete_plugin_source(source_id: &str) -> anyhow::Result<Vec<PluginSourceC
     Ok(list)
 }
 
-pub fn load_cached_remote_catalog() -> Vec<CachedRemoteCatalogEntry> {
+fn load_persisted_catalog_cache() -> Option<PersistedCatalogCache> {
     let cache_path = crate::paths::default_plugin_catalog_cache_path();
-    if cache_path.is_file() {
-        let cache: PersistedCatalogCache =
-            crate::settings::load_json_state_or_quarantine(&cache_path);
-        if !cache.entries.is_empty() {
-            return cache.entries;
+    if !cache_path.is_file() {
+        return None;
+    }
+    let cache: PersistedCatalogCache =
+        crate::settings::load_json_state_or_quarantine(&cache_path);
+    (!cache.entries.is_empty()).then_some(cache)
+}
+
+fn is_catalog_cache_fresh(
+    cache: &PersistedCatalogCache,
+    now_secs: i64,
+    require_official_completeness: bool,
+) -> bool {
+    if cache.entries.is_empty() || cache.updated_at <= 0 {
+        return false;
+    }
+    if now_secs.saturating_sub(cache.updated_at) >= CATALOG_CACHE_TTL_SECS {
+        return false;
+    }
+    if require_official_completeness {
+        for official_id in crate::plugin_registry::KNOWN_OFFICIAL_PLUGIN_IDS {
+            if !cache.entries.iter().any(|e| e.entry.id == official_id) {
+                return false;
+            }
         }
+    }
+    true
+}
+
+pub fn load_cached_remote_catalog() -> Vec<CachedRemoteCatalogEntry> {
+    if let Some(cache) = load_persisted_catalog_cache() {
+        return cache.entries;
     }
     // 若本地开发构建目录存在 dist/plugins/index.json 或仓库 plugins/index.json，直接提供只读目录预览（零内置插件包）
     if let Some(dev_idx) = discover_local_dev_index_path()
@@ -235,10 +265,8 @@ async fn download_http_bytes_bounded(
 fn discover_local_dev_index_path() -> Option<PathBuf> {
     if let Ok(ov) = std::env::var(PLUGIN_INDEX_ENV_OVERRIDE) {
         let trimmed = ov.trim();
-        if let Some(local) = file_url_or_local_path(trimmed)
-            && local.is_file()
-        {
-            return Some(local);
+        if !trimmed.is_empty() {
+            return file_url_or_local_path(trimmed).filter(|p| p.is_file());
         }
     }
     // 安全收口：Release 生产构建绝不自动扫描工作目录或可执行文件父目录，彻底杜绝本地 dist/plugins/index.json 劫持官方源。
@@ -315,22 +343,184 @@ fn resolve_relative_package_urls(entry: &mut RemotePluginEntry, base_dir: Option
     }
 }
 
-fn build_plugin_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+fn build_plugin_http_client_with_proxy(
+    timeout_secs: u64,
+    proxy_spec: Option<&str>,
+) -> anyhow::Result<reqwest::Client> {
     let dur = Duration::from_secs(timeout_secs);
+    let connect_dur = Duration::from_secs(timeout_secs.min(10));
     let builder = reqwest::Client::builder()
         .user_agent(concat!("Swivox-PluginInstaller/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(connect_dur)
         .timeout(dur);
-    let builder = match crate::network_proxies::resolve_app_self_proxy_spec().as_deref() {
+    let builder = match proxy_spec {
         Some(spec) if spec.eq_ignore_ascii_case("direct") => builder.no_proxy(),
         Some(spec) => {
+            let safe_spec = crate::network_proxies::redact_proxy_url_for_display(spec);
             let px = reqwest::Proxy::all(spec)
-                .with_context(|| format!("Swivox 自身代理配置无效: {spec}"))?
+                .with_context(|| format!("Swivox 自身代理配置无效: {safe_spec}"))?
                 .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
             builder.proxy(px)
         }
         None => builder,
     };
-    builder.build().context("初始化插件下载 HTTP 客户端失败")
+    crate::http_client::apply_configured_ca_certificate(builder)?
+        .build()
+        .context("初始化插件下载 HTTP 客户端失败")
+}
+
+fn build_plugin_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    let proxy = crate::network_proxies::resolve_app_self_proxy_spec();
+    build_plugin_http_client_with_proxy(timeout_secs, proxy.as_deref())
+}
+
+fn should_retry_direct_when_system_proxy_fails() -> Option<String> {
+    let cfg = crate::network_proxies::load_network_proxy_config();
+    let mode = cfg.app_self_proxy.trim();
+    if mode.eq_ignore_ascii_case("direct") || mode.starts_with("node:") {
+        return None;
+    }
+    crate::network_proxies::resolve_app_self_proxy_spec_from(&cfg)
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("direct"))
+}
+
+fn has_all_known_official_plugins(plugins: &[RemotePluginEntry]) -> bool {
+    crate::plugin_registry::KNOWN_OFFICIAL_PLUGIN_IDS
+        .iter()
+        .all(|id| plugins.iter().any(|p| p.id == *id))
+}
+
+fn merge_missing_official_plugins(
+    primary: &mut Vec<RemotePluginEntry>,
+    supplement: Vec<RemotePluginEntry>,
+) {
+    for item in supplement {
+        if !primary.iter().any(|p| p.id == item.id) {
+            primary.push(item);
+        }
+    }
+}
+
+fn summarize_reqwest_err_for_catalog(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "连接或读取超时".to_string()
+    } else if err.is_connect() {
+        format!("无法建立连接 ({err})")
+    } else {
+        err.to_string()
+    }
+}
+
+async fn try_fetch_catalog_index_url(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<RemotePluginEntry>, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| summarize_reqwest_err_for_catalog(&e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败 ({e})"))?;
+    let parsed: RemoteCatalogIndex =
+        serde_json::from_str(&text).map_err(|e| format!("JSON 解析失败 ({e})"))?;
+    if parsed.plugins.is_empty() {
+        return Err("索引 plugins 列表为空".to_string());
+    }
+    Ok(parsed.plugins)
+}
+
+async fn try_fetch_github_contents_catalog(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<RemotePluginEntry>, String> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github.v3+json")
+        .send()
+        .await
+        .map_err(|e| summarize_reqwest_err_for_catalog(&e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("API JSON 解析失败 ({e})"))?;
+    let Some(b64) = val.get("content").and_then(serde_json::Value::as_str) else {
+        return Err("GitHub API 响应缺少 content 字段".to_string());
+    };
+    let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .map_err(|e| format!("Base64 解码失败 ({e})"))?;
+    let parsed: RemoteCatalogIndex =
+        serde_json::from_slice(&decoded).map_err(|e| format!("索引 JSON 解析失败 ({e})"))?;
+    if parsed.plugins.is_empty() {
+        return Err("索引 plugins 列表为空".to_string());
+    }
+    Ok(parsed.plugins)
+}
+
+async fn fetch_official_or_custom_over_http(
+    client: &reqwest::Client,
+    src: &PluginSourceConfig,
+) -> Result<Vec<RemotePluginEntry>, Vec<String>> {
+    let mut errors = Vec::new();
+    let env_overridden = std::env::var(PLUGIN_INDEX_ENV_OVERRIDE)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if src.official && !env_overridden {
+        let mut combined: Vec<RemotePluginEntry> = Vec::new();
+        match try_fetch_catalog_index_url(client, OFFICIAL_PLUGIN_RELEASE_INDEX_URL).await {
+            Ok(list) => {
+                combined = list;
+                if has_all_known_official_plugins(&combined) {
+                    return Ok(combined);
+                }
+            }
+            Err(err) => errors.push(format!("plugins-catalog: {err}")),
+        }
+
+        // 若滚动目录拉取失败或缺失任意官方插件（如 gemini），自动回退/补全仓库 main 分支 plugins/index.json
+        match try_fetch_catalog_index_url(client, &src.index_url).await {
+            Ok(list) => {
+                merge_missing_official_plugins(&mut combined, list);
+                if has_all_known_official_plugins(&combined) {
+                    return Ok(combined);
+                }
+            }
+            Err(err) => errors.push(format!("raw-index: {err}")),
+        }
+
+        match try_fetch_github_contents_catalog(client, OFFICIAL_PLUGIN_INDEX_API_URL).await {
+            Ok(list) => {
+                merge_missing_official_plugins(&mut combined, list);
+            }
+            Err(err) => errors.push(format!("github-api: {err}")),
+        }
+
+        if !combined.is_empty() {
+            return Ok(combined);
+        }
+        return Err(errors);
+    }
+
+    match try_fetch_catalog_index_url(client, &src.index_url).await {
+        Ok(list) => Ok(list),
+        Err(err) => {
+            errors.push(err);
+            Err(errors)
+        }
+    }
 }
 
 async fn fetch_single_catalog_source(src: &PluginSourceConfig) -> anyhow::Result<Vec<RemotePluginEntry>> {
@@ -366,79 +556,79 @@ async fn fetch_single_catalog_source(src: &PluginSourceConfig) -> anyhow::Result
     }
 
     validate_remote_http_url_security(&src.index_url)?;
-    let client = build_plugin_http_client(20)?;
+    let client = build_plugin_http_client(15)?;
+    let primary_err = match fetch_official_or_custom_over_http(&client, src).await {
+        Ok(list) => return Ok(list),
+        Err(errs) => errs,
+    };
+
+    // 若用户未手动固定代理节点（处于默认 system 模式）但系统代理端口已失效/暂停，自动尝试直连回退一次
+    if let Some(sys_proxy) = should_retry_direct_when_system_proxy_fails()
+        && let Ok(direct_client) = build_plugin_http_client_with_proxy(15, Some("direct"))
+        && let Ok(list) = fetch_official_or_custom_over_http(&direct_client, src).await
+    {
+        let _ = sys_proxy;
+        return Ok(list);
+    }
+
+    // 仅开发构建支持回退读取本地仓库 plugins/index.json
     if src.official
-        && std::env::var(PLUGIN_INDEX_ENV_OVERRIDE).is_err()
-        && let Ok(rel_resp) = client.get(OFFICIAL_PLUGIN_RELEASE_INDEX_URL).send().await
-        && rel_resp.status().is_success()
-        && let Ok(text) = rel_resp.text().await
-        && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&text)
-        && !parsed.plugins.is_empty()
+        && let Some(local_idx) = discover_local_dev_index_path()
+        && let Ok(raw) = std::fs::read_to_string(&local_idx)
+        && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&raw)
     {
-        return Ok(parsed.plugins);
-    }
-    let resp = client.get(&src.index_url).send().await;
-    if let Ok(r) = resp
-        && r.status().is_success()
-        && let Ok(text) = r.text().await
-        && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&text)
-    {
-        return Ok(parsed.plugins);
-    }
-
-    // 官方源自动回退至 GitHub Contents API，以及本地仓库 plugins/index.json 目录元数据
-    if src.official {
-        if let Ok(api_resp) = client
-            .get(OFFICIAL_PLUGIN_INDEX_API_URL)
-            .header("Accept", "application/vnd.github.v3+json")
-            .send()
-            .await
-            && api_resp.status().is_success()
-            && let Ok(val) = api_resp.json::<serde_json::Value>().await
-            && let Some(b64) = val.get("content").and_then(serde_json::Value::as_str)
-        {
-            let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(compact)
-                && let Ok(parsed) = serde_json::from_slice::<RemoteCatalogIndex>(&decoded)
-            {
-                return Ok(parsed.plugins);
-            }
+        let base = local_idx.parent().map(Path::to_path_buf);
+        let mut list = parsed.plugins;
+        for item in &mut list {
+            resolve_relative_package_urls(item, base.as_deref());
         }
-
-        if let Some(local_idx) = discover_local_dev_index_path()
-            && let Ok(raw) = std::fs::read_to_string(&local_idx)
-            && let Ok(parsed) = serde_json::from_str::<RemoteCatalogIndex>(&raw)
-        {
-            let base = local_idx.parent().map(Path::to_path_buf);
-            let mut list = parsed.plugins;
-            for item in &mut list {
-                resolve_relative_package_urls(item, base.as_deref());
-            }
-            return Ok(list);
-        }
+        return Ok(list);
     }
 
-    bail!("拉取插件仓库目录失败: {}", src.index_url)
+    let proxy_hint = crate::network_proxies::resolve_app_self_proxy_spec()
+        .map(|p| {
+            format!(
+                "（当前自身代理: {}）",
+                crate::network_proxies::redact_proxy_url_for_display(&p)
+            )
+        })
+        .unwrap_or_default();
+    bail!(
+        "拉取插件仓库目录失败{proxy_hint}: {}",
+        primary_err.join("；")
+    )
 }
 
 /// 刷新并合并所有已启用插件仓库源的插件清单，落盘至 `catalog-cache.json`。
 pub async fn refresh_remote_plugin_catalog(
     force_network: bool,
 ) -> anyhow::Result<Vec<CachedRemoteCatalogEntry>> {
-    if !force_network {
-        let cached = load_cached_remote_catalog();
-        if !cached.is_empty() {
-            return Ok(cached);
-        }
+    let require_official_completeness = std::env::var(PLUGIN_INDEX_ENV_OVERRIDE)
+        .ok()
+        .is_none_or(|v| v.trim().is_empty());
+
+    if !force_network
+        && let Some(cache) = load_persisted_catalog_cache()
+        && is_catalog_cache_fresh(
+            &cache,
+            chrono::Utc::now().timestamp(),
+            require_official_completeness,
+        )
+    {
+        return Ok(cache.entries);
     }
 
+    let prior_cache = load_cached_remote_catalog();
     let sources = load_plugin_sources();
     let mut merged: Vec<CachedRemoteCatalogEntry> = Vec::new();
-    let mut last_err = None;
+    let mut succeeded_source_ids: Vec<String> = Vec::new();
+    let mut official_err: Option<anyhow::Error> = None;
+    let mut last_err: Option<anyhow::Error> = None;
 
     for src in sources.into_iter().filter(|s| s.enabled) {
         match fetch_single_catalog_source(&src).await {
             Ok(entries) => {
+                succeeded_source_ids.push(src.id.clone());
                 for entry in entries {
                     if !is_valid_plugin_id(&entry.id) {
                         continue;
@@ -464,20 +654,34 @@ pub async fn refresh_remote_plugin_catalog(
                 }
             }
             Err(e) => {
+                if src.official {
+                    official_err = Some(anyhow::anyhow!("{e:#}"));
+                }
                 last_err = Some(e);
             }
         }
     }
 
-    if merged.is_empty() {
-        let fallback = load_cached_remote_catalog();
-        if !fallback.is_empty() {
-            return Ok(fallback);
+    if succeeded_source_ids.is_empty() {
+        if !force_network && !prior_cache.is_empty() {
+            return Ok(prior_cache);
         }
-        if let Some(err) = last_err {
+        if let Some(err) = official_err.or(last_err) {
             return Err(err);
         }
-    } else {
+        return Ok(prior_cache);
+    }
+
+    // 若部分源拉取失败，保留该失败源原有的本地缓存条目，防止单个源偶发失败抹除官方/其它源目录
+    for old in &prior_cache {
+        if !succeeded_source_ids.iter().any(|sid| sid == &old.source_id)
+            && !merged.iter().any(|e| e.entry.id == old.entry.id)
+        {
+            merged.push(old.clone());
+        }
+    }
+
+    if !merged.is_empty() {
         let cache = PersistedCatalogCache {
             updated_at: chrono::Utc::now().timestamp(),
             entries: merged.clone(),
@@ -488,6 +692,11 @@ pub async fn refresh_remote_plugin_catalog(
                 raw.as_bytes(),
             );
         }
+    }
+
+    // 显式强制刷新时，若官方仓库拉取失败必须把真实错误暴露给用户，避免静默误报「已是最新」
+    if force_network && let Some(err) = official_err {
+        return Err(err);
     }
 
     Ok(merged)
@@ -831,7 +1040,7 @@ fn smoke_ping_plugin_worker_sync(plugin_id: &str) -> anyhow::Result<()> {
                     &id,
                     "plugin.ping",
                     json!({}),
-                    Duration::from_secs(5),
+                    Duration::from_secs(SMOKE_PING_TIMEOUT_SECS),
                 )
                 .await;
             // 必须在当前临时 Runtime 销毁前优雅关闭并从全局 WORKER_POOL 移除冒烟探测进程，
@@ -1176,7 +1385,13 @@ pub async fn install_plugin_from_url(
     if let Some(local_path) = file_url_or_local_path(trimmed) {
         let bytes = std::fs::read(&local_path)
             .with_context(|| format!("读取本地插件包失败: {}", local_path.display()))?;
-        let manifest = install_plugin_from_zip_bytes(&bytes, expected_sha256, source_label)?;
+        let exp_sha = expected_sha256.map(str::to_string);
+        let src_lbl = source_label.to_string();
+        let manifest = tokio::task::spawn_blocking(move || {
+            install_plugin_from_zip_bytes(&bytes, exp_sha.as_deref(), &src_lbl)
+        })
+        .await
+        .context("插件安装后台任务异常中断")??;
         crate::plugin_runner::stop_plugin_worker(&manifest.id).await;
         crate::plugin_runner::sync_single_plugin_caches(&manifest.id).await;
         return Ok(manifest);
@@ -1188,17 +1403,32 @@ pub async fn install_plugin_from_url(
     validate_remote_http_url_security(trimmed)?;
 
     let client = build_plugin_http_client(180)?;
-    let resp = client
-        .get(trimmed)
-        .send()
-        .await
-        .with_context(|| format!("请求插件包下载地址失败: {trimmed}"))?;
+    let resp = match client.get(trimmed).send().await {
+        Ok(r) => r,
+        Err(first_err) => {
+            if should_retry_direct_when_system_proxy_fails().is_some()
+                && let Ok(direct_client) = build_plugin_http_client_with_proxy(180, Some("direct"))
+                && let Ok(direct_resp) = direct_client.get(trimmed).send().await
+            {
+                direct_resp
+            } else {
+                return Err(first_err)
+                    .with_context(|| format!("请求插件包下载地址失败: {trimmed}"));
+            }
+        }
+    };
     let status = resp.status();
     if !status.is_success() {
         bail!("下载插件包失败 (HTTP {status}): {trimmed}");
     }
     let bytes = download_http_bytes_bounded(resp, MAX_COMPRESSED_ZIP_BYTES, "插件压缩包").await?;
-    let manifest = install_plugin_from_zip_bytes(&bytes, expected_sha256, source_label)?;
+    let exp_sha = expected_sha256.map(str::to_string);
+    let src_lbl = source_label.to_string();
+    let manifest = tokio::task::spawn_blocking(move || {
+        install_plugin_from_zip_bytes(&bytes, exp_sha.as_deref(), &src_lbl)
+    })
+    .await
+    .context("插件解压与安装后台任务异常中断")??;
     crate::plugin_runner::stop_plugin_worker(&manifest.id).await;
     crate::plugin_runner::sync_single_plugin_caches(&manifest.id).await;
     Ok(manifest)
@@ -1209,31 +1439,48 @@ pub async fn install_plugin_from_catalog(
     plugin_id: &str,
     preferred_source_id: Option<&str>,
 ) -> anyhow::Result<PluginPackageManifest> {
-    let catalog = refresh_remote_plugin_catalog(false).await?;
-    let found = catalog
-        .iter()
-        .find(|c| {
-            c.entry.id == plugin_id
-                && preferred_source_id
-                    .map(|sid| sid == c.source_id)
-                    .unwrap_or(true)
-        })
-        .or_else(|| catalog.iter().find(|c| c.entry.id == plugin_id));
+    let pick_record = |list: &[CachedRemoteCatalogEntry]| -> Option<CachedRemoteCatalogEntry> {
+        list.iter()
+            .find(|c| {
+                c.entry.id == plugin_id
+                    && preferred_source_id
+                        .map(|sid| sid == c.source_id)
+                        .unwrap_or(true)
+            })
+            .or_else(|| list.iter().find(|c| c.entry.id == plugin_id))
+            .cloned()
+    };
 
-    let record = match found {
-        Some(r) => r.clone(),
-        None => {
-            let fresh = refresh_remote_plugin_catalog(true).await?;
-            fresh
-                .into_iter()
-                .find(|c| c.entry.id == plugin_id)
-                .with_context(|| {
-                    format!("在插件仓库目录中未找到插件 `{plugin_id}`，请先刷新目录或构建本地插件包")
-                })?
+    // 安装或升级操作优先实时拉取最新线上目录，避免陈旧缓存（如旧版缺少当前平台包或版本号过期）阻断安装
+    let target = current_platform_target();
+    let record = match refresh_remote_plugin_catalog(true).await {
+        Ok(fresh) => match pick_record(&fresh) {
+            Some(r) => r,
+            None => bail!(
+                "在最新插件仓库目录中未找到插件 `{plugin_id}`，请检查插件源配置"
+            ),
+        },
+        Err(net_err) => {
+            let cached = load_cached_remote_catalog();
+            match pick_record(&cached) {
+                Some(r)
+                    if resolve_compatible_remote_release_for_host(&r.entry, HOST_VERSION, target)
+                        .1
+                        .as_ref()
+                        .and_then(|rel| rel.resolve_package(target))
+                        .is_some() =>
+                {
+                    r
+                }
+                _ => {
+                    return Err(net_err).with_context(|| {
+                        format!("拉取线上插件目录失败，无法下载插件 `{plugin_id}`")
+                    });
+                }
+            }
         }
     };
 
-    let target = current_platform_target();
     let (latest_compat, resolved_opt) =
         resolve_compatible_remote_release_for_host(&record.entry, HOST_VERSION, target);
     let Some(resolved) = resolved_opt else {
@@ -1267,4 +1514,104 @@ pub async fn install_plugin_from_catalog(
         format!("source:{}", record.source_name)
     };
     install_plugin_from_url(&pkg.url, pkg.sha256.as_deref(), &label).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(id: &str, version: &str, sha256: Option<&str>) -> RemotePluginEntry {
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "macos-arm64".to_string(),
+            RemotePackageAsset {
+                url: format!("https://example.com/{id}-{version}.zip"),
+                sha256: sha256.map(str::to_string),
+                size_bytes: sha256.map(|_| 1024),
+            },
+        );
+        RemotePluginEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            vendor: "Test".to_string(),
+            version: version.to_string(),
+            api_version: PLUGIN_API_VERSION,
+            official: true,
+            min_host_version: Some("0.3.0".to_string()),
+            max_host_version: None,
+            release_tag: None,
+            released_at: None,
+            changelog_zh: None,
+            changelog_en: None,
+            summary_zh: String::new(),
+            summary_en: String::new(),
+            capabilities_zh: Vec::new(),
+            capabilities_en: Vec::new(),
+            supported_platforms: vec![
+                "macOS".to_string(),
+                "Windows".to_string(),
+                "Linux".to_string(),
+            ],
+            packages,
+            previous_releases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn catalog_cache_freshness_enforces_ttl_and_official_completeness() {
+        let now = 1_800_000_000i64;
+        let make_cached = |ids: &[&str], updated_at: i64| PersistedCatalogCache {
+            updated_at,
+            entries: ids
+                .iter()
+                .map(|id| CachedRemoteCatalogEntry {
+                    source_id: "official".to_string(),
+                    source_name: "Official".to_string(),
+                    official_source: true,
+                    entry: sample_entry(id, "0.3.11", None),
+                })
+                .collect(),
+        };
+
+        // 完整且在 15 分钟 TTL 内 -> 有效
+        let full_fresh = make_cached(&["codex", "antigravity", "gemini"], now - 60);
+        assert!(is_catalog_cache_fresh(&full_fresh, now, true));
+
+        // 缺少 gemini -> 即使在 TTL 内也必须判为过期以触发重新拉取
+        let missing_gemini = make_cached(&["codex", "antigravity"], now - 60);
+        assert!(!is_catalog_cache_fresh(&missing_gemini, now, true));
+        // 自定义测试源覆写时不强制要求全部官方插件
+        assert!(is_catalog_cache_fresh(&missing_gemini, now, false));
+
+        // 超过 15 分钟 TTL -> 过期
+        let expired = make_cached(
+            &["codex", "antigravity", "gemini"],
+            now - CATALOG_CACHE_TTL_SECS - 1,
+        );
+        assert!(!is_catalog_cache_fresh(&expired, now, true));
+    }
+
+    #[test]
+    fn merge_missing_official_plugins_supplements_gemini_without_clobbering_primary_sha256() {
+        let mut primary = vec![
+            sample_entry("codex", "0.3.2", Some("deadbeef")),
+            sample_entry("antigravity", "0.3.1", Some("cafebabe")),
+        ];
+        assert!(!has_all_known_official_plugins(&primary));
+
+        let supplement = vec![
+            sample_entry("codex", "0.3.2", None),
+            sample_entry("gemini", "0.3.11", None),
+        ];
+        merge_missing_official_plugins(&mut primary, supplement);
+
+        assert!(has_all_known_official_plugins(&primary));
+        let codex = primary.iter().find(|p| p.id == "codex").unwrap();
+        assert_eq!(
+            codex.packages["macos-arm64"].sha256.as_deref(),
+            Some("deadbeef"),
+            "primary entry with sha256 must not be overwritten by fallback"
+        );
+        assert!(primary.iter().any(|p| p.id == "gemini" && p.version == "0.3.11"));
+    }
 }

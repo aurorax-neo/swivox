@@ -60,27 +60,37 @@ pub fn list_provider_plugins() -> CommandResult<PluginCatalogPayload> {
     ok("已加载插件中心目录。", build_catalog_payload())
 }
 
-/// 异步刷新所有已开启插件的 `--stdio-rpc` 运行摘要，并拉取远程/本地仓库插件索引。
+/// 异步刷新所有已开启插件的 `--stdio-rpc` 运行摘要，并拉取远程/本地仓库插件索引：
+/// - `fetch_remote_index == true`：强制从线上拉取最新插件目录，失败时直接暴露真实网络错误；
+/// - `fetch_remote_index == false`：缓存有效（15 分钟内且包含全部官方插件）时直接复用，缺失或过期时自动从线上拉取。
 pub async fn refresh_provider_plugins_catalog(
     fetch_remote_index: bool,
 ) -> CommandResult<PluginCatalogPayload> {
-    let mut remote_warn: Option<String> = None;
-    if fetch_remote_index
-        && let Err(err) = refresh_remote_plugin_catalog(true).await
-    {
-        remote_warn = Some(err.to_string());
-    }
+    let remote_warn = refresh_remote_plugin_catalog(fetch_remote_index)
+        .await
+        .err()
+        .map(|err| format!("{err:#}"));
     sync_all_enabled_plugins_status().await;
     let payload = build_catalog_payload();
     match remote_warn {
         Some(warn) => failed(format!("插件状态已刷新，但拉取远程仓库索引失败：{warn}"), payload),
         None => {
+            let installed_cnt = payload
+                .plugins
+                .iter()
+                .filter(|p| p.state.is_installed())
+                .count();
             let updatable_cnt = payload
                 .plugins
                 .iter()
                 .filter(|p| p.state.is_installed() && p.update_available.is_some())
                 .count();
-            let msg = if updatable_cnt > 0 {
+            let msg = if installed_cnt == 0 {
+                format!(
+                    "已刷新在线插件目录（共 {} 个可用插件）。",
+                    payload.plugins.len()
+                )
+            } else if updatable_cnt > 0 {
                 format!("检查更新完成：发现 {updatable_cnt} 个已安装插件可升级至新版本。")
             } else {
                 "检查更新完成：所有已安装插件均为最新版本。".to_string()
@@ -818,6 +828,60 @@ done
             assert_eq!(tp.update_available.as_deref(), Some("0.2.0"));
 
             swivox_core::plugin_runner::stop_all_plugin_workers().await;
+        });
+    }
+
+    #[test]
+    fn refresh_provider_plugins_catalog_auto_fetches_remote_index_when_cache_is_missing() {
+        let _lock = crate::commands::lock_global_state_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let feed_dir = temp.path().join("feed-cold");
+        std::fs::create_dir_all(&feed_dir).unwrap();
+
+        let gem_zip = build_mock_plugin_zip("gemini", "0.3.11", "0.3.0");
+        std::fs::write(feed_dir.join("gemini-0.3.11.zip"), &gem_zip).unwrap();
+
+        let official_idx = feed_dir.join("official-index.json");
+        std::fs::write(
+            &official_idx,
+            r#"{
+                "schemaVersion": 1,
+                "repository": "aurorax-neo/swivox",
+                "plugins": [
+                    {
+                        "id": "gemini",
+                        "name": "Gemini",
+                        "vendor": "Google",
+                        "version": "0.3.11",
+                        "official": true,
+                        "minHostVersion": "0.3.0",
+                        "supportedPlatforms": ["macOS", "Windows", "Linux"],
+                        "packages": { "any": { "url": "gemini-0.3.11.zip" } }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::enter(temp.path(), &official_idx);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            // 模拟首次冷启动（无 catalog-cache.json）：即使传入 fetch_remote_index=false，也必须自动拉取线上目录
+            let res = refresh_provider_plugins_catalog(false).await;
+            assert_eq!(res.status, "ok", "msg: {}", res.message);
+            let gem = res
+                .payload
+                .plugins
+                .iter()
+                .find(|p| p.id == "gemini")
+                .expect("gemini must appear after cold auto-refresh");
+            assert_eq!(gem.version, "0.3.11");
+            assert!(gem.download_available);
+            assert!(temp.path().join("plugins/catalog-cache.json").is_file());
         });
     }
 }

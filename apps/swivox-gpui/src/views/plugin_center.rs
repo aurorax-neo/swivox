@@ -1322,10 +1322,16 @@ impl Render for PluginCenterView {
                                     .icon(IconName::RefreshCw)
                                     .label(if refreshing {
                                         t("正在检查…")
+                                    } else if installed_cnt == 0 {
+                                        t("刷新目录")
                                     } else {
                                         t("检查更新")
                                     })
-                                    .tooltip(t("检查所有已安装插件的远程更新状态"))
+                                    .tooltip(if installed_cnt == 0 {
+                                        t("从线上拉取官方与第三方插件目录")
+                                    } else {
+                                        t("刷新在线插件目录并检查所有已安装插件的远程更新状态")
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_refresh.update(cx, |s, cx| {
                                             s.refresh_provider_plugins_remote(true, cx);

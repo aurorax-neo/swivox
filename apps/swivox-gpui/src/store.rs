@@ -3728,7 +3728,7 @@ impl AppStore {
                 let status = res.status.clone();
                 let msg = res.message.clone();
                 store.apply_plugin_catalog_update(res.payload, None, cx);
-                if fetch_remote_index {
+                if fetch_remote_index || (status == "failed" && store.route == Route::PluginCenter) {
                     store.set_notice(t("插件中心"), msg, &status, cx);
                 }
             },

@@ -548,9 +548,13 @@ fn legacy_placeholder_meta(
         "gemini" => Some((
             "Gemini",
             "Google",
-            "Google /Applications/Gemini.app 原生多账号 OAuth、独立 5h/7d 额度、原生切号、MCP 与 Skills 插件。",
-            "Google /Applications/Gemini.app native multi-account OAuth, independent 5h/7d quota & MCP/Skills plugin.",
-            vec!["macOS".to_string()],
+            "Google Gemini 原生客户端与内置 Code Mode 多账号 OAuth、独立 5h/7d 额度、原生切号、ProxyBridge 免 TUN 代理、MCP 与 Skills 插件。",
+            "Google Gemini native client & built-in Code Mode multi-account OAuth, independent 5h/7d quota, encrypted session switch, ProxyBridge & MCP/Skills plugin.",
+            vec![
+                "macOS".to_string(),
+                "Windows".to_string(),
+                "Linux".to_string(),
+            ],
         )),
         _ => None,
     }
@@ -572,10 +576,14 @@ pub fn inspect_plugin_catalog() -> Vec<PluginCatalogItem> {
             ordered_ids.push(r.entry.id.clone());
         }
     }
-    // 若冷启动尚未拉取远程目录，但本地检测到老版本升级遗留的账号数据或 registry 记录，展示待下载恢复提示卡片
+    // 若冷启动尚未拉取远程目录（remote_list 为空），展示全部官方服务商插件占位卡片（Codex / Antigravity / Gemini），
+    // 避免首次安装或老版本升级后在远程目录返回前遗漏 Gemini；已有远程目录时仍仅补全检测到存量数据或 registry 记录的条目。
+    let show_all_official_placeholders = remote_list.is_empty();
     for id in KNOWN_OFFICIAL_PLUGIN_IDS {
         if !ordered_ids.iter().any(|x| x == id)
-            && (has_legacy_or_saved_plugin_data(id) || reg.plugins.contains_key(id))
+            && (show_all_official_placeholders
+                || has_legacy_or_saved_plugin_data(id)
+                || reg.plugins.contains_key(id))
         {
             ordered_ids.push(id.to_string());
         }

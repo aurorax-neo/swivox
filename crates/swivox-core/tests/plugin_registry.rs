@@ -749,3 +749,136 @@ fn enforces_https_on_remote_plugin_urls_tightens_private_exports_and_detects_rel
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cold_catalog_includes_cross_platform_gemini_and_install_refreshes_stale_cache() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_scope, state_dir) = ScopedStateDir::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    struct IndexEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for IndexEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", v),
+                    None => std::env::remove_var("SWIVOX_PLUGIN_INDEX_URL"),
+                }
+            }
+        }
+    }
+
+    // 1. 全新冷启动（无 catalog-cache.json、无历史数据）也必须立即展示包括 Gemini 在内的官方插件占位卡片，且 Gemini 声明全平台支持
+    let prev_idx = std::env::var_os("SWIVOX_PLUGIN_INDEX_URL");
+    let missing_idx = state_dir.join("not-yet-created-index.json");
+    unsafe {
+        std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", &missing_idx);
+    }
+    let _idx_guard = IndexEnvGuard(prev_idx);
+
+    let cold_catalog = inspect_plugin_catalog();
+    let cold_gemini = cold_catalog
+        .iter()
+        .find(|i| i.id == "gemini")
+        .expect("cold catalog must expose Gemini placeholder card");
+    assert_eq!(cold_gemini.state, PluginLifecycleState::NotInstalled);
+    assert!(
+        cold_gemini.supported_platforms.iter().any(|p| p == "Windows")
+            && cold_gemini.supported_platforms.iter().any(|p| p == "Linux")
+            && cold_gemini.supported_platforms.iter().any(|p| p == "macOS"),
+        "cold Gemini placeholder must declare macOS/Windows/Linux, got {:?}",
+        cold_gemini.supported_platforms
+    );
+
+    // 2. 写入一份陈旧的 catalog-cache.json（updatedAt 很久以前，且 gemini 缺少当前平台包）
+    std::fs::create_dir_all(state_dir.join("plugins")).unwrap();
+    std::fs::write(
+        state_dir.join("plugins/catalog-cache.json"),
+        r#"{
+            "updatedAt": 100,
+            "entries": [
+                {
+                    "sourceId": "official",
+                    "sourceName": "Swivox Official",
+                    "officialSource": true,
+                    "entry": {
+                        "id": "gemini",
+                        "name": "Gemini",
+                        "vendor": "Google",
+                        "version": "0.3.0",
+                        "apiVersion": 1,
+                        "official": true,
+                        "minHostVersion": "0.3.0",
+                        "packages": {
+                            "unsupported-arch": { "url": "https://example.com/old.zip" }
+                        }
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    rt.block_on(async move {
+        // 3. force_network=true 且源不可达时必须返回 Err，绝不静默返回陈旧缓存误导用户
+        assert!(
+            swivox_core::plugin_installer::refresh_remote_plugin_catalog(true)
+                .await
+                .is_err(),
+            "forced refresh must report real error instead of returning stale cache"
+        );
+
+        // 4. 线上索引就绪后，非强制刷新（TTL 过期）与 install_plugin_from_catalog 都应自动拉取最新 gemini 0.3.11 并安装成功
+        let feed_dir = state_dir.join("fresh-feed");
+        std::fs::create_dir_all(&feed_dir).unwrap();
+        let gem_zip = build_mock_rpc_plugin_zip("gemini", "0.3.11", "0.3.0", false);
+        let gem_sha = format!("{:x}", Sha256::digest(&gem_zip));
+        std::fs::write(feed_dir.join("gemini-0.3.11.zip"), &gem_zip).unwrap();
+        let fresh_idx = feed_dir.join("index.json");
+        std::fs::write(
+            &fresh_idx,
+            format!(
+                r#"{{
+                    "schemaVersion": 1,
+                    "repository": "aurorax-neo/swivox",
+                    "plugins": [
+                        {{
+                            "id": "gemini",
+                            "name": "Gemini",
+                            "vendor": "Google",
+                            "version": "0.3.11",
+                            "apiVersion": 1,
+                            "official": true,
+                            "minHostVersion": "0.3.0",
+                            "supportedPlatforms": ["macOS", "Windows", "Linux"],
+                            "packages": {{
+                                "any": {{
+                                    "url": "gemini-0.3.11.zip",
+                                    "sha256": "{gem_sha}",
+                                    "sizeBytes": {}
+                                }}
+                            }}
+                        }}
+                    ]
+                }}"#,
+                gem_zip.len()
+            ),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("SWIVOX_PLUGIN_INDEX_URL", &fresh_idx);
+        }
+
+        let installed =
+            swivox_core::plugin_installer::install_plugin_from_catalog("gemini", None)
+                .await
+                .expect("install_plugin_from_catalog must refresh stale cache and install 0.3.11");
+        assert_eq!(installed.id, "gemini");
+        assert_eq!(installed.version, "0.3.11");
+        swivox_core::plugin_runner::stop_plugin_worker("gemini").await;
+    });
+}

@@ -2438,6 +2438,8 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
     ("本地包更新…", "Local Package Update…"),
     ("插件更新", "Plugin Update"),
     ("检查所有已安装插件的远程更新状态", "Check remote update status for all installed plugins"),
+    ("从线上拉取官方与第三方插件目录", "Fetch official and third-party plugin catalogs online"),
+    ("刷新在线插件目录并检查所有已安装插件的远程更新状态", "Refresh online plugin catalog and check remote updates for installed plugins"),
     ("Swivox 插件中心", "Swivox Plugin Center"),
     ("按需安装、检查更新与管理官方及第三方服务商插件", "Install, check updates, and manage official & third-party provider plugins on demand"),
     ("按需安装、检查更新、回退或启停各服务商插件，也可导入第三方插件包；关闭或卸载后立即释放对应后台进程。", "Install, check updates, roll back, or toggle provider plugins on demand, or import third-party packages; disabling or uninstalling frees background processes immediately."),
@@ -2755,6 +2757,7 @@ pub const EN_BACKEND_ENTRIES: &[(&str, &str)] = &[
 ];
 
 pub const EN_BACKEND_PATTERN_ENTRIES: &[(&str, &str)] = &[
+    ("^已刷新在线插件目录（共 (\\d+) 个可用插件）。$", "Refreshed online plugin catalog ($1 available plugin(s))."),
     ("^请先退出 (.+) 应用及其 CLI，再重新扫描清理。$", "Quit $1 and its CLI, then scan again to clean caches."),
     ("^缓存扫描失败：(.+)$", "Cache scan failed: $1"),
     ("^缓存清理失败：(.+)$", "Cache cleanup failed: $1"),

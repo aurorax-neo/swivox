@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5 - 2026-12-28
+
+- **修复插件中心线上拉不到 Gemini 等官方插件与目录缓存长期不刷新的问题**：
+  - 修复冷启动与进入「插件中心」时跳过线上目录拉取的缺陷，为 `catalog-cache.json` 增加 15 分钟 TTL 与官方三插件（`Codex` / `Antigravity` / `Gemini`）完整性检查，冷启动无缓存、缓存过期或缺失官方插件时自动从线上拉取最新目录；
+  - 修复 `legacy_placeholder_meta("gemini")` 仍声明仅支持 macOS 的问题，更新为 `macOS / Windows / Linux` 全平台并在冷启动无缓存时立即展示全部官方插件卡片，不再因旧版升级无 Gemini 本地数据而隐藏 Gemini 插件；
+  - 升级插件安装与多端点拉取链路：`install_plugin_from_catalog` 在安装/更新前优先实时拉取最新线上目录（解决陈旧缓存导致旧版缺平台包或版本落后问题），支持 `plugins-catalog` → `raw.githubusercontent.com` → GitHub Contents API 自动补全缺失官方插件，并新增 `appSelfProxy = system` 下系统代理失效自动直连回退与脱敏错误诊断透出；
+  - 修复显式点击「刷新目录 / 检查更新」在网络失败时静默回退旧缓存误报「已是最新版本」的缺陷；将 `.zip` 解压与安装移入 `spawn_blocking` 并将升级后 `plugin.ping` 冒烟超时放宽至 15 秒（改善 Windows Defender 首次扫描大体积插件的稳定性）。
+
 ## 0.3.4 - 2026-12-21
 
 - **修复 Gemini 账号切换代理分裂、FST OAuth 登录与会话隔离问题（同步发布 `swivox-plugin-gemini v0.3.11`）**：
